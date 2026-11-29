@@ -223,6 +223,9 @@ _AGENT_PINNED_GROUP_IDS_TOOLS = _CLIENT_PINNED_GROUP_IDS_TOOLS | {
     "get_account_summary", "compare_periods", "get_meta_insights_live", "get_meta_insights_monthly",
     "get_meta_leads_live", "compute_custom_metric", "get_unified_leads", "get_unified_lead_stats",
     "get_metrics_by_day_windows", "get_call_center_stats", "get_call_trend", SALES_OUTCOMES_TOOL}
+# Marketing Guru's media-buying reads (ai/tools/buyer_tools.py) take group_ids too.
+from ai.tools.buyer_tools import READ_TOOLS as _BUYER_READ_TOOLS  # noqa: E402
+_AGENT_PINNED_GROUP_IDS_TOOLS = _AGENT_PINNED_GROUP_IDS_TOOLS | set(_BUYER_READ_TOOLS)
 # Client lists in a one-client agent run are cut down to that client.
 _AGENT_FILTERED_CLIENT_LISTS = {"get_client_groups"}
 

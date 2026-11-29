@@ -13,6 +13,8 @@ Checked in order, first failure wins:
   3. last_live_ad   (pauses) the ad set would be left with no ACTIVE ad
   4. pause_cap      (pauses) the client has hit today's pause limit, counting
                     pauses by any actor since local midnight in the agent's tz
+  budget changes (owner-approved, ai/tools/buyer_apply.py): no_permission without the
+  "budgets" permission; budget_cap when one move exceeds max_budget_change_pct
 
 Also returned as a blocked_reason code, by apply_suggestion itself before
 these checks run:
@@ -34,7 +36,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from ai.agents import claims, memory_filters, meta_state
 from ai.agents.defaults import DEFAULT_GUARDRAILS, DEFAULT_PERMISSIONS
 from ai.agents.meta_state import AD_STATE
-from ai.suggestions.contracts import ACTION_PAUSE_ADS, Action, Evidence, Finding
+from ai.suggestions.contracts import ACTION_PAUSE_ADS, BUDGET_ACTIONS, Action, Evidence, Finding
 from ai.suggestions.store import ACTIVITY, KIND_ACTION_APPLIED
 
 logger = logging.getLogger(__name__)
@@ -124,8 +126,22 @@ async def check_guardrails(db, agent: dict, doc: dict, *, now_utc: datetime,
             return GuardrailResult.blocked(
                 "not_acting_agent", "Another agent now handles this client, so this agent can't change it.")
 
-    # 1. Permission for every target's object type.
-    for t in targets:
+    # 1. Permission for every target's object type. A budget or bid change also needs the agent's
+    # "budgets" permission (off by default), and stays within max_budget_change_pct per move (QA M14).
+    if atype in BUDGET_ACTIONS:
+        if not permissions.get("budgets"):
+            return GuardrailResult.blocked(
+                "no_permission", "This agent isn't allowed to change budgets or bids. Turn on Budgets in its "
+                                 "permissions to let approved changes through.")
+        cap = guardrails.get("max_budget_change_pct")
+        for move in ((action.get("params") or {}).get("budget_moves") or []):
+            before, after = move.get("before") or 0, move.get("after") or 0
+            if cap is not None and before > 0 and abs(after - before) / before * 100 > float(cap) + 1e-9:
+                return GuardrailResult.blocked(
+                    "budget_cap", f"That changes a budget by {abs(after - before) / before * 100:.0f}%; the limit "
+                                  f"is {float(cap):g}% per change.")
+    # The budgets permission covers a budget change at campaign (CBO) or ad set level alike.
+    for t in ([] if atype in BUDGET_ACTIONS else targets):
         otype = t.get("object_type", "ad")
         key = PERMISSION_KEY.get(otype)
         if not key or not permissions.get(key):
