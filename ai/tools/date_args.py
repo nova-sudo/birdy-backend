@@ -62,3 +62,19 @@ def previous_window(start: date, end: date) -> tuple[date, date]:
     """The window of the same length just before [start, end]."""
     length = (end - start).days + 1
     return start - timedelta(days=length), start - timedelta(days=1)
+
+
+def compare_window_text(now_start, now_end, before_start, before_end) -> str | None:
+    """Both windows of a comparison in one line the answer copies (QA3 G8: a "-30.2%" Monday-against-Monday
+    answer gave no dates): 'Mon 2026-11-23 against Mon 2026-11-16', or 'Mon 2026-11-16 to Sun 2026-11-22
+    against Mon 2026-11-09 to Sun 2026-11-15'. The later window first. None when a date is missing."""
+    try:
+        days = [d if isinstance(d, date) else date.fromisoformat(str(d)[:10])
+                for d in (now_start, now_end, before_start, before_end)]
+    except (TypeError, ValueError):
+        return None
+
+    def span(a: date, b: date) -> str:
+        return describe(a) if a == b else f"{describe(a)} to {describe(b)}"
+
+    return f"{span(days[0], days[1])} against {span(days[2], days[3])}"

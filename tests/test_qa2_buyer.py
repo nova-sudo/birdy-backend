@@ -15,7 +15,8 @@ async def test_a_budget_card_says_it_is_locked(mock_db, meta):  # noqa: F811
     # the field the app shows in place of "Marketing Guru makes the change"
     assert prop["blocked_reason"] == {"code": "budgets_locked", "message": bp.LOCKED_CARD}
     assert "won't change anything on Meta" in prop["blocked_reason"]["message"]
-    assert prop["detail"].startswith(bp.LOCKED_CARD)
+    # QA3 G4: the banner says it once; the card body is the change itself
+    assert bp.LOCKED_CARD not in prop["detail"] and not prop["detail"].startswith("Budget changes are locked")
     # the agent is told to say so in this reply
     assert out["budgets_locked"] is True and "in this reply" in out["note"]
 

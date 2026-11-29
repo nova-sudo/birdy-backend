@@ -210,7 +210,11 @@ async def test_ad_changes_rows_signals_and_counts(mock_db, no_live):
     assert out["counts"] == {"kill_candidate": 1, "scale_candidate": 2, "too_early": 1}
     assert out["stopped_since_previous"] == 1
     assert out["buckets"] == {"Kill": 1, "Scale": 2, "Too early": 1}
-    assert out["bucket_line"] == "Act · 1 (kill) / Watch · 0 / Fine · 2 (scale) / Too early · 1"
+    # QA3 G1: one line a group, naming its worst (Act) or best (Fine) ads, plus a ready bold answer line
+    lines = out["bucket_line"].split("\n")
+    assert [ln.split(" — ")[0].split(" (")[0] for ln in lines] == ["Act · 1", "Watch · 0", "Fine · 2", "Too early · 1"]
+    assert "kill · Acme" in lines[0] and lines[0].endswith("(kill)")
+    assert out["answer_line"].startswith("**Kill 1, scale 2**")
     # QA2 D8: spend is money and impressions are there; the % changes have their own columns.
     assert out["table"][0] == {"ad": "Ad kill · Acme", "call": "kill", "spend": "£60.00", "impressions": 4000,
                                "leads": 2, "cpl": "£30.00", "target_cpl": "£5.00", "spend_change": "+50%",

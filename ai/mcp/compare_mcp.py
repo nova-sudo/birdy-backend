@@ -118,7 +118,7 @@ async def compare_periods(preset_a: str | None = None, preset_b: str | None = No
     db = get_db(get_shared_mongo_client())
 
     # Rows for two presets or two explicit windows (one copy, ai/tools/compare_tools.gather_pair).
-    from ai.tools.compare_tools import gather_pair
+    from ai.tools.compare_tools import gather_pair, window_text_for
     rows, header, err = await gather_pair(db, user_id, preset_a, preset_b, group_ids, start_a, end_a, start_b, end_b)
     if err:
         return {"error": err}
@@ -165,4 +165,6 @@ async def compare_periods(preset_a: str | None = None, preset_b: str | None = No
         "preset_b": header.get("preset_b"),
         **{k: v for k, v in header.items() if k not in ("preset_a", "preset_b")},
         "total_groups": len(per_group),
+        # Both windows in one line: an answer giving a change states them (QA3 G8).
+        "window_text": window_text_for(header, preset_a, preset_b, start_a, end_a, start_b, end_b),
     }

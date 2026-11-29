@@ -50,7 +50,8 @@ def test_call_counts_must_be_in_a_tool_result():
     assert problems and "3,947" in problems[0]
     out = g.fallback("**Calls fell.** We made 3,947 calls. Talk time held.", results=results, steps=[],
                      agent="sales_coach")
-    assert "3,947" not in out and "Talk time held." in out and "couldn't check call counts" in out
+    # QA3 G10: the ungrounded sentence goes silently, no "couldn't check" line
+    assert "3,947" not in out and "Talk time held." in out and "couldn't check call counts" not in out
 
 
 # ── A2: "on track" needs check_targets ───────────────────────────────────────

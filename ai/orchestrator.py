@@ -33,6 +33,7 @@ from services import capabilities_service
 from ai.team import definitions as team_defs
 from ai.team import user_turn as team_user_turn
 from ai.team import delegation
+from ai.team import forms as team_forms
 from ai.team import grounding as team_grounding
 from ai.team import lesson_tools as team_lesson_tools
 from ai.team import pinning as team_pinning
@@ -634,6 +635,34 @@ def names_client(message: str, name: str | None, gid: str | None = None) -> bool
                if len(w) >= 3 and w not in _GENERIC_NAME_WORDS)
 
 
+_RESEND = re.compile(r"\b(cut\s*-?\s*off|got cut|cut short|cut it off|was cut|truncated|unfinished|didn'?t finish|"
+                     r"finish (?:it|that|the answer|your answer)|(?:keep going|go on|continue)\b|resend|send (?:it|that) again)",
+                     re.I)
+RESEND_NOTE = ("[RUNTIME NOTE: The owner says your last answer was cut off. Send that answer again, complete and "
+               "whole, with the same figures (they were checked last turn); finish any part that stopped mid-way. "
+               "Don't start a new analysis and don't add apologies.]")
+
+
+def asks_for_resend(message: str) -> bool:
+    """A short message saying the last answer was cut off ("yo cutoff", "you got cut off", "finish it")."""
+    text = (message or "").strip()
+    return 0 < len(text) <= 60 and not text.startswith("[") and bool(_RESEND.search(text))
+
+
+# Words that make a question about the agency, even when it names one client ("how are my clients doing, and
+# why did Aura drop?"): such a first question keeps the new chat all-clients (QA3 G6).
+_AGENCY_WORDS = re.compile(
+    r"\b(clients|accounts|agency|agency's|all|every|everyone|each|across|overall|portfolio|others|other clients|"
+    r"the rest|rank|ranking|ranked|compared? (?:to|with) (?:the )?others|vs\.?|versus|which client|which clients|"
+    r"who(?:'s| is| are)?|biggest mover|movers|leaderboard|top \d+|bottom \d+)\b", re.I)
+
+
+def one_client_question(message: str) -> bool:
+    """Whether a question is clearly about one client only (no agency words): only such a first question
+    scopes a new chat to the client it names."""
+    return not _AGENCY_WORDS.search(message or "")
+
+
 async def _first_question(db, user_id: str, session_id: str) -> bool:
     """Whether the thread's only archived question so far is this turn's (form answers are never archived)."""
     try:
@@ -948,11 +977,19 @@ async def run_chat(
     # The agent's previous message, for "did it really put the confirm form up" (QA2 A4).
     previous_reply = next((m.get("content") for m in reversed(history[:-1]) if m.get("role") == "assistant"
                            and isinstance(m.get("content"), str)), None)
-    team_user_turn.set_message(None if nested else message, previous_reply)
+    fwd_in = frame.turn.forwarded if (nested and frame is not None) else None
+    if fwd_in and fwd_in.get("agent") == frame.agent and frame.depth == 1:
+        # The owner's press on this agent's own form, lifted into the asker's chat (QA3 G11): its paid tool may
+        # read it, with the form it answers as the previous message.
+        team_user_turn.set_message(fwd_in["message"], fwd_in["form"])
+    else:
+        team_user_turn.set_message(None if nested else message, previous_reply)
     # A sub-agent's per-run credit budget for paid tools, as the owner approved it on its card; none otherwise.
     team_user_turn.set_budget(frame.sub.credit_budget if frame is not None and frame.sub is not None else None)
     turn_parts = (_vision_parts(history_message, attachments)
                   if attachments and getattr(provider, "supports_vision", False) else None)
+    # "yo cutoff" / "you got cut off": the owner wants the last answer finished and sent whole (QA3 G10).
+    resend_note = RESEND_NOTE if (not nested and previous_reply and asks_for_resend(message)) else None
 
     # Durable archive (Admin console + analytics). Skip internal [UI_RESPONSE]
     # submissions — those are form answers, not real user questions, and the
@@ -1042,8 +1079,10 @@ async def run_chat(
                 # its own ("the biggest mover is Aura") keeps an all-clients thread all-clients (QA S15).
                 # And only on the thread's first question: a follow-up naming a client in an all-clients thread
                 # ("and Casey?") is a question about that client, not a move of the whole chat to it (QA A6).
-                if group and names_client(message, group.get("name"), gid) and await _first_question(
-                        db, user_id, session_id):
+                # And only when that question is clearly about the one client: an agency question that names a
+                # client on the way stays all-clients (QA3 G6). The client picker (client_group_id) scopes always.
+                if group and names_client(message, group.get("name"), gid) and one_client_question(message) \
+                        and await _first_question(db, user_id, session_id):
                     await conversation_log.tag_latest_user_turn(
                         db, session_id=session_id, user_id=user_id,
                         client_group_id=gid,
@@ -1087,10 +1126,12 @@ async def run_chat(
         # The first agent's answer is the reply itself, shown right below the map, so its box says
         # what it looked at instead of repeating the reply's opening words.
         labels = list(dict.fromkeys(t["label"] for t in step.get("tools") or []
-                                    if t.get("name") not in delegation.TOOL_NAMES or t["label"].startswith("Proposed")))
-        # A proposal tool only put a card up: "proposed an alert", never "looked at proposed an alert" (QA2 A12).
-        looked = [lbl for lbl in labels if not lbl.startswith("Proposed")]
-        proposed = [lbl for lbl in labels if lbl.startswith("Proposed")]
+                                    if t.get("name") not in delegation.TOOL_NAMES
+                                    or t["label"].startswith(team_route.OUTCOME_PREFIXES)))
+        # A proposal tool only put a card up: "proposed an alert", never "looked at proposed an alert" (QA2 A12),
+        # and one that was refused says so ("checked a custom metric: already exists as CPA", QA3 G7).
+        looked = [lbl for lbl in labels if not lbl.startswith(team_route.OUTCOME_PREFIXES)]
+        proposed = [lbl for lbl in labels if lbl.startswith(team_route.OUTCOME_PREFIXES)]
         parts = (["Looked at " + ", ".join(lbl[0].lower() + lbl[1:] for lbl in looked)] if looked else []) + \
             ([", ".join(p[0].lower() + p[1:] for p in proposed)] if proposed else [])
         own = "; ".join(parts)
@@ -1205,12 +1246,33 @@ async def run_chat(
             tool_schemas = tool_schemas + extra
             delegation_ctx = {"provider": provider, "tool_registry": tool_registry, "db": db,
                               "user_id": user_id, "mongo_client": mongo_client, "source": source,
-                              "session_id": session_id, "subs": subs, "locked": locked}
+                              "session_id": session_id, "subs": subs, "locked": locked,
+                              # this run's own tool results so far (the same list, filled as tools run): an ask's
+                              # premise is checked against them (ai/team/premise.py, QA3 G5)
+                              "tool_results": tool_results}
         offered = {s["function"]["name"] for s in tool_schemas}
         excluded = _SLACK_EXCLUDED_TOOLS if source == conversation_log.SOURCE_SLACK else frozenset()
         if excluded:
             tool_schemas = [s for s in tool_schemas if s["function"]["name"] not in excluded]
         logger.info(f"Page: {page} | tools: {[s['function']['name'] for s in tool_schemas]}")
+
+        fwd = (team_forms.forwarded(message, previous_reply, frame.agent)
+               if frame is not None and not nested else None)
+        if fwd is not None:
+            # The owner pressed a form another agent put up here (QA3 G11): that agent runs it now.
+            res = await delegation.forward_confirm(frame, delegation_ctx, fwd)
+            tool_results.append(res)
+            frame.step["tools"].append(team_route.tool_entry(f"ask_{fwd['agent']}", "Confirmed on the form"))
+            try:
+                parsed = json.loads(res)
+            except (TypeError, ValueError):
+                parsed = {}
+            name = team_defs.NAMES.get(fwd["agent"], "The agent")
+            reply = (f"**{name} ran it:** " + (parsed.get("answer") or "").strip()) if parsed.get("answer") else (
+                f"{name} could not run it this time: {parsed.get('note') or parsed.get('error') or 'try again'}.")
+            reply = team_grounding.polish(reply, results=tool_results, agency_chat=not client_group_id)
+            reply = team_forms.attach(reply, frame.turn.lifted_forms)
+            return await _finish(materialize_ui(reply, ui_blocks))
 
         for iteration in range(max_iterations + 1):
             # An agent run also stops on time: with too little of the reply's budget
@@ -1270,6 +1332,9 @@ async def run_chat(
             if turn_parts:
                 call_messages = list(call_messages)
                 call_messages[turn_index] = {"role": "user", "content": turn_parts}
+            elif resend_note:
+                call_messages = list(call_messages)
+                call_messages[turn_index] = {"role": "user", "content": f"{message}\n\n{resend_note}"}
 
             response = await provider.chat_completion(
                 messages=call_messages,
@@ -1288,7 +1353,11 @@ async def run_chat(
                 reply = reply.strip() or "I wasn't able to generate a response."
                 if frame is not None and not frame.helper and not _is_setup_chat(frame, page):
                     # What the owner wrote this turn grounds a figure too ("analyse 10 calls").
-                    grounds = [*tool_results, "" if nested else message]
+                    # So do this session's earlier turns (QA3 G10: a resent answer's counts came from the turn
+                    # before, and the guard cut them): earlier replies and tool results, never this draft.
+                    earlier = [str(m.get("content") or "") for m in history[:turn_index]
+                               if m.get("role") in ("assistant", "tool") and isinstance(m.get("content"), str)]
+                    grounds = [*tool_results, *earlier, "" if nested else message]
                     problems = team_grounding.check(
                         reply, results=grounds, tools_used=tools_used, steps=frame.turn.steps,
                         agent=frame.agent, has_targets_tool=team_grounding.TARGETS_TOOL in offered)
@@ -1304,6 +1373,8 @@ async def run_chat(
                                                     agent=frame.agent)
                     reply = team_grounding.polish(reply, results=tool_results,
                                                   agency_chat=not nested and not client_group_id)
+                    if not nested:
+                        reply = team_forms.attach(reply, frame.turn.lifted_forms)
                 reply = materialize_ui(reply, ui_blocks)
                 logger.info(f"Final reply length: {len(reply)} | preview: {reply[:120]!r}")
                 return await _finish(reply)
@@ -1469,7 +1540,7 @@ async def run_chat(
                 if frame is not None:
                     detail = (team_route.clip(str(args.get("question") or args.get("name") or ""), team_route.SUMMARY_MAX) or None
                               if tc.name in delegation.TOOL_NAMES else team_route.tool_detail(args))
-                    frame.step["tools"].append(team_route.tool_entry(tc.name, detail))
+                    frame.step["tools"].append(team_route.tool_entry(tc.name, detail, result))
                     frame.step["doing"] = None
                     frame.step["doing_kind"] = None
                     frame.turn.changed()

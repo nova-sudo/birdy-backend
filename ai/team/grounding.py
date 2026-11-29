@@ -101,13 +101,256 @@ def ensure_overview_shape(reply: str, bucket_line: str | None) -> str:
     return _bold_first_line(reply)
 
 
+# ── QA3: ready-made answer lines, ids, empty headings, funnel table and leak, compare dates ──
+
+def field_values(results: list[str], field: str) -> list[str]:
+    """Every non-empty string value of `field` in this run's tool results, in order (JSON-escaped text
+    read back, so a value holding newlines comes back whole)."""
+    found = []
+    for text in results:
+        for m in re.finditer(rf'"{re.escape(field)}"\s*:\s*"((?:[^"\\]|\\.)+)"', text or ""):
+            try:
+                found.append(json.loads(f'"{m.group(1)}"'))
+            except ValueError:
+                found.append(m.group(1))
+    return found
+
+
+_ID = r"(?:p_[0-9a-f]{12}|s_[0-9a-f]{10}|helper-[0-9a-f]{10})"
+_ID_PATTERNS = (
+    # a sentence that is only there to give the id: "Its proposal ID is p_…, waiting on you."
+    re.compile(rf"(?:^|(?<=[.!?:]\s))[ \t]*(?:its|the|this|that)\s+(?:(?:proposal|card)\s+)?id\s+is\s+`?{_ID}`?"
+               r"[^.!?\n]*[.!?]?", re.I | re.M),
+    # "(ID: p_…)", "[id p_…]", "(proposal p_…)"
+    re.compile(rf"\s*[(\[]\s*(?:(?:proposal|card)\s+)?(?:id\b)?\s*[:#=]?\s*`?{_ID}`?\s*[)\]]", re.I),
+    # ", its ID is p_…", "; the proposal id: p_…", " with id p_…"
+    re.compile(rf"\s*[,;]?\s*(?:and\s+|with\s+)?(?:(?:its|the|whose|this|that)\s+)?(?:(?:proposal|card)\s+)?"
+               rf"(?<![?&/=\w])id\s*(?:is\s+|[:=#]\s*)?`?{_ID}`?", re.I),
+    re.compile(rf"(?<![=/\w])`?{_ID}`?"),
+)
+_NAMED_BY_ID = re.compile(rf"\b(proposal|card)\s+`?{_ID}`?", re.I)   # "Proposal p_… is waiting" -> "The proposal …"
+
+
+def strip_internal_ids(reply: str) -> str:
+    """Proposal, step and helper ids out of the reply (QA3 G3: "its ID is p_2e34a2500852"): the owner sees the
+    card, never its id. Ids inside links are left alone."""
+    if not re.search(_ID, reply or ""):
+        return reply
+    text = _NAMED_BY_ID.sub(lambda m: ("The " if m.group(1)[0].isupper() else "the ") + m.group(1).lower(), reply)
+    for pat in _ID_PATTERNS:
+        text = pat.sub("", text)
+    text = re.sub(r"\(\s*\)|\[\s*\]", "", text)
+    text = re.sub(r"[ \t]+([.,;:!?])", r"\1", text)
+    text = re.sub(r"([,;:])(?=[.!?])", "", text)
+    text = re.sub(r"[ \t]+\n", "\n", re.sub(r"[ \t]{2,}", " ", text))
+    # a bullet or a line left holding only punctuation
+    return re.sub(r"(?m)^[ \t]*(?:[\-*•]+[ \t]*[.,;:]?|[.,;:])[ \t]*(?:\n|$)", "", text).strip() or reply
+
+
+_HEADING = re.compile(r"^\s*(?:#{1,6}\s+\S.*|\*\*[^*\n]{1,40}\*\*:?|__[^_\n]{1,40}__:?)\s*$")
+
+
+def _is_heading(line: str) -> bool:
+    s = line.strip()
+    return bool(_HEADING.match(line)) and not (s.startswith("**") and re.search(r"[.!?]\**:?$", s))
+
+
+def strip_empty_headings(reply: str) -> str:
+    """A heading with nothing under it (the next content line is another heading, or the reply ends) goes
+    (QA3 G2: an empty "Buckets" heading). A one-line reply is never a heading."""
+    lines = (reply or "").split("\n")
+    if sum(1 for ln in lines if ln.strip()) <= 1:
+        return reply
+    out = []
+    for i, ln in enumerate(lines):
+        if _is_heading(ln):
+            nxt = next((x for x in lines[i + 1:] if x.strip()), None)
+            if nxt is None or _is_heading(nxt):
+                continue
+            # A buckets heading whose bucket lines were taken out (strip_ungrounded_buckets) is empty too.
+            if re.search(r"bucket|act\W+watch\W+fine", ln, re.I) and not _GROUP_LINE.match(nxt):
+                continue
+        out.append(ln)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def _first_content(lines: list[str]) -> int | None:
+    return next((i for i, ln in enumerate(lines) if ln.strip()), None)
+
+
+def ensure_answer_line(reply: str, answer_line: str | None) -> str:
+    """The answer's first line is a bold answer: when the model opened with a heading or a plain line, the
+    tool's ready answer_line goes first (QA3 G1). Leading headings go either way (the format has none)."""
+    if not answer_line:
+        return reply
+    lines = reply.split("\n")
+    while (i := _first_content(lines)) is not None and lines[i].lstrip().startswith("#"):
+        del lines[i]
+    i = _first_content(lines)
+    if i is not None and lines[i].lstrip().startswith("**"):
+        return "\n".join(lines).strip()
+    if answer_line.strip() in reply:
+        return "\n".join(lines).strip()
+    return (answer_line.strip() + "\n\n" + "\n".join(lines).strip()).strip()
+
+
+_GROUP_LINE = re.compile(r"(?im)^[\s>*\-•#]*\**\s*(act|watch|fine|too early)\s*\**\s*·")
+_TAIL = re.compile(r"^\s*(?:[-*•]\s*)?(☐|\[ \]|open in birdy|birdy ·)|^\s*#{1,6}\s*(?:checklist|this week|next steps)", re.I)
+
+
+def ensure_groups(reply: str, bucket_line: str) -> str:
+    """For a tool whose bucket_line is the Act / Watch / Fine groups, one line each (get_ad_changes,
+    get_account_health): those lines, word for word, replace whatever bucket lines the model wrote, before the
+    checklist (QA3 G1)."""
+    if not bucket_line or "\n" not in bucket_line or not _several(bucket_line):
+        return reply
+    lines = [ln for ln in reply.split("\n") if not _GROUP_LINE.match(ln)]
+    at = next((i for i, ln in enumerate(lines) if _TAIL.match(ln)), len(lines))
+    block = bucket_line.strip().split("\n")
+    lines[at:at] = ([""] if at and lines[at - 1].strip() else []) + block + [""]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+_TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
+
+
+def replace_table(reply: str, table: str) -> str:
+    """The reply's first markdown table becomes the tool's ready table (QA3 G2: change columns held plain
+    numbers); with no table, it goes in after the first paragraph."""
+    lines = reply.split("\n")
+    start = next((i for i, ln in enumerate(lines) if _TABLE_ROW.match(ln)), None)
+    block = table.strip().split("\n")
+    if start is None:
+        i = _first_content(lines) or 0
+        end_par = next((j for j in range(i, len(lines)) if not lines[j].strip()), len(lines))
+        lines[end_par:end_par] = [""] + block + [""]
+    else:
+        end = start
+        while end < len(lines) and _TABLE_ROW.match(lines[end]):
+            end += 1
+        lines[start:end] = block
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+_STAGE_WORDS = {"impression": "impressions", "click": "clicks", "matched": "matched",
+                "contact": "contacted", "book": "booked", "show": "showed", "won": "won", "win": "won",
+                "lead": "leads"}
+_STAGE_RE = re.compile(r"\b(impressions?|clicks?|matched|contact(?:ed|s)?|book(?:ed|ings?)?|show(?:ed|s)?|won|wins?|"
+                       r"leads?)\b", re.I)
+
+
+def _stage_of(word: str) -> str:
+    w = word.lower()
+    for k, v in _STAGE_WORDS.items():
+        if w.startswith(k):
+            return v
+    return w
+
+
+_MATCHED = re.compile(r"\b(?:matched\s+leads?|leads?\s+matched(?:\s+in\s+birdy)?)\b", re.I)
+# A sentence: a full stop only ends it before a space or the line's end, so "4.3%" stays in one piece.
+_SENTENCE = re.compile(r"(?:[^.!?\n]|[.!?](?=\S))+[.!?]?")
+
+
+def _label_stage(label) -> str:
+    label = str(label or "")
+    if "matched" in label.lower():
+        return "matched"
+    words = _STAGE_RE.findall(label)
+    return _stage_of(words[0]) if words else label.lower()
+
+
+def strip_wrong_leaks(reply: str, leak: dict | None) -> tuple[str, bool]:
+    """Sentences calling a step other than the tool's `leak` a leak go (QA3 G2: matched -> booked was "a
+    significant leak" while its rate rose). (reply, whether any went)."""
+    if not leak:
+        return reply, False
+    want = (_label_stage(leak.get("from")), _label_stage(leak.get("to")))
+    dropped = False
+
+    def keep(m: re.Match) -> str:
+        nonlocal dropped
+        sent = m.group(0)
+        if "leak" not in sent.lower() or sent.lstrip().startswith("|"):
+            return sent
+        stages = [_stage_of(w) for w in _STAGE_RE.findall(_MATCHED.sub("matched", sent))]
+        if len(stages) < 2:
+            return sent
+        pair = tuple(stages[-2:])
+        if pair == want or want[1] in stages and want[0] in stages:
+            return sent
+        dropped = True
+        return ""
+
+    text = _SENTENCE.sub(keep, reply)
+    return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]{2,}", " ", text)).strip(), dropped
+
+
+def _funnel_parts(results: list[str]) -> tuple[str | None, dict | None, str | None]:
+    """(table, leak, answer_line) from the last funnel result this run, else Nones."""
+    for text in reversed(results):
+        if '"leak_text"' not in (text or ""):
+            continue
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            tables = field_values([text], "table")
+            return (tables[-1] if tables else None), None, (field_values([text], "answer_line") or [None])[-1]
+        if isinstance(parsed, dict):
+            return parsed.get("table"), parsed.get("leak"), parsed.get("answer_line")
+    return None, None, None
+
+
+_PCT_CHANGE = re.compile(r"[+\-−]\s?\d+(?:\.\d+)?\s?%")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _says_date(reply: str, iso: str) -> bool:
+    y, m, d = iso.split("-")
+    mon, day = _MONTHS[int(m) - 1], str(int(d))
+    low = reply.lower()
+    return iso in reply or bool(re.search(
+        rf"\b{day}(?:st|nd|rd|th)?\s+{mon.lower()}|\b{mon.lower()}[a-z]*\.?\s+{day}(?:st|nd|rd|th)?\b|"
+        rf"\b{int(d):02d}/{int(m):02d}\b|\b{day}/{int(m)}\b", low))
+
+
+def ensure_window_text(reply: str, window_text: str | None) -> str:
+    """An answer that gives a % change states both windows: when the reply leaves a compared date out, the
+    tool's window_text goes in under the first line (QA3 G8)."""
+    if not window_text or not _PCT_CHANGE.search(_UI_BLOCK.sub("", reply or "")):
+        return reply
+    dates = re.findall(r"\d{4}-\d{2}-\d{2}", window_text)
+    if not dates or all(_says_date(reply, d) for d in dates):
+        return reply
+    lines = reply.split("\n")
+    i = _first_content(lines) or 0
+    lines.insert(i + 1, f"Dates: {window_text}.")
+    return "\n".join(lines)
+
+
 def polish(reply: str, *, results: list[str], agency_chat: bool) -> str:
     reply = strip_example_lines(reply)
+    reply = strip_internal_ids(reply)
     if agency_chat:
         reply = strip_agency_chat_redirect(reply)
+    table, leak, funnel_answer = _funnel_parts(results)
+    if table and str(table).lstrip().startswith("|"):
+        reply = replace_table(reply, table)
+    if leak:
+        reply, dropped = strip_wrong_leaks(reply, leak)
+        if dropped and funnel_answer and funnel_answer not in reply:
+            reply = f"{funnel_answer}\n\n{reply}".strip()
+    answers = field_values(results, "answer_line")
+    if answers:
+        reply = ensure_answer_line(reply, answers[-1])
     lines = real_bucket_lines(results)
     if lines:
+        reply = ensure_groups(reply, lines[-1])
         reply = ensure_overview_shape(reply, lines[-1])
+    windows = field_values(results, "window_text")
+    if windows:
+        reply = ensure_window_text(reply, windows[-1])
+    reply = strip_empty_headings(reply)
     return re.sub(r"\n{3,}", "\n\n", reply).strip() or reply
 
 
@@ -152,8 +395,9 @@ def strip_call_count_sentences(reply: str, counts: list[str]) -> str:
     sentence = re.compile(rf"[^.!?\n]*(?<![\d,])(?:{nums})(?![\d,])[^.!?\n]*[.!?]?")
     text = sentence.sub("", reply)
     text = re.sub(r"(?m)^[\s\-*•|]*$\n?", "", text)
-    note = "I couldn't check call counts in this reply; ask again and I'll read them."
-    return (re.sub(r"\n{3,}", "\n\n", text).strip() + "\n\n" + note).strip()
+    # Only the ungrounded sentences go, silently (QA3 G10: "I couldn't check call counts in this reply; ask
+    # again and I'll read them" confused the owner on a follow-up).
+    return re.sub(r"\n{3,}", "\n\n", text).strip() or reply
 
 
 # ── A2: "on track" ───────────────────────────────────────────────────────────
@@ -230,16 +474,54 @@ def check(reply: str, *, results: list[str], tools_used: list[str], steps: list[
     return problems
 
 
+_FIGURE = re.compile(r"[£$€]?\d[\d,]*(?:\.\d+)?%?")
+
+
+def uses_findings(reply: str, answer: str) -> bool:
+    """Whether the reply already carries an asked agent's findings: two or more of its figures (counts,
+    percents, money; not years or dates) are in the reply (QA3 G9: "Birdy found: …" repeated the answer)."""
+    def figures(text):
+        text = re.sub(r"\d{4}-\d{2}-\d{2}", " ", text or "")
+        return {f.strip(",").replace(",", "") for f in _FIGURE.findall(text)
+                if not re.fullmatch(r"(?:19|20)\d\d", f.strip(",")) and len(f.strip(",%£$€")) >= 1}
+    mine, theirs = figures(reply), figures(answer)
+    theirs = {f for f in theirs if f.strip("%£$€") not in {"0", "1", "2"}}
+    if not theirs:
+        return False
+    return len(mine & theirs) >= min(2, len(theirs))
+
+
+def finding_text(answer: str, summary: str = "", limit: int = 400) -> str:
+    """The first whole sentences of an asked agent's answer, at most `limit` characters, never cut mid-sentence
+    and never ending on a lead-in ("Here are the key findings:") (QA3 G9)."""
+    text = _UI_BLOCK.sub("", answer or "").strip() or (summary or "").strip()
+    text = re.sub(r"\s+", " ", re.sub(r"(?m)^\s*(?:[#>|\-*•]+|\d+\.)\s*", "", text))
+    sentences = re.findall(r"(?:[^.!?:]|[.!?:](?=\S))+[.!?:]?", text)
+    out = []
+    for sent in sentences:
+        sent = sent.strip()
+        if not sent:
+            continue
+        if sent.endswith(":"):
+            break                       # a lead-in to a list we don't carry: stop before it
+        if len(" ".join([*out, sent])) > limit:
+            break
+        out.append(sent)
+        if len(out) == 2:
+            break
+    found = " ".join(out).strip()
+    return found if re.search(r"[.!?]$", found) else ""
+
+
 def fallback(reply: str, *, results: list[str], steps: list[dict], agent: str) -> str:
     """After the redo: cut call counts still ungrounded and add findings still left out."""
     reply = strip_call_count_sentences(reply, ungrounded_call_counts(reply, results))
     for s in missing_findings(reply, steps, agent):
-        text = (s.get("summary") or "").strip()
-        answer = (s.get("answer") or "").strip()
-        first = re.split(r"(?<=[.!?])\s", answer, maxsplit=2)
-        found = " ".join(first[:2]).strip() if answer else text
+        if uses_findings(reply, s.get("answer") or ""):
+            continue
+        found = finding_text(s.get("answer") or "", s.get("summary") or "")
         if found:
-            reply = f"{reply.rstrip()}\n\n**{s['name']} found:** {found[:400]}"
+            reply = f"{reply.rstrip()}\n\n**{s['name']} found:** {found}"
     return reply
 
 

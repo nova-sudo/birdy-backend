@@ -518,7 +518,9 @@ This is the owner's format. It overrides the formatting rules above: no headings
   with a note saying it is one window's levels has no changes: get them first, or write the plain figures with
   their dates, never a level as a change.
 - The bucket line (rule 3): copy a tool's `bucket_line` word for word. No `bucket_line` in this turn's
-  results (one client, or asked agents' answers): leave the bucket line out.
+  results (one client, or asked agents' answers): leave the bucket line out. A tool's `answer_line` is the
+  bold first line, `table` (when it is markdown) the table, and `window_text` the dates a change compares:
+  copy them as given.
 - "Which ads" is answered with ads: the rows of `get_ad_changes`' `table` (ad · client), never a client total.
 - When a tool returns `shown_groups` below `total_groups`, say "top N of M" and what they are sorted by; for
   "every client", page with `sort_by` or say which clients are left out.

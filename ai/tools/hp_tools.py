@@ -14,7 +14,8 @@ zombie-lead source rather than a win.
 
 from datetime import date, timedelta
 
-from ai.tools.date_args import DateArgError, describe, parse_window, previous_window, window_info
+from ai.tools.date_args import (DateArgError, compare_window_text, describe, parse_window, previous_window,
+                                 window_info)
 from ai.tools.registry import registry
 from services.hp_members import ANSWERED_MIN_SECONDS
 from ai.config import MAX_RESULT_ITEMS
@@ -257,14 +258,15 @@ async def get_call_trend(db, user_id, days=7, periods=2, group_ids=None, start_d
         "days_per_period": days,
         "periods": totals,                                   # newest first
         "change_pct_latest_vs_previous": {k: _change(totals[0][k], totals[1][k]) for k in (*_SUMMED, "talk_min")},
+        # The two windows that change compares, for the answer to state (QA3 G8).
+        "window_text": compare_window_text(spans[0][0], spans[0][1], spans[1][0], spans[1][1]),
         "clients": clients[:TREND_CLIENTS], "total_clients": len(clients), "shown_clients": min(len(clients), TREND_CLIENTS),
         "clients_order": order, "clients_fell": fell, "clients_rose": rose,
-        "note": "Periods and each client's calls/answered lists are newest first, each with its weekdays "
-                "(from/to): name days by them. Without explicit dates, full days only and today is left out. "
+        "note": "Newest first; periods carry weekdays (from/to), window_text both windows: state them "
+                "with any change. Full days only unless dates are given. "
                 f"{ANSWERED_NOTE} calls_change = newest period minus the one before; to explain a drop, name only "
-                "clients whose calls_change is negative. Active clients with a call centre only. These "
-                "are calls only: closed deals (won) and open opportunities come from get_ghl_opportunity_stats "
-                "or get_ghl_opp_stats_windowed, and lead counts are not here.",
+                "clients whose calls_change is negative. Active clients with a call centre only. Calls only: deals "
+                "come from get_ghl_opportunity_stats or get_ghl_opp_stats_windowed; no lead counts here.",
     }
 
 

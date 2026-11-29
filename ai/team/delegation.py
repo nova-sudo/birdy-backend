@@ -24,6 +24,7 @@ and the asking agent is told to answer with what it has.
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 
@@ -378,10 +379,17 @@ async def handle(name: str, args: dict, frame: rt.Frame, ctx: dict) -> str:
         return _result(False, error=why)
 
     db, user_id = ctx["db"], ctx["user_id"]
-    extra = window_text(window) + change_text(window, question) + await booked_text(db, user_id, key, question)
     ok, gid, gname, scope_note = await _resolve_client(db, user_id, frame, args.get("client"))
     if not ok:
         return _result(False, error=scope_note)
+    # QA3 G5: a drop / rise the asker's own figures this reply contradict is asked as "what changed".
+    from ai.team import premise as team_premise
+    question, premise_note = team_premise.neutral_ask(question, ctx.get("tool_results"), gid, gname, window)
+    if premise_note:
+        args["question"] = question      # the route shows the question as sent
+        scope_note = f"{scope_note} {premise_note}".strip()
+    extra = (window_text(window) + change_text(window, question) + await booked_text(db, user_id, key, question)
+             + complaint_text(question))
     if sub and sub.client_group_ids and gid not in sub.client_group_ids:
         return _result(False, error=f"{sub.name} only covers some clients; this question is outside them.")
 
@@ -536,13 +544,23 @@ async def _run_nested(frame: rt.Frame, ctx: dict, *, key: str, display: str, que
                        agent=display, note=note, proposals=new_props)
 
     answer, summary = rt.split_summary(out.get("reply") or "")
+    # QA3 G11: an asked agent's form goes to the owner as a real form under the reply, never as raw text in the
+    # route panel or a "let me know which" in the asker's answer.
+    from ai.team import forms as team_forms
+    answer, forms = team_forms.lift(answer, owner=key, client_group_id=gid, about=question)
+    if forms:
+        turn.lifted_forms.extend(forms)
     step.update(status="done", answer=answer, summary=summary or rt.summarize(answer) or "Answered")
     turn.changed()
     notes = [scope_note] if scope_note else []
+    if forms:
+        notes.append(team_forms.FORM_NOTE.format(who=display))
     if new_props:
         notes.append(CARDS_HERE_NOTE.format(who=display))
     if not helper and frame.agent in OWN_AREA_GAPS:
         notes.append(OWN_AREA_GAPS[frame.agent])
+    if is_complaint_question(question):
+        notes.append(COMPLAINT_NOTE)
     return _result(True, agent=display, answer=rt.clip(answer, ANSWER_MAX_CHARS), proposals=new_props,
                    grounding=ASK_GROUNDING, **({"note": " ".join(notes)} if notes else {}))
 
@@ -557,12 +575,42 @@ def ask_window(args: dict, frame: rt.Frame) -> tuple[dict | None, str | None]:
     itself was asked about. (window or None, error or None)."""
     start, end = (args or {}).get("start_date"), (args or {}).get("end_date")
     if not start and not end:
-        return frame.window, None
+        return _complete_days(frame.window), None
     start, end = str(start or end).strip(), str(end or start).strip()   # one date alone is a one-day window
     _, bad = window_line(start, end)
     if bad:
         return None, bad
-    return {"start_date": start, "end_date": end}, None
+    return _complete_days({"start_date": start, "end_date": end}), None
+
+
+def _complete_days(window: dict | None) -> dict | None:
+    """A window that runs to today ends yesterday instead: today is still filling in (QA3 G13: a delegated
+    1-29 Nov on the 29th). A window of today alone stays."""
+    if not window or not window.get("end_date"):
+        return window
+    from datetime import date, timedelta
+    try:
+        s, e = date.fromisoformat(window["start_date"]), date.fromisoformat(window["end_date"])
+    except (KeyError, TypeError, ValueError):
+        return window
+    today = date.today()
+    if e >= today and s < today:
+        return {**window, "start_date": s.isoformat(), "end_date": (today - timedelta(days=1)).isoformat()}
+    return window
+
+
+def previous_for(s, e):
+    """The window a change is measured against: for a month to date (the 1st to a day of the same month) the
+    same days of the month before (1-28 Nov against 1-28 Oct, cut to that month's length); for any other
+    window the same number of days just before (QA3 G13)."""
+    import calendar
+    from datetime import date, timedelta
+    if s.day == 1 and (s.year, s.month) == (e.year, e.month) and e.day < calendar.monthrange(e.year, e.month)[1]:
+        py, pm = (s.year, s.month - 1) if s.month > 1 else (s.year - 1, 12)
+        last = calendar.monthrange(py, pm)[1]
+        return date(py, pm, 1), date(py, pm, min(e.day, last))
+    days = (e - s).days + 1
+    return s - timedelta(days=days), s - timedelta(days=1)
 
 
 _CHANGE_WORDS = ("fell", "fall", "drop", "dropped", "down", "rose", "rise", "up ", "why", "change", "changed",
@@ -575,15 +623,41 @@ def change_text(window: dict | None, question: str) -> str:
     q = f" {question.lower()} "
     if not window or not any(w in q for w in _CHANGE_WORDS):
         return ""
-    from datetime import date, timedelta
+    from datetime import date
     s, e = date.fromisoformat(window["start_date"]), date.fromisoformat(window["end_date"])
-    days = (e - s).days + 1
-    ps, pe = s - timedelta(days=days), s - timedelta(days=1)
-    return (f"\n\nThis asks about a change: compare {s.isoformat()}..{e.isoformat()} with the {days} days before "
+    ps, pe = previous_for(s, e)
+    before = ("the same days of the month before" if ps.month != s.month and ps.day == 1 and s.day == 1
+              and (pe - ps) == (e - s) else f"the {(e - s).days + 1} days before")
+    return (f"\n\nThis asks about a change: compare {s.isoformat()}..{e.isoformat()} with {before} "
             f"({ps.isoformat()}..{pe.isoformat()}) using compare_periods(start_a={ps.isoformat()}, "
             f"end_a={pe.isoformat()}, start_b={s.isoformat()}, end_b={e.isoformat()}), and give the % changes it "
             "returns. Never write a level as a change. If the figures show no such change (nothing fell, or it "
             "rose), say so first and explain what did change; never explain a change that did not happen.")
+
+
+# QA3 G12: "why do their clients keep complaining?" came back as "likely due to a drop in call volume", a cause
+# no data showed. A question about what people say or feel is answered from the calls themselves first.
+_COMPLAINT = re.compile(r"\b(complain\w*|unhappy|angry|upset|annoyed|frustrat\w*|objection\w*|feedback|reviews?|"
+                        r"what (?:are|do) (?:they|people|leads|clients|customers) say\w*|why (?:do|are) (?:they|leads|"
+                        r"people|customers|clients) (?:not|never|keep))\b", re.I)
+COMPLAINT_TEXT = (
+    "\n\nThis asks what people say or feel on the calls. Before anything else read the free, cached call content "
+    "for this client and period: get_objection_patterns, then get_call_transcripts or get_call_analyses. Say "
+    "what they show (quote a line or two) and what they can't (how many calls they cover out of how many). Name a "
+    "cause only when a transcript, analysis or pattern shows it; call volume, spend or lead counts are not a "
+    "cause of complaints. If nothing cached shows why, say the calls on file don't show it, and only then offer a "
+    "paid analysis with its confirm form.")
+COMPLAINT_NOTE = ("This was a question about complaints or what people say: give only the causes the answer quotes "
+                  "from calls. If it shows none, say the calls on file don't show why; never offer a likely cause "
+                  "of your own (call volume, spend or leads are not one).")
+
+
+def is_complaint_question(question: str) -> bool:
+    return bool(_COMPLAINT.search(question or ""))
+
+
+def complaint_text(question: str) -> str:
+    return COMPLAINT_TEXT if is_complaint_question(question) else ""
 
 
 def window_text(window: dict | None) -> str:
@@ -898,3 +972,27 @@ async def _run_child(child: rt.Frame, question: str, ctx: dict) -> dict:
         client_group_id=child.client_group_id, client_name=child.client_name, source=ctx.get("source"),
         agent=child.agent, _frame=child,
     )
+
+
+async def forward_confirm(frame: rt.Frame, ctx: dict, fwd: dict) -> str:
+    """The owner pressed the confirm on a form another agent put up in this chat (QA3 G11): that agent runs now,
+    asked directly (whatever the usual ask edges), and its paid tool sees the owner's press as its own turn's."""
+    from ai.team import user_turn as team_user_turn
+    key = fwd["agent"]
+    if key not in defs.AGENT_KEYS or key == frame.agent:
+        return _result(False, error="That form is not another agent's.")
+    gid, gname = fwd.get("client_group_id"), None
+    if gid:
+        g = await ctx["db"]["client_groups"].find_one({"user_id": ctx["user_id"], "id": gid}, {"name": 1})
+        gname = (g or {}).get("name")
+        if g is None:
+            gid = None
+    frame.turn.forwarded = {"agent": key, "message": f"{team_user_turn.UI_RESPONSE} {json.dumps(fwd.get('values') or {})}",
+                            "form": fwd.get("form") or ""}
+    choice = ", ".join(f"{k}: {v}" for k, v in (fwd.get("values") or {}).items()) or "confirmed"
+    question = (f"The owner pressed the confirm button on the form you put up ({choice}). Run what you offered now, "
+                f"with exactly that choice{f' for {gname}' if gname else ''}, and answer with what it found. "
+                f"What you were asked: {fwd.get('about') or 'see your form'}")
+    frame.turn.asks += 1
+    return await _run_nested(frame, ctx, key=key, display=defs.NAMES.get(key, key), question=question, gid=gid,
+                             gname=gname, sub=None)

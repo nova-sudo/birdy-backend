@@ -173,3 +173,126 @@ def agency_totals(rows: list[dict]) -> dict:
             sums.pop(key, None)
     stages, leak = stages_from(sums)
     return {"stages": stages, "biggest_leak": leak}
+
+
+# ── QA3 G2: the leak against the previous period, and the answer's table ─────
+
+_STEP_KEYS = CRM_STAGES   # the steps a leak is judged on (see stages_from)
+
+
+def _short(day: str) -> str:
+    d = date.fromisoformat(day)
+    return f"{d.day} {d.strftime('%b')}"
+
+
+def _span(start: str, end: str) -> str:
+    if start == end:
+        return _short(start)
+    s, e = date.fromisoformat(start), date.fromisoformat(end)
+    return f"{s.day}–{_short(end)}" if (s.year, s.month) == (e.year, e.month) else f"{_short(start)}–{_short(end)}"
+
+
+def previous_window(start: str, end: str) -> tuple[str, str]:
+    """The same number of days just before [start, end]."""
+    s, e = date.fromisoformat(start), date.fromisoformat(end)
+    days = (e - s).days + 1
+    return (s - timedelta(days=days)).isoformat(), (s - timedelta(days=1)).isoformat()
+
+
+def _pct(now, before) -> str:
+    if before in (None, 0) or now is None:
+        return "new" if (now and before == 0) else "n/a"
+    return f"{(now - before) / before * 100:+.0f}%"
+
+
+def leak_vs_previous(stages: list[dict], before: list[dict] | None) -> dict | None:
+    """The step that got worst: the biggest fall in step rate (share kept of the stage before) against the
+    previous period, in points. With no previous period, or when no step fell, the lowest step rate, saying
+    so. {from, to, kept_pct, kept_pct_before, change_pts, basis} or None when no step has a rate."""
+    prev = {s["key"]: s for s in before or []}
+    steps = []
+    for i, st in enumerate(stages):
+        if st["key"] not in _STEP_KEYS or st.get("from_previous_pct") is None or i == 0:
+            continue
+        b = prev.get(st["key"])
+        rate_before = (b or {}).get("from_previous_pct")
+        # Only a like-for-like step: the same stage before it in both periods.
+        if b is not None and before and [x["key"] for x in before].index(st["key"]) > 0:
+            pb = before[[x["key"] for x in before].index(st["key"]) - 1]["key"]
+            if pb != stages[i - 1]["key"]:
+                rate_before = None
+        steps.append({"from": stages[i - 1]["label"], "to": st["label"], "kept_pct": st["from_previous_pct"],
+                      "kept_pct_before": rate_before, "lost": st.get("lost"),
+                      "change_pts": (round(st["from_previous_pct"] - rate_before, 1)
+                                     if rate_before is not None else None)})
+    if not steps:
+        return None
+    fell = [s for s in steps if s["change_pts"] is not None and s["change_pts"] < 0]
+    if fell:
+        worst = min(fell, key=lambda s: s["change_pts"])
+        return {**worst, "basis": "the biggest fall in step rate against the previous period"}
+    worst = min(steps, key=lambda s: s["kept_pct"])
+    compared = any(s["change_pts"] is not None for s in steps)
+    return {**worst, "basis": ("no step rate fell against the previous period: this is the lowest step rate, "
+                               "and it did not get worse" if compared else
+                               "the lowest step rate (no previous period to compare)")}
+
+
+def leak_text(leak: dict | None) -> str:
+    if not leak:
+        return "no step after the lead has data to judge"
+    text = f"{leak['from']} → {leak['to']}, {leak['kept_pct']:g}% kept"
+    if leak.get("kept_pct_before") is not None:
+        text += f" (was {leak['kept_pct_before']:g}%, {leak['change_pts']:+g} pts)"
+    return text
+
+
+def funnel_table(stages: list[dict], before: list[dict] | None, start: str, end: str,
+                 prev_start: str | None, prev_end: str | None) -> str:
+    """The answer's funnel table as markdown, with its real headers: counts for both periods, the count's %
+    change, and the step rates (share of the stage before) for both."""
+    prev = {s["key"]: s for s in before or []}
+    now_h, before_h = _span(start, end), (_span(prev_start, prev_end) if prev_start else None)
+    if before_h:
+        head = (f"| Stage | {now_h} | {before_h} | Change | Step rate {now_h} | Step rate {before_h} |\n"
+                "|---|---|---|---|---|---|")
+    else:
+        head = f"| Stage | {now_h} | Step rate |\n|---|---|---|"
+    lines = [head]
+    for st in stages:
+        rate = f"{st['from_previous_pct']:g}%" if st.get("from_previous_pct") is not None else "—"
+        if before_h:
+            b = prev.get(st["key"])
+            bc = f"{b['count']:,}" if b else "—"
+            brate = f"{b['from_previous_pct']:g}%" if b and b.get("from_previous_pct") is not None else "—"
+            lines.append(f"| {st['label']} | {st['count']:,} | {bc} | {_pct(st['count'], (b or {}).get('count'))} "
+                         f"| {rate} | {brate} |")
+        else:
+            lines.append(f"| {st['label']} | {st['count']:,} | {rate} |")
+    return "\n".join(lines)
+
+
+def answer_line(who: str, leak: dict | None, start: str, end: str) -> str:
+    span = _span(start, end)
+    if not leak:
+        return f"**{who}'s funnel has no step after the lead to judge** for {span}."
+    if leak["basis"].startswith("the biggest fall"):
+        return (f"**{who}'s biggest leak is {leak['from']} → {leak['to']}**: {leak['kept_pct']:g}% kept in {span}, "
+                f"down from {leak['kept_pct_before']:g}% ({leak['change_pts']:+g} pts).")
+    if leak.get("kept_pct_before") is not None:
+        return (f"**No step of {who}'s funnel got worse** in {span}; the lowest step is {leak['from']} → "
+                f"{leak['to']} at {leak['kept_pct']:g}% kept (was {leak['kept_pct_before']:g}%).")
+    return f"**{who}'s weakest step is {leak['from']} → {leak['to']}**: {leak['kept_pct']:g}% kept in {span}."
+
+
+def with_previous(stages: list[dict], before: list[dict] | None, who: str, start: str, end: str,
+                  prev_start: str | None, prev_end: str | None) -> dict:
+    """The fields the funnel tool adds for the answer: leak (against the previous period), table, answer_line."""
+    leak = leak_vs_previous(stages, before)
+    return {"leak": leak, "leak_text": leak_text(leak),
+            "previous_window": {"start": prev_start, "end": prev_end} if prev_start else None,
+            "table": funnel_table(stages, before, start, end, prev_start, prev_end),
+            "answer_line": answer_line(who, leak, start, end),
+            "answer_note": ("Copy answer_line as the first line and `table` as the table, word for word. The leak is "
+                            "`leak` only: never call another step a leak, and never call a step whose rate rose "
+                            "a leak.")}

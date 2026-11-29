@@ -123,14 +123,29 @@ async def funnel(client: str | None = None, start_date: str | None = None, end_d
         raise ToolError("start must not be after end")
     group = await _group(db, user_id, client) if client else None
     out = await full_funnel.build(db, user_id, mongo_client, [group["id"]] if group else None, start, end)
+    # QA3 G2: the same funnel for the days just before, so the leak is a real change and the table is ready.
+    prev_start, prev_end = full_funnel.previous_window(start, end)
+    try:
+        before = await full_funnel.build(db, user_id, mongo_client, [group["id"]] if group else None,
+                                         prev_start, prev_end)
+    except Exception:
+        before = None
     if group is None:
         rows = out["clients"]
+        agency = full_funnel.agency_totals(rows)
+        agency_before = full_funnel.agency_totals(before["clients"]) if before else None
         return {"window": out["window"], "start": start, "end": end, "group_name": "All clients",
-                "agency": full_funnel.agency_totals(rows),
+                **full_funnel.with_previous(agency["stages"], (agency_before or {}).get("stages"), "The agency",
+                                            start, end, prev_start if before else None, prev_end if before else None),
+                "agency": agency,
                 "clients": [full_funnel.compact(r) for r in rows[:full_funnel.MAX_CLIENT_ROWS]],
                 "clients_total": len(rows), "definitions": out["definitions"], "basis": out["basis"],
                 **({"errors": out["errors"]} if out.get("errors") else {})}
     row = (out["clients"] or [{"group_id": group["id"], "group_name": group.get("name"), "stages": []}])[0]
+    row_before = next((r for r in (before or {}).get("clients") or [] if r.get("group_id") == row["group_id"]), None)
+    row = {**row, **full_funnel.with_previous(row["stages"], (row_before or {}).get("stages"),
+                                              row.get("group_name") or "This client", start, end,
+                                              prev_start if before else None, prev_end if before else None)}
     result = {**row, "applicable": True, "start": start, "end": end, "window": out["window"],
               "definitions": out["definitions"], "basis": out["basis"], **({"errors": out["errors"]} if out.get("errors") else {})}
     try:

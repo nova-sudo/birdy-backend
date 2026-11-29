@@ -115,6 +115,26 @@ async def gather_pair(db, user_id, preset_a=None, preset_b=None, group_ids=None,
 _TOTAL_KEYS = ("spend", "impressions", "clicks", "reach", "results", "total_leads")
 
 
+def window_text_for(header: dict | None, preset_a=None, preset_b=None, start_a=None, end_a=None, start_b=None,
+                    end_b=None) -> str | None:
+    """The comparison's two windows as one line (later first) for the answer to copy (QA3 G8), from the windows
+    served when the header has them, else the dates asked for."""
+    from ai.tools.date_args import compare_window_text
+    header = header or {}
+    wa, wb = header.get("window_a") or {}, header.get("window_b") or {}
+    if wa.get("start") and wb.get("start"):
+        return compare_window_text(wb["start"], wb.get("end") or wb["start"], wa["start"], wa.get("end") or wa["start"])
+    if start_a and start_b:
+        return compare_window_text(start_b, end_b or start_b, start_a, end_a or start_a)
+    pa, pb = header.get("preset_a") or preset_a, header.get("preset_b") or preset_b
+    if pa and pb:
+        from core.constants import ghl_date_bounds
+        a, b = ghl_date_bounds(pa), ghl_date_bounds(pb)
+        if a[0] and b[0]:
+            return compare_window_text(b[0], b[1], a[0], a[1])
+    return None
+
+
 async def compare_periods(db, user_id, preset_a=None, preset_b=None, group_ids=None,
                           start_a=None, end_a=None, start_b=None, end_b=None):
     """
@@ -162,6 +182,7 @@ async def compare_periods(db, user_id, preset_a=None, preset_b=None, group_ids=N
         "preset_b": header.get("preset_b"),
         **{k: v for k, v in header.items() if k not in ("preset_a", "preset_b")},
         "total_groups": len(per_group),
+        "window_text": window_text_for(header, preset_a, preset_b, start_a, end_a, start_b, end_b),
     }
 
 

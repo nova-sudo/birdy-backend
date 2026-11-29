@@ -576,11 +576,63 @@ _BUCKET_LABELS = (("kill_candidate", "Kill"), ("scale_candidate", "Scale"), ("ho
                   ("too_early", "Too early"), ("no_target", "No target"))
 
 
-def _bucket_line(counts: dict) -> str:
-    """The answer format's bucket line for ads, with every ad that spent: act = kill, watch = hold or no
-    target, fine = scale, and too early apart."""
-    return (f"Act · {counts['kill_candidate']} (kill) / Watch · {counts['hold'] + counts['no_target']} / "
-            f"Fine · {counts['scale_candidate']} (scale) / Too early · {counts['too_early']}")
+def _bucket_line(counts: dict, rows: list | None = None) -> str:
+    """The answer format's bucket lines for ads, one line a group, with every ad that spent: act = kill,
+    watch = hold or no target, fine = scale, and too early apart. With `rows`, each line names its worst one
+    or two ads (Act and Watch: the highest CPL against target first) or best (Fine: the lowest), so the
+    answer copies the groups whole (QA3 G1: kill/scale answers had no Act/Watch/Fine groups)."""
+    watch = counts['hold'] + counts['no_target']
+    if rows is None:
+        return (f"Act · {counts['kill_candidate']} (kill) / Watch · {watch} / "
+                f"Fine · {counts['scale_candidate']} (scale) / Too early · {counts['too_early']}")
+
+    def ratio(r):
+        t, cpl = r.get("target_cpl"), r["now"].get("cpl")
+        if not r["now"].get("leads"):
+            return float("inf")
+        return (cpl / t) if (t and cpl is not None) else (cpl or 0)
+
+    def names(signals, best=False, n=2):
+        picked = sorted((r for r in rows if r["signal"] in signals), key=ratio, reverse=not best)[:n]
+        return ", ".join(f"{r['ad']} · {r['client']}" for r in picked)
+
+    def line(label, count, signals, best=False):
+        named = names(signals, best) if count else ""
+        return f"{label} · {count}" + (f" — {named}" if named else "")
+
+    return "\n".join([
+        line("Act", counts["kill_candidate"], ("kill_candidate",)) + (" (kill)" if counts["kill_candidate"] else ""),
+        line("Watch", watch, ("hold", "no_target")),
+        line("Fine", counts["scale_candidate"], ("scale_candidate",), best=True)
+        + (" (scale)" if counts["scale_candidate"] else ""),
+        f"Too early · {counts['too_early']} (not enough data to judge yet)",
+    ])
+
+
+def _ad_answer_line(rows: list, counts: dict, start: str, end: str) -> str:
+    """The answer's first line, ready to copy (QA3 G1): the kill / scale verdict in bold, then the worst ad
+    with its own window figures."""
+    total = len(rows)
+    kill, scale, early = counts["kill_candidate"], counts["scale_candidate"], counts["too_early"]
+    span = f"{start} to {end}"
+    if not total:
+        return f"**No ad spent from {span}**, so there is nothing to kill or scale."
+    if not kill and not scale:
+        return (f"**No ad is ready to kill or scale** from {span}: {early} of {total} ads that spent are too early "
+                "to judge, the rest sit between the two.")
+    head = (f"**Kill {kill}, scale {scale}**" if kill and scale else
+            f"**Kill {kill}**, none to scale" if kill else f"**Scale {scale}**, none to kill")
+    head += f" of {total} ads that spent from {span}"
+    pick = next((r for r in rows if r["signal"] == ("kill_candidate" if kill else "scale_candidate")), None)
+    if pick is None:
+        return head + "."
+    cur = pick.get("currency")
+    bits = [f"{_money_text(pick['now']['spend'], cur)} spent", f"{int(pick['now']['leads'])} leads"]
+    if pick["now"].get("leads") and pick["now"].get("cpl") is not None:
+        bits.append(f"CPL {_money_text(pick['now']['cpl'], cur)}"
+                    + (f" against a {_money_text(pick['target_cpl'], cur)} target" if pick.get("target_cpl") else ""))
+    which = "biggest kill" if pick["signal"] == "kill_candidate" else "biggest scale"
+    return f"{head}; {which} is {pick['ad']} · {pick['client']} ({', '.join(bits)})."
 
 
 def _pct_text(ch: dict | None, key: str) -> str:
@@ -707,7 +759,8 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
         # The answer's table and buckets, ready to copy: ad rows (never client totals), real counts.
         "table": _ad_table(rows),
         "buckets": {label: counts[s] for s, label in _BUCKET_LABELS if counts[s]},
-        "bucket_line": _bucket_line(counts),
+        "answer_line": _ad_answer_line(rows, counts, start, end),
+        "bucket_line": _bucket_line(counts, rows),
         "bucket_lists": bucket_lists,
         "ads": shown, "ads_with_spend": len(rows), "shown": len(shown), "sorted_by": "spend",
         "counts": {k: v for k, v in counts.items() if v}, "stopped_since_previous": stopped,
@@ -723,7 +776,8 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
                   "target_cpl is the client's own target, else the top of its derived band (get_cpl_targets). "
                   "Counts cover every ad with spend in the window. `table` is the answer's table (one row per ad, "
                   "kill then scale: spend, impressions, leads and cpl are the window's own figures in the client's "
-                  "currency, *_change the % changes), `bucket_line` its bucket line, word for word, and `bucket_lists` "
+                  "currency, *_change the % changes), `answer_line` its bold first line and `bucket_line` its Act / Watch / Fine "
+                  "lines, both word for word, and `bucket_lists` "
                   "the ads in each bucket: put an ad only under the bucket it is listed in; quote only these figures."),
     }
     if errors or before_errors:
@@ -924,6 +978,57 @@ async def connection_health(db, user_id, group_ids=None) -> dict:
                       "expired token, stale = no good refresh in the last day. Covers inactive clients too.")}
 
 
+def health_lines(connections: dict, clients: list, errors: list, token_flags: list) -> dict:
+    """The health check's answer, ready to copy (QA3 G1: it had no bold answer line and no Act / Watch / Fine
+    groups). One verdict a client: act = Meta access lost or a critical flag (account disabled, spend cap
+    reached, a payment problem), watch = a stale sync, a warning flag or an account Birdy could not read,
+    fine = the rest. {answer_line, bucket_line, health_buckets}."""
+    verdict: dict = {}   # name -> (rank, issue)
+
+    def put(name, rank, issue):
+        if not name:
+            return
+        if name not in verdict or rank < verdict[name][0]:
+            verdict[name] = (rank, issue)
+
+    for c in clients:
+        name = (c.get("client") or {}).get("name")
+        crit = [f["issue"] for f in c.get("flags") or [] if f.get("severity") == "critical"]
+        warn = [f["issue"] for f in c.get("flags") or [] if f.get("severity") == "warning"]
+        put(name, 0 if crit else 1 if warn else 2, (crit or warn or [None])[0])
+    for e in errors or []:
+        put((e.get("client") or {}).get("name"), 1, e.get("error"))
+    for r in (connections or {}).get("clients") or []:
+        if r.get("active") is False:
+            continue    # an inactive client's old login is not something to act on this week
+        name = (r.get("client") or {}).get("name")
+        put(name, 0 if r.get("state") == "no_access" else 1, r.get("issue"))
+    groups = {k: sorted(((n, i) for n, (rank, i) in verdict.items() if rank == k), key=lambda x: x[0].lower())
+              for k in (0, 1, 2)}
+
+    def named(items, n=2, with_issue=True):
+        return ", ".join(f"{name} ({issue})" if with_issue and issue else name for name, issue in items[:n])
+
+    def line(label, items, with_issue=True):
+        return f"{label} · {len(items)}" + (f" — {named(items, with_issue=with_issue)}" if items else "")
+
+    act, watch, fine = groups[0], groups[1], groups[2]
+    login = "; ".join(f["issue"] for f in token_flags or [])
+    if act:
+        answer = (f"**{len(act)} client{'s need' if len(act) != 1 else ' needs'} action:** "
+                  + "; ".join(f"{n} ({i})" if i else n for n, i in act[:3]) + ("; …" if len(act) > 3 else "") + ".")
+    elif watch:
+        answer = (f"**No account needs action now;** {len(watch)} to watch: "
+                  + "; ".join(f"{n} ({i})" if i else n for n, i in watch[:2]) + ".")
+    else:
+        answer = f"**All {len(fine)} ad accounts are healthy.**"
+    if login:
+        answer += f" Your own Meta login: {login}."
+    return {"answer_line": answer,
+            "bucket_line": "\n".join([line("Act", act), line("Watch", watch), line("Fine", fine, with_issue=False)]),
+            "health_buckets": {"act": [n for n, _ in act], "watch": [n for n, _ in watch], "fine": len(fine)}}
+
+
 async def get_account_health(db, user_id, mongo_client=None, group_ids=None, **_):
     connections = await connection_health(db, user_id, group_ids)
     groups, note = await _accounts(db, user_id, group_ids)
@@ -983,6 +1088,8 @@ async def get_account_health(db, user_id, mongo_client=None, group_ids=None, **_
                     "healthy": not any(f["severity"] in ("critical", "warning") for f in flags)})
     out.sort(key=lambda c: (c["healthy"], -len(c["flags"])))
     return {"ok": True, "checked_at": mb.now_iso(),
+            # The answer's bold first line and its Act / Watch / Fine lines: copy them word for word (QA3 G1).
+            **health_lines(connections, out, errors, token_flags),
             "connections": connections,
             "owner_login": {**tok, "flags": token_flags,
                             "note": ("The owner's own Meta login only. Whether Birdy can still read each client's "

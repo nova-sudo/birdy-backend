@@ -11,6 +11,7 @@ step; every agent asked during the reply gets the next one, in the order it was
 first involved. A reply an agent wrote alone has a one-step route.
 """
 
+import json
 import re
 import time
 import uuid
@@ -120,6 +121,75 @@ TOOL_LABELS = {
     "get_agent_slack_template": "Slack message template",
     "set_agent_slack_template": "Changing the Slack template",
     "reset_agent_slack_template": "Resetting the Slack template",
+    # Every other tool an agent or the registry has (QA3 G14: the route said "get ad changes").
+    "add_client_note": "Saved a client note",
+    "add_exception": "Added an exception",
+    "add_lesson": "Saved a lesson",
+    "add_memory": "Saved a memory",
+    "answer_topic": "Setup answer",
+    "apply_card_lines": "Applied card lines",
+    "apply_meta_change": "Applied a Meta change",
+    "ask_practice_case": "Practice case",
+    "compute_custom_metric": "Custom metric value",
+    "confirm_playbook": "Confirmed the playbook",
+    "create_call_alert": "Call alert",
+    "dashboard_apply": "Dashboard change",
+    "dashboard_describe": "Dashboard",
+    "delete_call_alert": "Deleting a call alert",
+    "delete_client_note": "Deleted a client note",
+    "delete_custom_metric": "Deleting a custom metric",
+    "dismiss_card": "Dismissed a card",
+    "draft_client_message": "Drafted a client message",
+    "draft_creative_test": "Drafted a creative test",
+    "draft_follow_ups": "Drafted follow-ups",
+    "draft_playbook": "Drafted the playbook",
+    "edit_card": "Edited a card",
+    "get_account_health": "Account health",
+    "get_ad_changes": "Ad changes",
+    "get_ad_daily_series": "Ads day by day",
+    "get_bookings_by_rep_and_ad": "Bookings by rep and ad",
+    "get_breakdowns": "Audience breakdowns",
+    "get_budgets": "Budgets",
+    "get_call_analyses": "Call analyses",
+    "get_call_grades": "Call grades",
+    "get_call_rubric": "Call rubric",
+    "get_call_transcripts": "Call transcripts",
+    "get_card": "Agent card",
+    "get_client": "Client details",
+    "get_client_notes": "Client notes",
+    "get_cpl_targets": "CPL targets",
+    "get_ghl_contacts": "CRM contacts",
+    "get_ghl_opp_stats_monthly": "Pipeline by month",
+    "get_ghl_tag_breakdown": "CRM tags",
+    "get_lead_quality_by_ad": "Lead quality by ad",
+    "get_lead_reach": "Lead reach",
+    "get_objection_patterns": "Objection patterns",
+    "get_playbook": "Playbook",
+    "get_rep_stats": "Rep stats",
+    "get_setup_state": "Setup progress",
+    "get_uncalled_leads": "Uncalled leads",
+    "get_unified_leads": "Leads",
+    "grade_calls": "Grading calls",
+    "list_available_metric_fields": "Metric fields",
+    "list_call_alerts": "Call alerts",
+    "list_custom_metrics": "Custom metrics",
+    "pause_creative_ads": "Pausing test ads",
+    "post_creative_test": "Posting a creative test",
+    "run_preview": "Preview run",
+    "save_setup_step": "Saved a setup step",
+    "scale_creative_test": "Scaling a creative test",
+    "set_call_rubric": "Changing the call rubric",
+    "set_client_override": "Client override",
+    "set_client_target": "Setting a client target",
+    "set_purpose": "Setting the purpose",
+    "set_rule_param": "Changing a rule",
+    "set_schedule": "Setting the schedule",
+    "set_slack": "Setting Slack",
+    "show_block": "Setup form",
+    "show_setup_step": "Setup step",
+    "update_alert": "Changing an alert",
+    "update_creative_targets": "Changing creative targets",
+    "update_custom_metric": "Changing a custom metric",
 }
 # The tools that work on Slack: each route tool entry for one has kind "slack", and a step running one
 # has doing_kind "slack", so the map shows Slack as a stop after the agent.
@@ -154,12 +224,46 @@ def tool_kind(name: str) -> Optional[str]:
     return SLACK if name in SLACK_TOOLS else None
 
 
-def tool_entry(name: str, detail: Optional[str]) -> dict:
-    """One `step.tools` entry: {name, label, detail}, plus kind "slack" for a Slack tool."""
-    entry = {"name": name, "label": tool_label(name), "detail": detail}
+def tool_entry(name: str, detail: Optional[str], result=None) -> dict:
+    """One `step.tools` entry: {name, label, detail}, plus kind "slack" for a Slack tool. With the call's
+    result, a proposal tool's label says what it really did (outcome_label)."""
+    entry = {"name": name, "label": (outcome_label(name, result) if result is not None else None) or tool_label(name),
+             "detail": detail}
     if tool_kind(name):
         entry["kind"] = tool_kind(name)
     return entry
+
+
+# A proposal tool's route label follows what really happened (QA3 G7: a refused duplicate metric still said
+# "Proposed a custom metric").
+OUTCOME_PREFIXES = ("Proposed", "Checked")
+_DUPLICATE_OF = re.compile(r"existing custom metric '([^']+)'")
+
+
+def outcome_label(name: str, result) -> Optional[str]:
+    """The label for a proposal tool's call from its result: "Checked a custom metric: already exists as CPA"
+    when it was refused as a duplicate, "Checked …: not proposed" for another refusal, "…: already waiting" when
+    the same card is up already. None when the call did propose (the plain label stands)."""
+    label = TOOL_LABELS.get(name) or ""
+    if not label.startswith("Proposed "):
+        return None
+    try:
+        parsed = json.loads(result) if isinstance(result, str) else result
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    noun = label[len("Proposed "):]
+    if parsed.get("already_waiting"):
+        return f"Checked {noun}: already waiting for approval"
+    if parsed.get("ok") is False or parsed.get("error"):
+        err = str(parsed.get("error") or "")
+        dup = (parsed.get("duplicate_of") or {}).get("name") if isinstance(parsed.get("duplicate_of"), dict) else None
+        m = _DUPLICATE_OF.search(err)
+        if dup or m:
+            return f"Checked {noun}: already exists as {dup or m.group(1)}"
+        return f"Checked {noun}: not proposed"
+    return None
 
 
 def tool_label(name: str) -> str:
@@ -257,6 +361,8 @@ class Turn:
     _rates: Optional[dict] = None           # credit settings, loaded once per reply
     budget: Optional[float] = None          # seconds for the whole reply; None = TURN_BUDGET_SECONDS
     locked: Optional[frozenset] = None      # agents not set up yet (ai/team/setup.py), read once per reply
+    lifted_forms: list = field(default_factory=list)   # asked agents' :::ui forms, for the reply (ai/team/forms.py)
+    forwarded: Optional[dict] = None        # the owner's press on a lifted form, for the agent that owns it
 
     # time
     def elapsed(self) -> float:

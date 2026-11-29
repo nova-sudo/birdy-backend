@@ -4,22 +4,34 @@ from typing import Any
 from ai.config import MAX_RESULT_CHARS
 
 
+# Fields a tool works out over all its data for the answer to copy (ai/team/grounding.py reads them).
+READY_FIELDS = ("answer_line", "bucket_line", "window_text", "table", "leak", "leak_text", "answer_note")
+
+
 def serialize_with_truncation(result: Any) -> str:
     """Serialize a tool result to JSON, truncating with an explicit marker if oversized."""
     serialized = json.dumps(result, default=str)
     if len(serialized) > MAX_RESULT_CHARS:
+        # The ready answer lines were worked out over the whole result: they survive the cut, at the top, so the
+        # answer and the server's format checks still have them (QA3 G1: a 31k health check lost its lines).
+        ready = {k: result[k] for k in READY_FIELDS
+                 if isinstance(result, dict) and result.get(k) not in (None, "", [], {})} if isinstance(result, dict) else {}
+        ready_note = (" The ready fields at the top (answer_line, bucket_line, ...) cover the whole result: "
+                      "copy them as given." if ready else "")
+        preview_len = max(1000, MAX_RESULT_CHARS - 500 - len(json.dumps(ready, default=str)))
         # Wrap an explicit, VALID-JSON truncation marker so the model
         # can't silently work off half-cut data.
         return json.dumps({
+            **ready,
             "_truncated": True,
             "_original_length": len(serialized),
             "_note": (
                 "Tool response exceeded the size budget and was truncated. "
                 "Re-call with narrower filters (fewer groups, shorter date range, "
                 "or a specific level) before making any claim about the data. "
-                "DO NOT fabricate values for what was cut off."
+                "DO NOT fabricate values for what was cut off." + ready_note
             ),
-            "preview": serialized[:MAX_RESULT_CHARS - 500],
+            "preview": serialized[:preview_len],
         })
     return serialized
 

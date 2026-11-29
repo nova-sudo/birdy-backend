@@ -192,12 +192,14 @@ def _store(frame, *, title: str, detail: str, change: dict, group: dict, locked:
         "proposed_by": frame.agent, "client_group_id": group["id"],
     }
     if locked:
+        # The card shows blocked_reason as its banner; the detail stays the change itself, so the lock sentence
+        # is said once on the card, not twice (QA3 G4).
         proposal["blocked_reason"] = {"code": BUDGETS_LOCKED, "message": LOCKED_CARD}
-        proposal["detail"] = rt.clip(f"{LOCKED_CARD}\n{detail}", 1000)
     frame.turn.proposals.append(proposal)
     frame.turn.changed()
     note = ("Saved as a proposal with an approval card under your answer. Nothing has changed on Meta. "
-            "Say it is waiting for the owner's approval, and mention its id.")
+            "Say it is waiting for the owner's approval on its card. Never write its id: the owner sees the card, not "
+            "ids.")
     return _result(True, proposed=True, id=pid, **({"budgets_locked": True, "note": LOCKED_NOTE + " " + note}
                                                    if locked else {"note": note}))
 
