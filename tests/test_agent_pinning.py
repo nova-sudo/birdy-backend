@@ -215,12 +215,15 @@ async def test_one_client_birdy_has_no_agency_wide_config_and_pins_its_writes(mo
                                 call("update_alert", alert_id="al2", status="paused"),
                                 call("update_alert", alert_id="al1", status="paused", target_group_ids=[G2]),
                                 say("Done.")]})
-    await chat(p, registry, mock_db, agent="birdy", client_group_id=G1, client_name="Aura")
+    out = await chat(p, registry, mock_db, agent="birdy", client_group_id=G1, client_name="Aura")
     offered = set(p.offered("birdy"))
     assert not offered & defs.AGENCY_ONLY_TOOLS and "add_client_note" in offered
     assert registry.seen["add_client_note"][-1]["client"] == G1
     assert registry.seen["set_client_target"][-1]["client"] == G1
-    assert registry.seen["create_alert"][-1]["target_group_ids"] == [G1]
+    # an agent chat proposes the alert instead of saving it (O5), pinned to this client
+    assert "create_alert" not in registry.seen
+    alert = next(pr for pr in out["proposals"] if pr["kind"] == "alert")
+    assert alert["payload"]["target_group_ids"] == [G1] and alert["status"] == "pending"
     # al2 covers Beaulea too: refused; al1 is Aura's alone: changed, and kept on Aura
     assert [c["alert_id"] for c in registry.seen["update_alert"]] == ["al1"]
     assert registry.seen["update_alert"][-1]["target_group_ids"] == [G1]

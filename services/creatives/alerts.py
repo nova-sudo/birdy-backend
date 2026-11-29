@@ -10,6 +10,7 @@ import logging
 from datetime import datetime, timezone
 
 from core.constants import OPERATOR_LABELS
+from core.utils import opaque_id
 from services.creatives.store import ARCHIVED, LIVE_STATUSES, NOT_MANAGED, POSTING, TEST_ADS, TESTS
 
 logger = logging.getLogger(__name__)
@@ -179,7 +180,7 @@ def _channels(test: dict) -> list[str]:
 async def create_verdict_alert(db, user_id: str, test: dict) -> str:
     """The wizard's "notify when a verdict lands" alert: one per test."""
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    alert_id = f"alert_{user_id}_{int(now.timestamp() * 1000)}_{test['id'][:8]}"
+    alert_id = opaque_id("alert")
     await db["alerts"].insert_one({
         "id": alert_id,
         "user_id": user_id,

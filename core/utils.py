@@ -244,3 +244,11 @@ def get_result_value(insights_data, action_type="lead"):
             return _int_or_zero(results_list[0].get("value"))
 
     return 0
+
+
+def opaque_id(prefix: str) -> str:
+    """A new entity id that says nothing about its owner: `<prefix>_<20 hex>`. Alert and custom metric ids
+    used to be `<prefix>_<owner email>_<ms>`, which put the email into links, logs and Slack (O20). Old ids
+    stay as they are; nothing parses an id."""
+    import uuid
+    return f"{prefix}_{uuid.uuid4().hex[:20]}"

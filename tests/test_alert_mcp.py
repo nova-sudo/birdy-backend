@@ -11,6 +11,15 @@ import pytest
 from ai.mcp import alert_mcp
 
 
+
+async def _create_confirmed(**kw):
+    """create_alert is two steps (preview, then the same arguments plus confirm_code)."""
+    first = await alert_mcp.create_alert.fn(**kw)
+    if "confirm_code" not in first:
+        return first
+    assert first["needs_confirmation"] is True
+    return await alert_mcp.create_alert.fn(**kw, confirm_code=first["confirm_code"])
+
 @pytest.mark.asyncio
 async def test_get_alerts_requires_authentication(mock_db, no_current_user):
     with pytest.raises(ValueError, match="Unauthenticated"):
@@ -27,7 +36,7 @@ async def test_get_alerts_empty_for_new_user(mock_db, set_current_user):
 @pytest.mark.asyncio
 async def test_create_alert_rejects_invalid_metric(mock_db, set_current_user):
     set_current_user("alice@example.com")
-    result = await alert_mcp.create_alert.fn(name="Test", metric="not_a_real_metric", operator="gt", value=100)
+    result = await _create_confirmed(name="Test", metric="not_a_real_metric", operator="gt", value=100)
     assert "error" in result
     assert "Invalid metric" in result["error"]
 
@@ -35,7 +44,7 @@ async def test_create_alert_rejects_invalid_metric(mock_db, set_current_user):
 @pytest.mark.asyncio
 async def test_create_alert_rejects_invalid_operator(mock_db, set_current_user):
     set_current_user("alice@example.com")
-    result = await alert_mcp.create_alert.fn(name="Test", metric="spend", operator="not_an_operator", value=100)
+    result = await _create_confirmed(name="Test", metric="spend", operator="not_an_operator", value=100)
     assert "error" in result
     assert "Invalid operator" in result["error"]
 
@@ -43,7 +52,7 @@ async def test_create_alert_rejects_invalid_operator(mock_db, set_current_user):
 @pytest.mark.asyncio
 async def test_create_alert_then_list_shows_it_scoped_to_user(mock_db, set_current_user):
     set_current_user("alice@example.com")
-    created = await alert_mcp.create_alert.fn(name="High Spend", metric="spend", operator="gt", value=500)
+    created = await _create_confirmed(name="High Spend", metric="spend", operator="gt", value=500)
     assert created["success"] is True
     assert created["name"] == "High Spend"
 
@@ -69,7 +78,7 @@ async def test_update_alert_not_found_returns_error_not_exception(mock_db, set_c
 @pytest.mark.asyncio
 async def test_update_alert_changes_only_provided_fields(mock_db, set_current_user):
     set_current_user("alice@example.com")
-    created = await alert_mcp.create_alert.fn(name="Original", metric="spend", operator="gt", value=100)
+    created = await _create_confirmed(name="Original", metric="spend", operator="gt", value=100)
     alert_id = created["alert_id"]
 
     updated = await alert_mcp.update_alert.fn(alert_id=alert_id, name="Renamed")
@@ -93,7 +102,7 @@ async def _bot(db, **extra):
 @pytest.mark.asyncio
 async def test_slack_alert_without_slack_says_not_connected(mock_db, set_current_user):
     set_current_user(ALICE)
-    created = await alert_mcp.create_alert.fn(**SLACK_ALERT)
+    created = await _create_confirmed(**SLACK_ALERT)
     assert created["warning"] == alert_mcp.SLACK_WARNING
 
 
@@ -102,7 +111,7 @@ async def test_connected_bot_is_not_reported_as_disconnected(mock_db, set_curren
     """Regression: the check read the unused webhook field, so a Slack bot install was called 'not connected'."""
     set_current_user(ALICE)
     await _bot(mock_db)
-    created = await alert_mcp.create_alert.fn(**SLACK_ALERT)
+    created = await _create_confirmed(**SLACK_ALERT)
     assert "isn't connected" not in created["warning"]
     assert "create_slack_report" in created["warning"] and created["alert_id"] in created["warning"]
 
@@ -111,7 +120,7 @@ async def test_connected_bot_is_not_reported_as_disconnected(mock_db, set_curren
 async def test_bot_needing_reconnect_says_so(mock_db, set_current_user):
     set_current_user(ALICE)
     await _bot(mock_db, needs_reconnect=True)
-    assert (await alert_mcp.create_alert.fn(**SLACK_ALERT))["warning"] == alert_mcp.SLACK_RECONNECT
+    assert (await _create_confirmed(**SLACK_ALERT))["warning"] == alert_mcp.SLACK_RECONNECT
 
 
 @pytest.mark.asyncio
@@ -119,7 +128,7 @@ async def test_bot_needing_reconnect_says_so(mock_db, set_current_user):
 async def test_no_warning_when_a_report_posts_fired_alerts(mock_db, set_current_user, alert_id):
     set_current_user(ALICE)
     await _bot(mock_db)
-    created = await alert_mcp.create_alert.fn(**SLACK_ALERT)
+    created = await _create_confirmed(**SLACK_ALERT)
     trigger = {"type": "event", "event": "alert_fired"}
     if alert_id:
         trigger["alert_id"] = created["alert_id"]

@@ -1,4 +1,5 @@
 import logging
+from core.utils import opaque_id
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -162,7 +163,7 @@ async def create_custom_metric(
     async with get_mongo_client() as mongo_client:
         db = mongo_client[DB_NAME]
 
-        metric_id = f"custom_{current_user}_{int(datetime.utcnow().timestamp() * 1000)}"
+        metric_id = opaque_id("custom")
 
         # Cycle detection — fetch existing custom metrics and check the proposed
         # formula won't create a circular dependency through other custom metrics.

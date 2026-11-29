@@ -253,8 +253,14 @@ async def create_custom_metric(
     format_type: str = "integer",
     dashboards: list[str] | None = None,
     aggregation: str = "total",
+    confirm_code: str | None = None,
 ) -> dict:
     """
+    Two steps. Called without confirm_code it saves nothing and returns a preview (name, formula, format,
+    where it shows) and a one-time confirm_code. Show the preview and only call again, with the same arguments
+    plus confirm_code, after the user says yes. In an agent's chat in Birdy there is no code: the call proposes
+    the metric on an approval card below your answer.
+
     Args:
         name: Display name for the metric
         formula_text: Friendly formula string (e.g. 'meta_spend / ghl_revenue'). Operators: + - * /
@@ -266,79 +272,13 @@ async def create_custom_metric(
             Omit to auto-detect based on formula.
         aggregation: How to aggregate across groups. Valid: total, average. 'average' triggers ratio
             recomputation (recommended for percentage/ratio metrics).
+        confirm_code: The code from the preview, once the user has agreed.
     """
     user_id = _current_user_id()
     db = get_db(get_shared_mongo_client())
-
-    if not name or not name.strip():
-        return {"error": "Name is required"}
-
-    # Build formula_parts if we got text
-    if not formula_parts:
-        if not formula_text:
-            return {"error": "Provide either formula_text (e.g. 'meta_spend / ghl_revenue') or formula_parts"}
-        formula_parts, formula_display, unresolved = parse_formula_text(formula_text)
-        if unresolved:
-            return {
-                "error": f"Could not resolve these metric names: {unresolved}. "
-                         f"Use known metric ids (call list_custom_metrics or check available metrics) or common aliases like 'Meta Spend', 'GHL Revenue'."
-            }
-    else:
-        formula_display = " ".join(p.get("value", "") for p in formula_parts)
-
-    if not formula_parts:
-        return {"error": "Formula is empty"}
-
-    # Validate metric refs in formula_parts
-    unknown = [p["value"] for p in formula_parts
-               if p.get("type") == "metric"
-               and p["value"] not in METRIC_REGISTRY
-               and not p["value"].startswith("tag_")
-               and not p["value"].startswith("custom_")]
-    if unknown:
-        return {"error": f"Formula references unknown metrics: {unknown}"}
-
-    # Normalize dashboards
-    dashboards = [d for d in (dashboards or []) if d in _VALID_DASHBOARDS]
-    if not dashboards:
-        # Default based on the metric levels used
-        # If formula only uses group-level metrics (meta_*, ghl_*) → clients
-        # Otherwise → campaigns
-        all_metric_refs = [p["value"] for p in formula_parts if p.get("type") == "metric"]
-        if all(r.startswith("meta_") or r.startswith("ghl_") for r in all_metric_refs):
-            dashboards = ["clients"]
-        else:
-            dashboards = ["campaigns"]
-
-    if format_type not in {"integer", "currency", "percentage", "decimal"}:
-        format_type = "integer"
-    if aggregation not in {"total", "average"}:
-        aggregation = "total"
-
-    metric_id = f"custom_{user_id}_{int(datetime.utcnow().timestamp() * 1000)}"
-
-    metric_doc = {
-        "id": metric_id,
-        "name": name.strip(),
-        "description": (description or "").strip(),
-        "formula_parts": formula_parts,
-        "formula_display": formula_display,
-        "dashboards": dashboards,
-        "format_type": format_type,
-        "aggregation": aggregation,
-        "created_at": datetime.utcnow().isoformat(),
-        "updated_at": datetime.utcnow().isoformat(),
-    }
-
-    await db["users"].update_one(
-        {"user_id": user_id},
-        {"$push": {"custom_metrics": metric_doc}},
-        upsert=True,
-    )
-    from services.report_events import emit
-    await emit(db, user_id, "metric_created", {"metric_name": metric_doc["name"]})
-
-    return {"success": True, "metric": metric_doc}
+    return await custom_metrics_tools.create_custom_metric(
+        db, user_id, confirm_code=confirm_code, name=name, formula_text=formula_text, formula_parts=formula_parts,
+        description=description, format_type=format_type, dashboards=dashboards, aggregation=aggregation)
 
 
 _UPDATE_CUSTOM_METRIC_DESCRIPTION = (

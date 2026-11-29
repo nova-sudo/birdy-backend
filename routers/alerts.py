@@ -1,4 +1,5 @@
 import logging
+from core.utils import opaque_id
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -138,7 +139,7 @@ async def create_alert(request: CreateAlertRequest, current_user: str = Depends(
     async with get_mongo_client() as mongo_client:
         db = mongo_client[DB_NAME]
 
-        alert_id = f"alert_{current_user}_{int(datetime.utcnow().timestamp() * 1000)}"
+        alert_id = opaque_id("alert")
 
         # Alerts only ever target active clients
         group_names = []

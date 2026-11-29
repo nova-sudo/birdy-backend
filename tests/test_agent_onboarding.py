@@ -8,7 +8,7 @@ Everything runs on mongomock with scripted providers: no model calls, no live DB
 """
 
 import contextlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -666,7 +666,8 @@ async def test_sales_outcomes_say_no_data_when_nothing_is_cached(mock_db):
 async def test_sales_outcomes_count_from_the_caches(mock_db):
     await _account(mock_db)
     await _coached(mock_db)
-    today = datetime.utcnow().strftime("%Y-%m-%d")
+    # last_30d is the 30 complete days ending yesterday (M19), so the activity is dated yesterday
+    today = (datetime.utcnow() - timedelta(days=1)).strftime("%Y-%m-%d")
     await mock_db[sc.TAG_CACHE].insert_one({"user_id": U, "group_id": G1, "preset": "last_30d",
                                             "tags": {"booked call": 7, "new lead": 30}})
     await mock_db["ghl_contacts"].insert_many([

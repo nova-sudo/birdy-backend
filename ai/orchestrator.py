@@ -715,6 +715,8 @@ async def _agent_system_prompt(frame, db, user_id: str, client_group_id, client_
 
 
 SLACK_REPORT_CREATE = "create_slack_report"
+# Proposed in an agent chat instead of saved (O5).
+SETTINGS_CREATE_TOOLS = frozenset({"create_alert", "create_custom_metric"})
 
 
 def _mcp_caller(frame) -> dict:
@@ -1224,7 +1226,10 @@ async def run_chat(
                 groups_touched.update(_group_ids_in_args(args))
                 call_key = result_shaping.call_key(tc.name, args)
                 call_counts[call_key] = call_counts.get(call_key, 0) + 1
+                # Reads only: a write or an editor op (dashboard, saved view) may be meant twice.
                 repeated = (not bad_args and tc.name not in delegation.TOOL_NAMES
+                            and tc.name not in team_defs.WRITE_TOOLS and tc.name not in DASHBOARD_TOOL_NAMES
+                            and tc.name not in PAGE_VIEW_TOOL_NAMES
                             and call_counts[call_key] > result_shaping.MAX_IDENTICAL_CALLS)
 
                 if frame is not None and frame.turn.must_answer():
@@ -1269,6 +1274,11 @@ async def run_chat(
                     fields = {k: v for k, v in args.items() if k != "confirm_code"}
                     result = await delegation.propose_slack_report(frame, db, user_id, _mcp_caller(frame)["agent"],
                                                                    fields)
+                elif frame is not None and tc.name in SETTINGS_CREATE_TOOLS:
+                    # In an agent chat a new alert or custom metric is proposed, never saved: the owner
+                    # approves it on its card (services/settings_proposals.py). Every create check runs now (O5).
+                    fields = {k: v for k, v in args.items() if k != "confirm_code"}
+                    result = await delegation.propose_setting(frame, db, user_id, tc.name, fields)
                 elif (tc.name in mcp_client.MCP_TOOL_NAMES or tc.name in mcp_only) and mcp is not None:
                     result = await mcp_client.call_mcp_tool(mcp, tc.name, args)
                 else:

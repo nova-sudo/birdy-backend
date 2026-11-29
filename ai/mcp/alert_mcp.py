@@ -25,6 +25,8 @@ from services.alert_service import format_condition_display, evaluate_alert, nor
 from services import slack_reports
 from services.slack_bot_service import get_slack_bot_status
 from ai.mcp.access import READ, WRITE
+from ai.mcp.confirm import two_step
+from ai.tools import alert_tools
 from ai.mcp.server import mcp, current_user_id as _current_user_id
 
 logger = logging.getLogger(__name__)
@@ -134,10 +136,17 @@ async def create_alert(
     target_group_ids: list[str] | None = None,
     description: str = "",
     notification_channels: list[Literal["in_app", "slack", "email"]] | None = None,
+    confirm_code: str | None = None,
 ) -> dict:
-    """Create an alert. notification_channels picks where it notifies: "in_app" (default), "slack", "email".
-    A Slack report on the alert_fired event does the Slack posting; if none posts this alert, or Slack isn't
-    connected, the alert is still created and the result's warning says what to do."""
+    """Create an alert, in two steps. Called without confirm_code it saves nothing and returns a preview (what
+    it watches, over which period, and which clients it covers: empty target_group_ids means every active
+    client) and a one-time confirm_code. Show the preview and only call again, with the same arguments plus
+    confirm_code, after the user says yes. In an agent's chat in Birdy there is no code: the call proposes the
+    alert on an approval card below your answer.
+
+    notification_channels picks where it notifies: "in_app" (default), "slack", "email". A Slack report on the
+    alert_fired event does the Slack posting; if none posts this alert, or Slack isn't connected, the alert is
+    still created and the result's warning says what to do."""
     user_id = _current_user_id()
     try:
         channels = normalize_channels(notification_channels) if notification_channels is not None else ["in_app"]
@@ -146,89 +155,23 @@ async def create_alert(
     mongo_client = get_shared_mongo_client()
     db = get_db(mongo_client)
 
-    if not metric.startswith("tag:") and not metric.startswith("custom:") and metric not in METRIC_LABELS:
-        return {"error": f"Invalid metric '{metric}'. Valid: {', '.join(METRIC_LABELS.keys())}, 'tag:TAG_NAME' for GHL tags, or 'custom:METRIC_ID' for custom metrics."}
-    if operator not in OPERATOR_LABELS:
-        return {"error": f"Invalid operator '{operator}'. Valid: {', '.join(OPERATOR_LABELS.keys())}"}
+    args = {"name": name, "metric": metric, "operator": operator, "value": value, "period": period, "type": type,
+            "frequency": frequency, "target_group_ids": target_group_ids, "description": description,
+            "notification_channels": notification_channels}
+    prepared = await alert_tools.prepare_alert(db, user_id, **{**args, "notification_channels": channels})
+    if "error" in prepared:
+        return prepared
 
-    try:
-        value = float(value)
-    except (TypeError, ValueError):
-        return {"error": f"Invalid value '{value}'. Must be a number."}
+    async def preview():
+        return prepared["preview"]
 
-    valid_periods = ("today", "day", "week", "month")
-    if period not in valid_periods:
-        return {"error": f"Invalid period '{period}'. Valid: {', '.join(valid_periods)}"}
+    async def execute():
+        result = await alert_tools.insert_alert(db, user_id, prepared["fields"], mongo_client)
+        if "slack" in channels and (note := await _slack_note(db, user_id, result["alert_id"])):
+            result["warning"] = note
+        return result
 
-    alert_id = f"alert_{user_id}_{int(datetime.utcnow().timestamp() * 1000)}"
-
-    # Alerts only ever target active clients
-    group_names = []
-    if target_group_ids:
-        groups = await db["client_groups"].find(
-            {"id": {"$in": target_group_ids}, "user_id": user_id, "client_status": {"$ne": "Inactive"}},
-            {"name": 1, "id": 1},
-        ).to_list(None)
-        target_group_ids = [g["id"] for g in groups]
-        group_names = [g["name"] for g in groups]
-
-    alert_doc = {
-        "id": alert_id,
-        "user_id": user_id,
-        "name": name,
-        "description": description or "",
-        "type": type or "warning",
-        "condition": {
-            "metric": metric,
-            "operator": operator,
-            "value": value,
-            "period": period,
-        },
-        "target_group_ids": target_group_ids or [],
-        "target_group_names": group_names,
-        "notification_channels": channels,
-        "frequency": frequency or "daily",
-        "status": "active",
-        "last_triggered_at": None,
-        "last_evaluated_at": None,
-        "trigger_count": 0,
-        "snoozed_until": None,
-        "created_at": datetime.utcnow(),
-        "updated_at": datetime.utcnow(),
-    }
-
-    await db["alerts"].insert_one(alert_doc)
-
-    eval_msg = ""
-    try:
-        eval_result = await evaluate_alert(alert_doc, mongo_client)
-        update = {
-            "last_evaluated_at": datetime.utcnow(),
-            "last_eval_result": eval_result,
-            "current_value": eval_result.get("current_value", 0.0),
-            "progress_pct": eval_result.get("progress_pct", 0.0),
-            "updated_at": datetime.utcnow(),
-        }
-        if eval_result.get("triggered"):
-            update["status"] = "triggered"
-            update["last_triggered_at"] = datetime.utcnow()
-        await db["alerts"].update_one({"id": alert_id}, {"$set": update})
-        eval_msg = f" Initial evaluation: {eval_result.get('message', '')}"
-    except Exception as e:
-        logger.warning(f"Auto-evaluation failed for {alert_id}: {e}")
-
-    result = {
-        "success": True,
-        "alert_id": alert_id,
-        "name": name,
-        "condition_display": format_condition_display(alert_doc["condition"]),
-        "target_groups": group_names or ["all groups"],
-        "notification_channels": channels,
-        "message": f"Alert '{name}' created successfully.{eval_msg}",
-    }
-    if "slack" in channels and (note := await _slack_note(db, user_id, alert_id)):
-        result["warning"] = note
-    return result
+    return await two_step(db, user_id, "create_alert", args, confirm_code, preview, execute)
 
 
 @mcp.tool(**WRITE)
@@ -312,7 +255,10 @@ async def update_alert(
             except (TypeError, ValueError):
                 return {"error": f"Invalid value '{value}'. Must be a number."}
         if period is not None:
-            condition["period"] = period
+            mapped = alert_tools.PERIOD_ALIASES.get(str(period).strip().lower())
+            if mapped is None:
+                return {"error": f"Invalid period '{period}'. Valid: {', '.join(alert_tools.VALID_PERIODS)}"}
+            condition["period"] = mapped
         update_fields["condition"] = condition
 
     # Target groups — alerts only ever target active clients

@@ -84,8 +84,8 @@ def _ask_schema(name: str, who: str, what: str, extra_props: dict | None = None,
     props = {
         "question": {"type": "string", "description": "One clear question, with the period and what you need back."},
         "client": {"type": "string", "description": (
-            "The client this is about, as its group ID from get_client_groups, or \"agency\" for the "
-            "whole agency. In a one-client conversation the server uses that client whatever you pass.")},
+            "The client this is about: its group ID from get_client_groups (or its exact name), or \"agency\" "
+            "for the whole agency. In a one-client conversation the server uses that client whatever you pass.")},
         **(extra_props or {}),
     }
     return {"type": "function", "function": {
@@ -248,10 +248,20 @@ async def _resolve_client(db, user_id: str, frame: rt.Frame, client) -> tuple[bo
         return True, None, None, ""
     gid = str(client).strip()
     group = await db["client_groups"].find_one({"user_id": user_id, "id": gid}, {"name": 1})
-    if not group:
-        return False, None, None, (f"'{gid}' is not one of the owner's client group IDs. Call get_client_groups "
-                                   "and pass the client's id, or \"agency\".")
-    return True, gid, group.get("name"), ""
+    if group:
+        return True, gid, group.get("name"), ""
+    # A client's name works too (O1): the model often has the name and not the id. A unique match only;
+    # several matches are listed back so the asking agent picks, never one picked silently.
+    from ai.tools.group_tools import match_groups
+    groups = await db["client_groups"].find({"user_id": user_id}, {"id": 1, "name": 1}).to_list(None)
+    matches = match_groups(groups, gid)
+    if len(matches) == 1:
+        return True, matches[0]["id"], matches[0].get("name"), ""
+    if matches:
+        names = ", ".join(f"{g.get('name')} ({g.get('id')})" for g in matches[:8])
+        return False, None, None, f"'{gid}' matches several clients: {names}. Pass the one you mean."
+    return False, None, None, (f"'{gid}' is not one of the owner's clients (by id or name). Call get_client_groups "
+                               "with query=<name> and pass the client's id, or \"agency\".")
 
 
 def _target(name: str, args: dict, subs: list):
@@ -534,6 +544,22 @@ async def propose_slack_report(frame: rt.Frame, db, user_id: str, owner: str, fi
     return _result(True, proposed=True, id=proposal["id"], note=report_proposals.PROPOSED_NOTE)
 
 
+async def propose_setting(frame: rt.Frame, db, user_id: str, tool: str, fields: dict) -> str:
+    """A new alert or custom metric as a proposal with every create check passed (services/settings_proposals.py),
+    for the owner to approve on its card. Used by Birdy's own create_alert / create_custom_metric in its chat
+    (ai/orchestrator.py) and by a delegated propose_action of those kinds. Nothing is saved (O5)."""
+    from services import settings_proposals
+    try:
+        proposal = await settings_proposals.build(db, user_id, tool, fields, proposed_by=frame.agent,
+                                                  client_group_id=frame.client_group_id)
+    except settings_proposals.ProposalRefused as e:
+        return _result(False, error=str(e))
+    frame.turn.proposals.append(proposal)
+    frame.turn.changed()
+    return _result(True, proposed=True, id=proposal["id"], preview=proposal["preview"],
+                   note=settings_proposals.PROPOSED_NOTE)
+
+
 async def _propose(args: dict, frame: rt.Frame, ctx: dict) -> str:
     owner = owner_of(frame)
     if not restricted(frame) or owner is None:
@@ -549,6 +575,21 @@ async def _propose(args: dict, frame: rt.Frame, ctx: dict) -> str:
         # The same proposal the agent's own create makes: checked now, approved with its preview, and
         # created without an agent run.
         return await propose_slack_report(frame, ctx["db"], ctx["user_id"], owner, payload)
+    if kind in ("create_alert", "create_custom_metric") and owner == defs.BIRDY:
+        # A complete alert or metric becomes the same card Birdy's own create makes, created on approval
+        # with no agent run. An incomplete one stays a plain proposal for Birdy to finish.
+        from services import settings_proposals
+        try:
+            proposal = await settings_proposals.build(ctx["db"], ctx["user_id"], kind, payload,
+                                                      proposed_by=frame.agent, client_group_id=frame.client_group_id)
+        except settings_proposals.ProposalRefused:
+            proposal = None
+        if proposal is not None:
+            proposal["title"] = title or proposal["title"]
+            frame.turn.proposals.append(proposal)
+            frame.turn.changed()
+            return _result(True, id=proposal["id"], preview=proposal["preview"],
+                           note=settings_proposals.PROPOSED_NOTE)
     if kind in REPORT_KINDS:
         # Refused now, as create/update_slack_report would refuse it on approval (services/report_owner.py),
         # so the owner is never asked to approve a report outside the proposing agent's area.
