@@ -41,6 +41,11 @@ def parse_window(start_date, end_date, *, today: date | None = None, name: str =
         raise DateArgError(f"{label}start_date {start.isoformat()} is in the future (today is {describe(today)})")
     if (end - start).days + 1 > MAX_WINDOW_DAYS:
         raise DateArgError(f"{label}window is longer than {MAX_WINDOW_DAYS} days")
+    # Ends yesterday at the latest: today isn't complete (QA3 W14); only the "today" preset includes it.
+    from ai.tools.window_check import clamp
+    start, end, _, err = clamp(start, end, today)
+    if err:
+        raise DateArgError(f"{label}{err}")
     return start, end
 
 
@@ -54,7 +59,10 @@ def window_info(start: date, end: date, today: date | None = None) -> dict:
     out = {"since": start.isoformat(), "until": end.isoformat(), "from": describe(start), "to": describe(end),
            "days": (end - start).days + 1}
     if end >= today:
-        out["includes_today"] = True   # today is still filling in
+        out["includes_today"] = True   # today is still filling in (the "today" preset only)
+    from ai.tools.window_check import clamp_note
+    if note := clamp_note(end.isoformat()):
+        out["clamped"] = note
     return out
 
 

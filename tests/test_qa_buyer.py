@@ -482,7 +482,7 @@ async def test_m14_tools_offered_through_the_chat(mock_db, registry, meta):
 async def test_m15_account_health_flags(mock_db, meta):
     await _client(mock_db)
     meta.objects[ACT] = {"name": "Aura", "account_status": 3, "disable_reason": 0, "spend_cap": "100000",
-                         "amount_spent": "95000", "balance": "4200", "currency": "GBP",
+                         "amount_spent": "95000", "balance": "42000", "currency": "GBP",
                          "funding_source_details": {"type": 1, "display_string": "Visa *1234"}}
     meta.lists[f"{ACT}/ads"] = [{"id": "ad1", "name": "Hook", "effective_status": "DISAPPROVED",
                                  "ad_review_feedback": {"global": {"Personal attributes": "Ad implies..."}}}]

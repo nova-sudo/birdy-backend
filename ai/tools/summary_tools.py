@@ -84,6 +84,16 @@ BUCKET_RULE = (f"act: spend stopped, or leads down {ACT_PCT}%+ or CPL up {ACT_PC
                "(or an act-sized move on fewer leads); fine: the rest that spent; idle: no spend in either window.")
 
 
+def _rebuilt_insights(t: dict | None) -> dict:
+    """A rebuilt window's sums in the cached insights' shape (reach can't be summed from days: left out)."""
+    if not t:
+        return {}
+    imp, clicks, spend = t.get("impressions") or 0, t.get("clicks") or 0, t.get("spend") or 0
+    return {"spend": round(spend, 2), "impressions": imp, "clicks": clicks, "results": t.get("results") or 0,
+            "cpm": round(1000 * spend / imp, 2) if imp else None, "cpc": round(spend / clicks, 2) if clicks else None,
+            "ctr": round(100 * clicks / imp, 2) if imp else None}
+
+
 def _bucket(row: dict) -> str:
     ch, before = row.get("change"), row.get("before")
     if ch is None:
@@ -127,6 +137,17 @@ def _bucket_summary(rows: list) -> dict:
     return out
 
 
+LAST_WEEK_NAMES = ("last_week", "last_week_mon_sun")
+
+
+def last_week_window(today=None) -> tuple[str, str]:
+    """(Monday, Sunday) of the calendar week before this one."""
+    from datetime import date, timedelta
+    today = today or date.today()
+    monday = today - timedelta(days=today.weekday())
+    return (monday - timedelta(days=7)).isoformat(), (monday - timedelta(days=1)).isoformat()
+
+
 def _previous_month(month: str) -> str:
     y, m = int(month[:4]), int(month[5:7])
     return f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
@@ -159,7 +180,13 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
     from core.constants import check_preset, month_window, preset_window
 
     month = month_window(preset)
-    if month:
+    week = last_week_window() if str(preset or "").strip().lower() in LAST_WEEK_NAMES else None
+    if week:
+        # "Last week" is the Monday to Sunday before this week, never last_7d (QA3 W2: Thee Vision Studio got
+        # the same -90.3% for both, because there was no last-week window and last_7d was read for it).
+        canonical = None
+        window = {"preset": "last_week", "start": week[0], "end": week[1], "includes_today": False}
+    elif month:
         canonical = None
         window = {"preset": preset, "start": month[0], "end": month[1], "includes_today": False}
     else:
@@ -188,14 +215,35 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         # Metrics only — this reads the account-level insights, never the
         # entity lists, so it needs the preset's metrics from whichever
         # shape the document is in but no entity identity to rehydrate.
+        from core.constants import BUCKET_WINDOW_FIELDS
         projection.update({f"facebook_cache.presets.{canonical}.metrics": 1,
                            f"facebook_cache.presets.{canonical}.window": 1,
-                           f"facebook_cache.{canonical}.metrics": 1})
+                           f"facebook_cache.{canonical}.metrics": 1,
+                           **{f: 1 for f in BUCKET_WINDOW_FIELDS}})
     groups = await db["client_groups"].find(query, projection).to_list(None)
 
-    errors = []
+    # A bucket fetched for other dates is never stated as this window (QA3 W1: 21-27 Nov served as "last 7
+    # days" when yesterday was 28 Nov): those clients are rebuilt for exactly the window, from their daily
+    # rows or live.
+    rebuilt, rebuilt_sources, rebuild_errors = {}, {}, []
+    if canonical and window.get("start"):
+        from core.constants import bucket_is_current
+        from ai.tools import period_windows as pw
+        stale_ids = [g.get("id") for g in groups
+                     if not bucket_is_current(g, canonical, (window["start"], window["end"]))]
+        if stale_ids:
+            rebuilt, rebuild_errors, rebuilt_sources = await pw.exact_totals(
+                db, user_id, window["start"], window["end"], stale_ids)
+
+    errors = list(rebuild_errors)
     month_rows = {}
-    if month:
+    if week:
+        from ai.tools import period_windows as pw
+        by_gid, _, served, errors = await pw.client_totals(db, user_id, week[0], week[1], group_ids)
+        month_rows = {gid: t or {} for gid, t in by_gid.items()}
+        window["source"] = (served or {}).get("source")
+        tags_by_group = {}
+    elif month:
         month_rows, errors = await _month_rows(db, user_id, preset, group_ids)
         if month_rows is None:
             return {"error": errors}
@@ -210,16 +258,16 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
     stale_windows = {}
     for g in groups:
         fb = g.get("facebook_cache", {})
-        if month:
+        if month or week:
             insights = month_rows.get(g.get("id")) or {}
         else:
             # Split shape first, legacy bucket second.
             preset_data = ((fb.get("presets") or {}).get(canonical) or fb.get(canonical) or {})
             insights = (preset_data.get("metrics") or {}).get("insights") or {}
-            stamp = preset_data.get("window") if isinstance(preset_data.get("window"), dict) else None
-            if stamp and window.get("start") and (stamp.get("start"), stamp.get("end")) != (window["start"], window["end"]):
-                # The bucket was fetched for other dates (D2): say which, never state it as this window.
-                stale_windows[g.get("id")] = {"start": stamp.get("start"), "end": stamp.get("end")}
+            if g.get("id") in rebuilt_sources or g.get("id") in rebuilt:
+                t = rebuilt.get(g.get("id"))
+                insights = _rebuilt_insights(t)
+                stale_windows[g.get("id")] = rebuilt_sources.get(g.get("id")) if t is not None else "unread"
         ghl = g.get("gohighlevel_cache", {}).get("metrics", {})
 
         row = {
@@ -236,7 +284,7 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
             "cpm": _safe_float(insights.get("cpm")),
             "cpc": _safe_float(insights.get("cpc")),
             "ctr": _safe_float(insights.get("ctr")),
-            "ghl_contacts": None if month else ghl.get("total_contacts", 0),
+            "ghl_contacts": None if (month or week) else ghl.get("total_contacts", 0),
             "ghl_top_tags": dict(
                 sorted((tags_by_group.get(g.get("id")) or {}).items(), key=lambda x: x[1], reverse=True)[:5]),
         }
@@ -244,7 +292,9 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         row["leads"] = row["results"]
         row["cpl"] = round(row["spend"] / row["results"], 2) if row["results"] else None
         if g.get("id") in stale_windows:
-            row["data_window"] = stale_windows[g.get("id")]
+            row["source"] = stale_windows[g.get("id")]
+            if stale_windows[g.get("id")] == "unread":
+                row["note"] = "This window could not be read for this client (Meta refused the live read)."
         per_group.append(row)
 
     by_currency = _totals_by_currency(per_group)
@@ -318,10 +368,10 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         "total_groups": len(per_group),
         "shown_groups": len(shown),
         **extra,
-        **({"stale_windows": {"clients": len(stale_windows),
-                              "note": ("These clients' cached figures cover data_window, not window: their "
-                                       "account's day has not turned yet or the last refresh was before "
-                                       "midnight. State data_window for them.")}} if stale_windows else {}),
+        **({"rebuilt": {"clients": len(stale_windows),
+                        "note": ("These clients' cached figures covered other dates, so they were read for exactly "
+                                 "this window: source daily_rows (their daily Meta rows) or meta_live. Every row "
+                                 "covers `window`.")}} if stale_windows else {}),
         **({"errors": errors} if errors else {}),
     }
 
@@ -345,7 +395,8 @@ def register_summary_tools():
                 "preset": {
                     "type": "string",
                     "description": (f"Date range preset. Valid values: {_PRESET_LIST}. Default: last_7d (the 7 "
-                                    "complete days ending yesterday). A calendar month as YYYY-MM (e.g. 2026-10) "
+                                    "complete days ending yesterday). last_week = the Monday to Sunday before this week (a different "
+                                    "window from last_7d: use it for 'last week'). A calendar month as YYYY-MM (e.g. 2026-10) "
                                     "reads Meta's monthly figures. Anything else is an error."),
                 },
                 "sort_by": {

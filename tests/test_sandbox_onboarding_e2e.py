@@ -442,10 +442,14 @@ def _ghl_window_contacts(w, cl, group, days, before=timedelta(0)):
     """The contacts GHL's last_Nd window counts: UTC dateAdded from today-N through yesterday (the N
     complete days, like Meta's), as of the group's last GHL sync (core.constants.ghl_date_bounds), or as
     of `before` earlier than it."""
-    today = datetime.now(timezone.utc).date()
+    # The window's days as the server works them out (ghl_date_bounds, the server's date), not the UTC date: they
+    # differ for the hours after local midnight on a machine ahead of UTC (QA3 W16).
+    from datetime import date as _date
+    from core.constants import ghl_date_bounds
+    since, until = (_date.fromisoformat(d) for d in ghl_date_bounds(f"last_{days}d"))
     synced = _as_utc(group["last_ghl_refresh"]) - before
-    return [x for x in w.contacts(cl, today - timedelta(days=days + 1), w.today)
-            if today - timedelta(days=days) <= _as_utc(x.date_added).date() <= today - timedelta(days=1)
+    return [x for x in w.contacts(cl, since - timedelta(days=1), w.today)
+            if since <= _as_utc(x.date_added).date() <= until
             and _as_utc(x.date_added) <= synced]
 
 

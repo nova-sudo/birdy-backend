@@ -49,10 +49,36 @@ MAX_DAYS = 92
 
 GROUP_IDS = {"type": "array", "items": {"type": "string"},
              "description": "Client group ids from get_client_groups. Omit for every active client."}
+from ai.tools.window_check import PRESET_PARAM  # noqa: E402
+
 DATES = {
     "start_date": {"type": "string", "description": "YYYY-MM-DD, first day (inclusive)."},
     "end_date": {"type": "string", "description": "YYYY-MM-DD, last day (inclusive). Default yesterday."},
+    "preset": PRESET_PARAM,
 }
+
+
+def dated(fn):
+    """A dated tool that also takes `preset` (the server works out its dates) and whose result says what its
+    dates are: `window_check` with the preset they match, or a warning when a last-N-days-long window ends
+    before yesterday (QA3 W1: the model passed 20-26 Nov for "the last 7 days" on 29 Nov)."""
+    import functools
+
+    @functools.wraps(fn)
+    async def run(*args, preset=None, **kwargs):
+        from ai.tools import window_check
+        start, end, preset, err = window_check.resolve(preset, kwargs.get("start_date"), kwargs.get("end_date"))
+        if err:
+            return _fail(err)
+        if preset:
+            kwargs["start_date"], kwargs["end_date"] = start, end
+        out = await fn(*args, **kwargs)
+        w = (out or {}).get("window") if isinstance(out, dict) else None
+        if isinstance(w, dict):
+            start = w.get("start") or w.get("start_date") or start
+            end = w.get("end") or w.get("end_date") or end
+        return window_check.stamp(out, start, end, preset)
+    return run
 
 
 def _fail(error: str, **kw) -> dict:
@@ -207,8 +233,21 @@ async def budget_pacing(db, user_id, mongo_client=None, group_ids=None, read_met
                    "currency": fb.get("currency") or g.get("ad_account_currency"),
                    "spend": row["spend"], "budget": budget, "budget_source": source, "used_pct": row["used_pct"],
                    "projected": row["projected"], "status": row["status"], "runs_out_on": row["runs_out_on"]}
+        # The daily budget in money on every row with a budget (QA3 W7): Meta's active daily budgets, or the
+        # monthly target spread over the month's days.
+        if daily is None and budget:
+            daily = round(budget / days, 2)
         if daily is not None:
             compact["daily_budget"] = daily
+        cur_code = fb.get("currency") or g.get("ad_account_currency")
+        if budget:
+            compact["budget_text"] = _money_text(budget, cur_code)
+            compact["daily_budget_text"] = _money_text(daily, cur_code)
+        if row["status"] == "over" and budget:
+            # Over pace: how far ahead of the month's share of the budget, in money (W7).
+            ahead = round(row["spend"] - budget * ((today.day - 0.5) / days), 2)
+            compact["ahead_of_pace"] = ahead
+            compact["ahead_of_pace_text"] = _money_text(ahead, cur_code)
         if b.get("error"):
             compact["meta_error"] = b["error"][:80]
         clients.append(compact)
@@ -233,8 +272,18 @@ async def budget_pacing(db, user_id, mongo_client=None, group_ids=None, read_met
                   "plus ABO ad set budgets; budget_source says which). no_budget: neither exists. summary counts "
                   "every client; clients lists the first clients_shown."),
     }
+    # The bucket counts against the rows listed (W7: 1 + 18 + 9 = 28 counted, 20 rows listed).
+    listed = {st: sum(1 for c in clients[:PACING_ROWS] if c["status"] == st) for st in ("over", "on_pace", "under", "no_budget")}
+    out["listed"] = listed
+    line = (f"Over · {out['summary']['over']} / On pace · {out['summary']['on_pace']} / "
+            f"Under · {out['summary']['under']} / No budget · {out['summary']['no_budget']}")
     if len(clients) > len(shown):
+        hidden = {st: out["summary"][st] - listed[st] for st in listed if out["summary"][st] - listed[st]}
+        line += (f" ({len(clients)} clients; {len(shown)} listed, {len(clients) - len(shown)} not listed: "
+                 + ", ".join(f"{n} {st.replace('_', ' ')}" for st, n in hidden.items()) + ")")
         out["more"] = f"{len(clients) - len(shown)} more clients are counted in summary; pass group_ids to list them."
+        out["not_listed"] = hidden
+    out["summary_line"] = line
     if meta_error:
         out["meta_note"] = f"Meta budgets were not read ({meta_error}); only monthly targets count."
     return out
@@ -873,11 +922,19 @@ def _review(feedback) -> list[str]:
     return out[:5]
 
 
+PAYMENT_BALANCE_THRESHOLD = 250.0   # account currency; an unsettled balance past this is a payment problem
+
+
 def account_flags(acc: dict, cur) -> tuple[dict, list[dict]]:
     flags = []
     status = mb.ACCOUNT_STATUS.get(acc.get("account_status"), str(acc.get("account_status")))
     reason = mb.DISABLE_REASON.get(acc.get("disable_reason"), str(acc.get("disable_reason")))
-    if status not in ("ACTIVE", "ANY_ACTIVE"):
+    balance = mb.to_major(acc.get("balance"), cur)
+    # An unsettled balance under the threshold is the ordinary balance due that Meta bills at its threshold
+    # (QA3 W8: Aura's £55.40 was a "payment problem"); only a failed payment (grace period), a disabled account or
+    # an unsettled balance past the threshold is one.
+    ordinary_balance = status in ("UNSETTLED", "PENDING_SETTLEMENT") and (balance or 0) < PAYMENT_BALANCE_THRESHOLD
+    if status not in ("ACTIVE", "ANY_ACTIVE") and not ordinary_balance:
         flags.append({"severity": "critical", "issue": f"Account is {status}"
                       + (f" ({reason})" if acc.get("disable_reason") not in (None, 0) else "")})
     cap, spent = mb.to_major(acc.get("spend_cap"), cur), mb.to_major(acc.get("amount_spent"), cur)
@@ -892,10 +949,19 @@ def account_flags(acc: dict, cur) -> tuple[dict, list[dict]]:
     ftype = mb.FUNDING_TYPE.get(funding.get("type"), funding.get("type")) if funding else None
     if not funding or ftype in ("UNSET", "FS_NULL"):
         flags.append({"severity": "warning", "issue": "No payment method readable on the account"})
-    balance = mb.to_major(acc.get("balance"), cur)
-    if status in ("UNSETTLED", "PENDING_SETTLEMENT", "IN_GRACE_PERIOD"):
-        flags.append({"severity": "critical", "issue": f"Payment problem: account {status}, balance due {balance or 0:g}"})
-    summary = {"status": status, "disable_reason": reason, "spend_cap": cap, "amount_spent_vs_cap": spent if cap else None,
+    if status == "IN_GRACE_PERIOD":
+        flags.append({"severity": "critical", "issue": f"Payment failed: account in its grace period, balance due "
+                                                       f"{balance or 0:g}"})
+    elif status == "DISABLED" and acc.get("disable_reason") == 3:
+        flags.append({"severity": "critical", "issue": "Payment problem: account disabled for a payment risk"})
+    elif status in ("UNSETTLED", "PENDING_SETTLEMENT") and not ordinary_balance:
+        flags.append({"severity": "critical", "issue": f"Payment problem: unsettled balance {balance or 0:g}, past the "
+                                                       f"{PAYMENT_BALANCE_THRESHOLD:g} threshold"})
+    if ordinary_balance and status != "ACTIVE":
+        status_note = f"balance due {balance or 0:g}, billed at the account's threshold: not a payment problem"
+    else:
+        status_note = None
+    summary = {"status": status, **({"status_note": status_note} if status_note else {}), "disable_reason": reason, "spend_cap": cap, "amount_spent_vs_cap": spent if cap else None,
                "spend_cap_used_pct": cap_used, "balance_due": balance, "prepaid": acc.get("is_prepay_account"),
                "funding": funding.get("display_string") if funding else None, "funding_type": ftype,
                "timezone": acc.get("timezone_name")}
@@ -1029,9 +1095,90 @@ def health_lines(connections: dict, clients: list, errors: list, token_flags: li
             "health_buckets": {"act": [n for n, _ in act], "watch": [n for n, _ in watch], "fine": len(fine)}}
 
 
+HEALTH_CONCURRENCY = 6
+HEALTH_ROWS_PER_CLIENT = 5   # ads / ad sets listed per client; the counts are in the flags
+
+
+async def _health_one(g: dict, token: str) -> tuple[dict | None, list[dict]]:
+    """(client row, errors) for one client's ad account, live from Meta."""
+    errors = []
+    cur = g.get("currency")
+    try:
+        acc = await mb.graph_get(g["act"], {"fields": _ACCOUNT_FIELDS}, token)
+    except mb.MetaError as e:
+        return None, [{"client": _client(g), "error": _short_error(e.message) or e.message}]
+    cur = acc.get("currency") or cur
+    summary, flags = account_flags(acc, cur)
+    ads, adsets = [], []
+    try:
+        from ai.tools.creative_tools import _issues, _learning
+        for a in await mb.graph_list(f"{g['act']}/ads", {
+                "fields": "id,name,effective_status,ad_review_feedback,issues_info,adset_id",
+                **mb.filtering(mb.campaign_scope(g), ("effective_status", "IN", _BAD_AD_STATUSES))}, token):
+            ads.append({"id": a.get("id"), "name": a.get("name"), "status": a.get("effective_status"),
+                        "review_feedback": _review(a.get("ad_review_feedback")), "issues": _issues(a.get("issues_info"))})
+        for st in await mb.graph_list(f"{g['act']}/adsets", {
+                "fields": "id,name,effective_status,issues_info,learning_stage_info",
+                **mb.filtering(mb.campaign_scope(g), ("effective_status", "IN", ["ACTIVE", "WITH_ISSUES"]))}, token):
+            learning, issues = _learning(st.get("learning_stage_info")), _issues(st.get("issues_info"))
+            if issues or (learning or {}).get("learning_limited"):
+                adsets.append({"id": st.get("id"), "name": st.get("name"), "status": st.get("effective_status"),
+                               "learning": learning, "issues": issues})
+    except mb.MetaError as e:
+        errors.append({"client": _client(g), "error": f"ads / ad sets: {e.message}"})
+    rejected = [a for a in ads if a["status"] == "DISAPPROVED"]
+    if rejected:
+        flags.append({"severity": "warning", "issue": f"{len(rejected)} ad(s) rejected in review"})
+    if any(a["status"] == "WITH_ISSUES" for a in ads):
+        flags.append({"severity": "warning", "issue": "Ads with delivery issues"})
+    if any(x["issues"] for x in adsets):
+        flags.append({"severity": "warning", "issue": f"{sum(1 for x in adsets if x['issues'])} ad set(s) with delivery issues"})
+    limited = sum(1 for x in adsets if (x["learning"] or {}).get("learning_limited"))
+    if limited:
+        flags.append({"severity": "info", "issue": f"{limited} ad set(s) Learning Limited"})
+    return {"client": _client(g), "ad_account_id": g["act"], "currency": cur, "account": summary,
+            "flags": flags, "ads_needing_attention": ads[:HEALTH_ROWS_PER_CLIENT],
+            "adsets_with_issues": adsets[:HEALTH_ROWS_PER_CLIENT],
+            **({"more_ads": len(ads) - HEALTH_ROWS_PER_CLIENT} if len(ads) > HEALTH_ROWS_PER_CLIENT else {}),
+            **({"more_adsets": len(adsets) - HEALTH_ROWS_PER_CLIENT} if len(adsets) > HEALTH_ROWS_PER_CLIENT else {}),
+            "healthy": not any(f["severity"] in ("critical", "warning") for f in flags)}, errors
+
+
+def _fit_health(out: dict) -> dict:
+    """Inside the chat's result budget (QA3 W15: 33 clients' full rows were cut to about 9, so "Fine · 1").
+    Healthy clients are names only in `fine`; past the budget the flagged rows lose their ad lists, then their
+    account details, never a client."""
+    import json
+    from ai.config import MAX_RESULT_CHARS
+    budget = MAX_RESULT_CHARS - 500
+    size = lambda: len(json.dumps(out, default=str))  # noqa: E731
+    for drop in (("ads_needing_attention", "adsets_with_issues"), ("account",)):
+        if size() <= budget:
+            break
+        for c in out["clients"]:
+            for k in drop:
+                c.pop(k, None)
+        out["rows_shortened"] = True
+    if size() > budget:
+        # One line per client: name, id and its issues.
+        out["clients"] = [{"name": c["client"]["name"], "id": c["client"]["id"],
+                           "worst": next((sv for sv in ("critical", "warning", "info")
+                                          if any(f["severity"] == sv for f in c["flags"])), None),
+                           "issues": [f["issue"] for f in c["flags"]]} for c in out["clients"]]
+        out["rows_shortened"] = "one line per client: pass group_ids for a client's ads and ad sets"
+    conn = out.get("connections")
+    if size() > budget and isinstance(conn, dict) and conn.get("clients"):
+        # Connection rows to name and state; every one stays.
+        conn["clients"] = [{"name": (r.get("client") or {}).get("name") if isinstance(r.get("client"), dict)
+                            else r.get("name") or r.get("client"), "state": r.get("state")} for r in conn["clients"]]
+    return out
+
+
 async def get_account_health(db, user_id, mongo_client=None, group_ids=None, **_):
+    """Every active client's ad account (or the clients named), live from Meta, read a few at a time."""
+    import asyncio
     connections = await connection_health(db, user_id, group_ids)
-    groups, note = await _accounts(db, user_id, group_ids)
+    groups = await mb.client_accounts(db, user_id, group_ids)
     if not groups:
         return _fail("No client with a Meta ad account matches.", connections=connections)
     mongo_client = mongo_client or db.client
@@ -1045,60 +1192,42 @@ async def get_account_health(db, user_id, mongo_client=None, group_ids=None, **_
         token_flags.append({"severity": "critical", "issue": "Meta connection is invalid: reconnect Meta"})
     elif tok["days_left"] is not None and tok["days_left"] <= 7:
         token_flags.append({"severity": "warning", "issue": f"Meta connection expires in {max(tok['days_left'], 0)} days"})
-    out, errors = [], []
-    for g in groups:
-        cur = g.get("currency")
-        try:
-            acc = await mb.graph_get(g["act"], {"fields": _ACCOUNT_FIELDS}, token)
-        except mb.MetaError as e:
-            errors.append({"client": _client(g), "error": _short_error(e.message) or e.message})
-            continue
-        cur = acc.get("currency") or cur
-        summary, flags = account_flags(acc, cur)
-        ads, adsets = [], []
-        try:
-            for a in await mb.graph_list(f"{g['act']}/ads", {
-                    "fields": "id,name,effective_status,ad_review_feedback,issues_info,adset_id",
-                    **mb.filtering(mb.campaign_scope(g), ("effective_status", "IN", _BAD_AD_STATUSES))}, token):
-                from ai.tools.creative_tools import _issues
-                ads.append({"id": a.get("id"), "name": a.get("name"), "status": a.get("effective_status"),
-                            "review_feedback": _review(a.get("ad_review_feedback")), "issues": _issues(a.get("issues_info"))})
-            for s in await mb.graph_list(f"{g['act']}/adsets", {
-                    "fields": "id,name,effective_status,issues_info,learning_stage_info",
-                    **mb.filtering(mb.campaign_scope(g), ("effective_status", "IN", ["ACTIVE", "WITH_ISSUES"]))}, token):
-                from ai.tools.creative_tools import _issues, _learning
-                learning, issues = _learning(s.get("learning_stage_info")), _issues(s.get("issues_info"))
-                if issues or (learning or {}).get("learning_limited"):
-                    adsets.append({"id": s.get("id"), "name": s.get("name"), "status": s.get("effective_status"),
-                                   "learning": learning, "issues": issues})
-        except mb.MetaError as e:
-            errors.append({"client": _client(g), "error": f"ads / ad sets: {e.message}"})
-        rejected = [a for a in ads if a["status"] == "DISAPPROVED"]
-        if rejected:
-            flags.append({"severity": "warning", "issue": f"{len(rejected)} ad(s) rejected in review"})
-        if any(a["status"] == "WITH_ISSUES" for a in ads):
-            flags.append({"severity": "warning", "issue": "Ads with delivery issues"})
-        if any(s["issues"] for s in adsets):
-            flags.append({"severity": "warning", "issue": f"{sum(1 for s in adsets if s['issues'])} ad set(s) with delivery issues"})
-        limited = sum(1 for s in adsets if (s["learning"] or {}).get("learning_limited"))
-        if limited:
-            flags.append({"severity": "info", "issue": f"{limited} ad set(s) Learning Limited"})
-        out.append({"client": _client(g), "ad_account_id": g["act"], "currency": cur, "account": summary,
-                    "flags": flags, "ads_needing_attention": ads[:MAX_ROWS], "adsets_with_issues": adsets[:MAX_ROWS],
-                    "healthy": not any(f["severity"] in ("critical", "warning") for f in flags)})
-    out.sort(key=lambda c: (c["healthy"], -len(c["flags"])))
-    return {"ok": True, "checked_at": mb.now_iso(),
-            # The answer's bold first line and its Act / Watch / Fine lines: copy them word for word (QA3 G1).
-            **health_lines(connections, out, errors, token_flags),
-            "connections": connections,
-            "owner_login": {**tok, "flags": token_flags,
-                            "note": ("The owner's own Meta login only. Whether Birdy can still read each client's "
-                                     "ad account is in connections: never say every client is connected from "
-                                     "this alone.")},
-            "clients": out, "errors": errors, "note": note,
-            "basis": ("Live from Meta: account status and disable reason, spend cap used, payment method, ads in "
-                      "review / rejected / with issues (with Meta's review feedback), ad sets with delivery issues "
-                      "or Learning Limited. connections: each client's own sync state, every client.")}
+    gate = asyncio.Semaphore(HEALTH_CONCURRENCY)
+
+    async def one(g):
+        async with gate:
+            return await _health_one(g, token)
+    results = await asyncio.gather(*(one(g) for g in groups))
+    rows = [r for r, _ in results if r is not None]
+    errors = [e for _, errs in results for e in errs]
+    rows.sort(key=lambda c: (c["healthy"], -len(c["flags"])))
+    flagged = [c for c in rows if not c["healthy"]]
+    fine = [c for c in rows if c["healthy"]]
+    checked = {"clients": len(groups), "read": len(rows), "unreadable": len(groups) - len(rows),
+               "with_issues": len(flagged), "fine": len(fine)}
+    out = {"ok": True, "checked_at": mb.now_iso(),
+           # The answer's bold first line and its Act / Watch / Fine lines over every client read: copy them
+           # word for word (QA3 G1).
+           **health_lines(connections, rows, errors, token_flags),
+           "checked": checked,
+           "checked_line": (f"Checked {len(groups)} {'named' if group_ids else 'active'} clients' ad accounts: "
+                            f"{len(flagged)} with issues, {len(fine)} fine"
+                            + (f", {checked['unreadable']} unreadable (see errors)" if checked["unreadable"] else "")
+                            + "."),
+           "connections": connections,
+           "owner_login": {**tok, "flags": token_flags,
+                           "note": ("The owner's own Meta login only. Whether Birdy can still read each client's "
+                                    "ad account is in connections: never say every client is connected from "
+                                    "this alone.")},
+           "clients": flagged,
+           "fine": [{**c["client"], **({"info": [f["issue"] for f in c["flags"]]} if c["flags"] else {})}
+                    for c in fine],
+           "errors": errors,
+           "basis": ("Live from Meta, every active client (or the clients named): account status and disable "
+                     "reason, spend cap used, payment method, ads in review / rejected / with issues (with Meta's "
+                     "review feedback), ad sets with delivery issues or Learning Limited. clients: the ones with "
+                     "issues; fine: the healthy ones, by name. connections: each client's own sync state.")}
+    return _fit_health(out)
 
 
 # ── M13: lead quality and cost per booked call by ad ─────────────────────────
@@ -1323,7 +1452,7 @@ def register_buyer_tools(reg=registry):
                      "group_ids": GROUP_IDS,
                      "include_paused": {"type": "boolean", "description": "Also paused ones. Default false."},
                      **DATES}},
-                 get_budgets)
+                 dated(get_budgets))
     reg.register("get_ad_daily_series",
                  "Ad-level daily series from Meta for creative fatigue: per ad per day spend, leads, CPL, CTR and "
                  "frequency, plus lifetime frequency, creative age in days and a fatigue score (0-100) from CTR "
@@ -1333,7 +1462,7 @@ def register_buyer_tools(reg=registry):
                      "group_ids": GROUP_IDS, **DATES,
                      "ad_ids": {"type": "array", "items": {"type": "string"}, "description": "Only these ads."},
                      "limit": {"type": "integer", "description": "Ads per client, max 15. Default 10."}}},
-                 get_ad_daily_series)
+                 dated(get_ad_daily_series))
     reg.register("get_ad_changes",
                  "Per-ad change for kill / scale decisions: each ad's spend, leads, CPL and impressions this window "
                  "next to the same number of days just before, with % changes (leads_pct, cpl_pct, spend_pct, "
@@ -1344,7 +1473,7 @@ def register_buyer_tools(reg=registry):
                  {"type": "object", "properties": {
                      "group_ids": GROUP_IDS, **DATES,
                      "limit": {"type": "integer", "description": "Ads to list, biggest spend first, max 15. Default 10."}}},
-                 get_ad_changes)
+                 dated(get_ad_changes))
     reg.register("get_breakdowns",
                  "Meta insights split by audience or placement: age, gender, age_gender, country, region, "
                  "publisher_platform, placement (platform + position), device, device_platform or hourly. Spend, "
@@ -1356,7 +1485,7 @@ def register_buyer_tools(reg=registry):
                      "group_ids": GROUP_IDS, **DATES,
                      "limit": {"type": "integer", "description": f"Rows per client, max {MAX_ROWS}"}},
                   "required": ["breakdown"]},
-                 get_breakdowns)
+                 dated(get_breakdowns))
     reg.register("get_account_health",
                  "Ad account health and delivery diagnostics, live from Meta: account status and disable reason, "
                  "spend cap used, payment method and balance due, ads rejected / in review / with issues (with "
@@ -1374,7 +1503,7 @@ def register_buyer_tools(reg=registry):
                      "level": {"type": "string", "enum": sorted(_LQ_LEVELS), "description": "Default ad"},
                      "group_ids": GROUP_IDS, **DATES,
                      "limit": {"type": "integer", "description": f"Rows, max {MAX_ROWS}. Default 15."}}},
-                 get_lead_quality_by_ad)
+                 dated(get_lead_quality_by_ad))
     reg.register("get_cpl_targets",
                  "Each client's cost-per-lead target and where it comes from: set for this client (own), copied "
                  "from the agency's default for new clients, or none; with a derived band from the client's own "

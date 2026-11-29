@@ -22,3 +22,43 @@ def has_call_centre(group: dict | None) -> bool:
 
 def is_active(group: dict | None) -> bool:
     return str((group or {}).get("client_status") or "Active").strip().lower() != "inactive"
+
+
+CLIENT_COUNTS_NOTE = ("clients: every client; active: not paused; active_with_call_centre: active with a call centre "
+                      "linked, the set every agency call total counts; active_no_call_centre: active, set to 'no call "
+                      "centre'; paused: inactive clients.")
+
+
+def client_counts(groups: list[dict]) -> dict:
+    """The client counts every surface states (QA3 W5: Bird's Eye said 21 and 20 clients, the Dashboard had 22
+    rows and the tool listed 20), from one list of client groups (needs client_status and call_log_provider)."""
+    active = [g for g in groups if is_active(g)]
+    with_cc = [g for g in active if has_call_centre(g)]
+    return {"clients": len(groups), "active": len(active), "active_with_call_centre": len(with_cc),
+            "active_no_call_centre": len(active) - len(with_cc), "paused": len(groups) - len(active)}
+
+
+async def client_counts_for(db, user_id: str) -> dict:
+    groups = await db["client_groups"].find({"user_id": user_id},
+                                            {"_id": 0, "client_status": 1, "call_log_provider": 1}).to_list(None)
+    return client_counts(groups)
+
+
+NOT_LINKED = "no call centre linked"
+
+
+async def not_linked(db, user_id: str, group_ids) -> dict | None:
+    """When every client named in group_ids is set to "no call centre": the answer a call tool gives instead of
+    zero calls and zero leads (QA3 W12: Lizzie Jayne's showed 9 calls and 0 leads). None otherwise. Display only:
+    the client's setting is never changed."""
+    if not group_ids:
+        return None
+    groups = await db["client_groups"].find({"user_id": user_id, "id": {"$in": list(group_ids)}},
+                                            {"_id": 0, "id": 1, "name": 1, "call_log_provider": 1}).to_list(None)
+    if not groups or any(has_call_centre(g) for g in groups):
+        return None
+    names = [g.get("name") or g.get("id") for g in groups]
+    return {"call_centre": NOT_LINKED, "clients": names,
+            "error": (f"{', '.join(names)}: {NOT_LINKED} (set to 'no call centre' in its settings), so Birdy has no "
+                      "calls, leads called or speed to lead for it. Say 'no call centre linked', never 0 calls or 0 "
+                      "leads. Its bookings and wins from GoHighLevel tags still count (get_sales_outcomes).")}

@@ -73,6 +73,11 @@ async def call_centre_groups(db, user_id: str, group_ids=None) -> list[dict]:
     return [g for g in rows if str(g.get("call_log_provider") or "").strip().lower() != NO_CALL_CENTRE]
 
 
+async def _client_counts(db, user_id):
+    from services.call_centre import client_counts_for
+    return await client_counts_for(db, user_id)
+
+
 async def crm_groups(db, user_id: str, group_ids=None) -> list[dict]:
     """Active clients with a CRM location, call centre or not: bookings and closes are CRM tags and stages, so
     a client with no dialler still has them (QA2 A13: Skin Beautiful was "not linked" though it has bookings)."""
@@ -164,7 +169,40 @@ def _rep_row(r: dict) -> dict:
             "answer_rate": _pct(answered, calls) if answered <= calls else None,
             "conversations": d.get("convos") or 0,
             "talk_min": talk, "talk_min_per_answered": round(talk / answered, 1) if answered else None,
-            "bookings": d.get("Appts") or 0}
+            "bookings": d.get("Appts") or 0, "hangups": _int(d.get("hangups"))}
+
+
+def _int(v) -> int:
+    try:
+        return int(float(v or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+async def rep_reconcile(db, user_id, start: date | None, end: date | None, rep_calls: int, rep_hangups: int) -> dict:
+    """How the reps' call total lines up with the agency call total (QA3 W4: reps added up to 5,064 calls for 22-28
+    Nov against 3,702 for the agency). The agency total is the call log of active clients with a call centre linked
+    (get_call_center_stats); the reps' total is Hot Prospector's Members data, which counts every dial its reps made
+    on the account, hangups and calls never logged to a client included."""
+    from ai.tools.hp_tools import _stats_for_window, not_counted
+    s, e = (start.isoformat() if start else None), (end.isoformat() if end else None)
+    _, totals = await _stats_for_window(db, user_id, s, e, None)
+    left_out = await not_counted(db, user_id, s, e)
+    agency, other = totals["total_calls"], sum(r["calls"] for r in left_out)
+    gap = rep_calls - agency - other
+    line = (f"Reps logged {rep_calls:,} calls; the agency total is {agency:,} (the call log of the "
+            f"{totals['clients_counted']} active clients with a call centre linked)")
+    if other:
+        line += f", plus {other:,} on clients not counted (no call centre linked or paused)"
+    if gap > 0:
+        line += (f". The other {gap:,} are dials in Hot Prospector's Members data that no client's call log holds"
+                 + (f" ({rep_hangups:,} of the reps' calls were hangups)" if rep_hangups else "")
+                 + ": the Members tab counts every dial, the call log one row per logged call.")
+    elif gap < 0:
+        line += f". The call log holds {-gap:,} more calls than the reps' Members data (calls not credited to a rep)."
+    else:
+        line += "."
+    return {"rep_calls": rep_calls, "agency_calls": agency, "not_counted_calls": other, "gap": gap, "line": line}
 
 
 async def _member_rows(db, user_id, start: date | None, end: date | None, mongo_client) -> tuple[list[dict], bool]:
@@ -218,7 +256,8 @@ async def get_rep_stats(db, user_id, preset="last_7d", start_date=None, end_date
     if group_ids:
         groups = await call_centre_groups(db, user_id, group_ids)
         if not groups:
-            return {"error": "None of those clients has a call centre linked."}
+            from services.call_centre import not_linked
+            return await not_linked(db, user_id, group_ids) or {"error": "None of those clients has a call centre linked."}
         rows = await _client_rep_rows(db, user_id, groups, start, end)
         booked = await _bookings(db, user_id, groups, start, end)
         for r in rows:
@@ -264,6 +303,9 @@ async def get_rep_stats(db, user_id, preset="last_7d", start_date=None, end_date
                    "talk_min": round(sum(r["talk_min"] for r in rows), 1)},
         "source": source,
     }
+    if not group_ids:
+        out["reconcile"] = await rep_reconcile(db, user_id, start, end, total_calls,
+                                               sum(r.get("hangups") or 0 for r in rows))
     if not live:
         out["note"] = "Hot Prospector could not be reached, so yesterday and today are missing from these figures."
     return out
@@ -279,7 +321,8 @@ async def get_lead_reach(db, user_id, preset="last_7d", group_ids=None, **_):
         return {"error": f"Unknown preset {preset!r}. Use one of: {', '.join(META_CACHE_PRESETS)}."}
     groups = await call_centre_groups(db, user_id, group_ids)
     if not groups:
-        return {"error": "No active client has a call centre linked."}
+        from services.call_centre import not_linked
+        return await not_linked(db, user_id, group_ids) or {"error": "No active client has a call centre linked."}
     caches = {g["id"]: g.get("ghl_funnel_cache") or {} async for g in db["client_groups"].find(
         {"user_id": user_id, "id": {"$in": [g["id"] for g in groups]}}, {"id": 1, f"ghl_funnel_cache.{preset}": 1})}
     rows, not_ready = [], []
@@ -299,6 +342,7 @@ async def get_lead_reach(db, user_id, preset="last_7d", group_ids=None, **_):
         "preset": preset, "clients": rows[:25], "total_clients": len(rows), "shown": min(len(rows), 25),
         "totals": {"new_leads": leads, "called": called, "reach_pct": _pct(called, leads)},
         **({"not_ready": not_ready} if not_ready else {}),
+        **({} if group_ids else {"client_counts": await _client_counts(db, user_id)}),
         "definition": ("Reach = new leads (contacts added in the window) that got at least one Hot Prospector call "
                        "/ new leads. One client set: active clients with a call centre. Clients with 0 new leads "
                        "have no reach (null), not 0%."),
@@ -338,6 +382,37 @@ async def _last_callers(db, user_id: str, location: str, keys: set) -> dict:
     return {k: v[0] for k, v in out.items()}
 
 
+NO_AD_NOTE = "GoHighLevel recorded no ad for this booking"
+
+
+def booking_attribution(data: dict) -> tuple[dict, str | None]:
+    """(attribution, ad id) for a GoHighLevel contact: the first touch (attributionSource) when it names an ad,
+    else the last touch (lastAttributionSource). QA3 W11: 2,551 contacts name their ad only in the last touch."""
+    for key in ("attributionSource", "lastAttributionSource"):
+        attr = data.get(key) or {}
+        if attr.get("adId"):
+            return attr, str(attr["adId"])
+    return data.get("attributionSource") or data.get("lastAttributionSource") or {}, None
+
+
+def recorded_source(data: dict) -> str | None:
+    """What GoHighLevel did record for a contact with no ad: "Referral via calendar, from bit.ly, landing
+    claim-discount.com/..." (W11: Skin Beautiful's booking came through a calendar link from Instagram)."""
+    from urllib.parse import urlparse
+    attr = data.get("attributionSource") or data.get("lastAttributionSource") or {}
+    parts = []
+    if attr.get("sessionSource") or attr.get("medium"):
+        parts.append(" via ".join(str(x) for x in (attr.get("sessionSource"), attr.get("medium")) if x))
+    if attr.get("referrer"):
+        parts.append("from " + (urlparse(str(attr["referrer"])).netloc or str(attr["referrer"])[:40]))
+    if attr.get("url"):
+        u = urlparse(str(attr["url"]))
+        parts.append("landing " + ((u.netloc + u.path) or str(attr["url"]))[:80])
+    if not parts and data.get("source"):
+        parts.append(f"source '{data['source']}'")
+    return ", ".join(parts) or None
+
+
 async def _bookings(db, user_id: str, groups: list[dict], start, end) -> dict:
     from ai.team import setup as team_setup
     settings = await team_setup.sales_coach_settings(db, user_id)
@@ -365,12 +440,16 @@ async def _bookings(db, user_id: str, groups: list[dict], start, end) -> dict:
         callers = await _last_callers(db, user_id, g["ghl_location_id"], keys)
         for c, data, b, cl in hits:
             rep = next((callers[k] for k in c.get("match_keys") or [] if k in callers), None)
-            attr = data.get("attributionSource") or {}
-            ad_key = attr.get("adId") or None
+            attr, ad_key = booking_attribution(data)
             r = by_rep.setdefault(rep or "no call logged", {"booked": 0, "closed": 0})
-            a = by_ad.setdefault(ad_key or "no ad recorded", {
+            a = by_ad.setdefault(ad_key or f"no ad recorded:{g['id']}", {
                 "ad_id": ad_key, "ad_name": attr.get("utmContent"), "campaign": attr.get("campaign"),
-                "client": g.get("name"), "booked": 0, "closed": 0})
+                "client": g.get("name"), "booked": 0, "closed": 0,
+                **({} if ad_key else {"note": NO_AD_NOTE, "recorded_sources": []})})
+            if not ad_key:
+                seen = recorded_source(data)
+                if seen and seen not in a["recorded_sources"] and len(a["recorded_sources"]) < 3:
+                    a["recorded_sources"].append(seen)
             for flag, k in ((b, "booked"), (cl, "closed")):
                 if flag:
                     r[k] += 1
@@ -408,7 +487,9 @@ async def get_bookings_by_rep_and_ad(db, user_id, group_ids=None, preset="last_3
         "by_rep": reps[:15], "by_ad": ads[:15], "ads_total": len(ads),
         "basis": ("Contacts added in the window that carry the booked (or closed) tag or sit in that stage now. "
                   "Each is credited to the last rep who called them (Birdy has no time for the tag itself) and to "
-                  "the ad GoHighLevel recorded for them (attributionSource; 'no ad recorded' otherwise). Cost per "
+                  "the ad GoHighLevel recorded for them (attributionSource, else lastAttributionSource). A row with ad_id null "
+                  "means GoHighLevel recorded no ad for those bookings: say exactly that, with recorded_sources (what "
+                  "it did record), never 'no ad recorded'. Cost per "
                   "booked call per ad = that ad's spend (Marketing Guru, via ask_birdy) / booked. Spend per booked "
                   "appointment per client: get_sales_outcomes (spend_per_booked), answered yourself; never with won "
                   "opportunities."),
@@ -453,6 +534,10 @@ async def get_uncalled_leads(db, user_id, group_id=None, since=None, preset="las
     except DateArgError as e:
         return {"error": str(e)}
     groups = await call_centre_groups(db, user_id, [group_id] if group_id else None)
+    if not groups and group_id:
+        from services.call_centre import not_linked
+        if (nl := await not_linked(db, user_id, [group_id])) is not None:
+            return nl
     if not groups:
         return {"error": "That client has no call centre and CRM linked." if group_id else
                 "No active client has a call centre linked."}

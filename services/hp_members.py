@@ -25,6 +25,10 @@ logger = logging.getLogger(__name__)
 # (45s gives 13%), the nearest round threshold to HotProspector's own figure. Every per-client "answered" in
 # Birdy (the call cache, the per-day rows, the chat tools) uses is_answered.
 ANSWERED_MIN_SECONDS = 30
+# Stamped on hp_daily_calls / hotprospector_call_cache when they are written (QA3 W13): caches built before the
+# rule counted any talk time (Aura: "990 of 1,013 answered, 97.7%" for 1-29 Nov, 31% by the rule), so a reader
+# rebuilds a cache without this stamp from the stored call log instead of trusting its answered counts.
+ANSWERED_RULE = f"duration>={ANSWERED_MIN_SECONDS}s"
 
 
 def is_answered(seconds) -> bool:

@@ -89,7 +89,6 @@ def _month(month: str | None, today: date) -> tuple[str, date, date, bool] | Non
 async def check_targets(db, user_id, mongo_client=None, client=None, group_id=None, group_ids=None, month=None,
                         **_):
     from services import client_targets
-    from ai.tools.ghl_tools import get_ghl_opp_stats_windowed
     from ai.tools.summary_tools import get_account_summary
     if not client and group_ids:
         client = group_ids[0] if isinstance(group_ids, list) and group_ids else group_ids
@@ -118,12 +117,13 @@ async def check_targets(db, user_id, mongo_client=None, client=None, group_id=No
     wins = revenue = None
     notes = []
     if group.get("ghl_location_id"):
-        opps = await get_ghl_opp_stats_windowed(db, user_id, group["id"], first.isoformat(), opp_end)
-        stats = (opps or {}).get("stats") if (opps or {}).get("ok") else None
-        if stats:
-            wins, revenue = stats.get("won"), stats.get("won_revenue")
+        # The one wins figure every tool gives (W2): opportunities won in the window.
+        from ai.tools.ghl_tools import wins_in_window
+        w = await wins_in_window(db, user_id, group, first.isoformat(), opp_end)
+        if w["wins"] is not None:
+            wins, revenue = w["wins"], w["won_revenue"]
         else:
-            notes.append(f"Wins could not be read: {(opps or {}).get('error') or 'no data'}.")
+            notes.append(f"Wins could not be read: {w['source']}.")
     else:
         notes.append("No GoHighLevel location is linked, so there are no wins to check.")
 

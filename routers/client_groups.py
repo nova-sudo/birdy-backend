@@ -106,13 +106,19 @@ DEFAULT_CLIENT_HEALTH = "Healthy"
 # read as a group id.
 
 
+def _client_counts(groups: list) -> dict:
+    from services.call_centre import CLIENT_COUNTS_NOTE, client_counts
+    return {**client_counts(groups), "note": CLIENT_COUNTS_NOTE}
+
+
 def _fresh_call_stats(call_cache: dict, stats: dict, daily_calls, preset: str) -> dict:
     """The preset's call stats, rebuilt from the per-day rows when the cache was not computed today (its
     rolling windows are then the wrong days). leads_with_calls is a distinct count the day rows cannot sum, so
     a rebuilt bucket carries None for it."""
     from datetime import date as _d
     from core.constants import ghl_date_bounds
-    stamp = str((call_cache or {}).get("updated_at") or "")[:10]
+    from core.constants import stamp_local_day
+    stamp = stamp_local_day((call_cache or {}).get("updated_at"))
     if not stats or not stamp or stamp == _d.today().isoformat() or not isinstance(daily_calls, list):
         return stats
     since, until = ghl_date_bounds(preset)
@@ -154,8 +160,11 @@ async def get_client_groups_daily(current_user: str = Depends(get_current_user))
 
         groups = await db["client_groups"].find(
             {"user_id": current_user},
-            {"_id": 0, "id": 1, "ghl_daily_leads": 1, "meta_daily_spend": 1, "hp_daily_calls": 1},
+            {"_id": 0, "id": 1, "ghl_daily_leads": 1, "meta_daily_spend": 1, "hp_daily_calls": 1,
+             "hp_daily_calls_rule": 1, "ghl_location_id": 1, "user_id": 1, "call_log_provider": 1},
         ).to_list(None)
+        from services.hp_service import apply_answered_rule
+        await apply_answered_rule(groups, mongo_client)   # QA3 W13
 
     def rows(value):
         # Same tolerance the main endpoint applies: anything that isn't a list
@@ -167,7 +176,10 @@ async def get_client_groups_daily(current_user: str = Depends(get_current_user))
         group["id"]: {
             "daily_leads": rows(group.get("ghl_daily_leads")),
             "daily_spend": rows(group.get("meta_daily_spend")),
-            "daily_calls": rows(group.get("hp_daily_calls")),
+            # A client set to "no call centre" serves no call rows (QA3 W12: Lizzie Jayne's row showed 9 calls
+            # from rows left by an earlier sync); call_centre says so for the row.
+            "daily_calls": rows(group.get("hp_daily_calls")) if has_call_centre(group) else None,
+            "call_centre": "linked" if has_call_centre(group) else "not_linked",
         }
         for group in groups
         if group.get("id")
@@ -371,6 +383,10 @@ async def get_client_groups(
                     "message": "No client groups found",
                 }
 
+            # Call caches written before the answered rule are rebuilt from the call log (QA3 W13).
+            from services.hp_service import apply_answered_rule
+            await apply_answered_rule(client_groups, mongo_client)
+
             # Siblings per Meta ad account, from the groups already loaded —
             # one pass here instead of a query per group.
             groups_by_account: dict = {}
@@ -383,16 +399,16 @@ async def get_client_groups(
             # says nothing about the client (a £50 default against £4 leads made every client "under").
             from services import cpl_targets as _cpl
             agency_default_cpl = await _cpl.agency_default_cpl(db, current_user)
+            # Whether the agency default itself is implausible across the clients (W10), from the same bands.
+            _default_check = _cpl.default_check(agency_default_cpl, [_cpl.band_for_group(g) for g in client_groups
+                                                                     if g.get("client_status") != "Inactive"])
 
             result = []
             for group in client_groups:
                 group_data = mongo_to_dict(group)
                 _res = _cpl.resolve((group.get("targets") or {}).get("cpl"), agency_default_cpl,
                                     _cpl.band_for_group(group))
-                group_data["cpl_target"] = {k: _res.get(k) for k in ("target", "source", "source_used", "trusted",
-                                                                       "implausible", "stored_target")}
-                if _res.get("derived"):
-                    group_data["cpl_target"]["band"] = {k: _res["derived"].get(k) for k in ("median", "low", "high")}
+                group_data["cpl_target"] = _cpl.api_target(_res, _default_check)
                 group_data["meta_campaign_ids"] = group.get("meta_campaign_ids")
                 group_data["meta_scope"] = meta_scope_svc.scope_summary(group, [
                     g for g in groups_by_account.get(group.get("meta_ad_account_id"), [])
@@ -499,6 +515,11 @@ async def get_client_groups(
                     "call_stats": hp_preset_stats,
                     "daily_calls": daily_calls,
                 }
+                # QA3 W12: an explicit state, so a row says "no call centre linked" rather than 0 leads.
+                group_data["call_centre"] = ({"linked": True, "state": "linked", "label": None}
+                                             if has_call_centre(group) else
+                                             {"linked": False, "state": "not_linked",
+                                              "label": "No call centre linked"})
 
                 # -- Meta: read preset sub-document --
                 facebook_cache = group.get("facebook_cache") or {}
@@ -588,6 +609,8 @@ async def get_client_groups(
                         1 for g in result
                         if g.get("hotprospector", {}).get("metrics", {}).get("total_leads", 0) > 0
                     ),
+                    # One set of client counts for every surface (QA3 W5).
+                    "client_counts": _client_counts(client_groups),
                 },
                 "message": f"Successfully fetched {len(result)} client groups from cache",
             }

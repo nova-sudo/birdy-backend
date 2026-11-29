@@ -480,10 +480,14 @@ async def _sub_agent_statuses(db, user_id: str, proposals: list[dict]) -> dict:
 
 async def present(db, user_id: str, proposals: list[dict], **origin) -> list[dict]:
     """Proposals as the app gets them: current status, `can_undo`, and where they came from."""
+    from ai.team import buyer_proposals
     subs = await _sub_agent_statuses(db, user_id, proposals)
+    # The budgets lock as it is now, not as it was when each card was made (QA3 W9).
+    locked = (await buyer_proposals.budgets_locked(db, user_id)
+              if any(buyer_proposals.needs_budgets(p) for p in proposals or []) else False)
     out = []
     for p in proposals or []:
-        p = dict(p)
+        p = buyer_proposals.with_lock(dict(p), locked)
         if p.get("kind") == SUB_AGENT_KIND and p.get("status") != UNDONE:
             p["status"] = subs.get(_sub_id(p), p.get("status"))
         p["can_undo"] = await can_undo(db, user_id, p)

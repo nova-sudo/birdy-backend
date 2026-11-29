@@ -24,7 +24,7 @@ MAX_CLIENT_ROWS = 12
 
 STAGES = (
     ("impressions", "Impressions"), ("clicks", "Clicks"), ("leads", "Leads"),
-    ("tracked_leads", "Leads matched in Birdy"), ("contacted", "Contacted"), ("booked", "Booked"), ("showed", "Showed"), ("won", "Won"),
+    ("tracked_leads", "Leads matched in Birdy"), ("contacted", "Contacted"), ("booked", "Booked"), ("showed", "Showed"), ("won", "Won (of these leads)"),
 )
 CRM_STAGES = ("contacted", "booked", "showed", "won")
 
@@ -100,10 +100,16 @@ async def build(db, user_id, mongo_client, group_ids: list[str] | None, start: s
     meta_rows, meta, served, errors = await pw.client_totals(db, user_id, start, end, group_ids)
     crm, defs, _ = await _crm_counts(db, user_id, mongo_client, list(meta) if group_ids else None, start, end)
     # Contacted counts Hot Prospector calls: a client without it has no contact data, not a 0% step.
-    dialler = {g["id"]: bool(g.get("hotprospector_group_id")) and g.get("call_log_provider") != "none"
-               async for g in db["client_groups"].find({"user_id": user_id, "id": {"$in": list(meta)}},
-                                                        {"_id": 0, "id": 1, "hotprospector_group_id": 1,
-                                                         "call_log_provider": 1})}
+    docs = {g["id"]: g async for g in db["client_groups"].find(
+        {"user_id": user_id, "id": {"$in": list(meta)}},
+        {"_id": 0, "id": 1, "hotprospector_group_id": 1, "call_log_provider": 1, "ghl_location_id": 1,
+         "ghl_opp_cache": 1})}
+    dialler = {gid: bool(g.get("hotprospector_group_id")) and g.get("call_log_provider") != "none"
+               for gid, g in docs.items()}
+    # Wins, the one figure check_targets gives too (QA3 W2): opportunities won in the window. One client may be
+    # read live; the agency view uses the cached window only.
+    from ai.tools.ghl_tools import wins_in_window
+    single = len(meta) == 1
     clients = []
     for gid, m in meta.items():
         t = meta_rows.get(gid)
@@ -131,6 +137,10 @@ async def build(db, user_id, mongo_client, group_ids: list[str] | None, start: s
         if t is not None:
             row["spend"] = t["spend"]
             row["spend_text"] = money(t["spend"], cur)
+        w = await wins_in_window(db, user_id, docs.get(gid) or {"id": gid}, start, end, live=single)
+        if w["wins"] is not None:
+            row["wins"] = w["wins"]
+            row["wins_source"] = w["source"]
         if c.get("won"):
             row["won_revenue"] = round(c["revenue"], 2)
             row["won_revenue_text"] = money(c["revenue"], cur)
@@ -141,6 +151,9 @@ async def build(db, user_id, mongo_client, group_ids: list[str] | None, start: s
     clients.sort(key=lambda r: -max([s["count"] for s in r["stages"] if s["key"] == "leads"] or [0]))
     return {"window": {"start": start, "end": end, **({"source": served.get("source")} if served else {})},
             "clients": clients, "definitions": defs, **({"errors": errors} if errors else {}),
+            "wins_definition": ("wins: GoHighLevel opportunities marked won in the window, whenever the lead arrived "
+                                "(the figure check_targets gives; quote it for 'how many wins'). The Won stage is "
+                                "different: the window's leads that are won now, so it can be lower."),
             "basis": ("Meta stages: the window's impressions, clicks and leads (Meta's count). CRM stages: the leads "
                       "that arrived in the window and Birdy could match (tracked_leads, which can be fewer than "
                       "Meta's leads), with their state now; recent leads have had less time to book. "
@@ -158,6 +171,8 @@ def compact(row: dict) -> dict:
     for k in ("spend_text", "won_revenue_text"):
         if row.get(k):
             out[k] = row[k]
+    if row.get("wins") is not None:
+        out["wins"] = row["wins"]
     return out
 
 

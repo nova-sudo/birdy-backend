@@ -321,6 +321,38 @@ async def get_ghl_opp_stats_windowed(db, user_id, group_id, start_date=None, end
     return result
 
 
+WINS_DEFINITION = ("wins = GoHighLevel opportunities marked won in the window (their status changed to won "
+                   "between its first and last day), whenever the lead arrived")
+
+
+async def wins_in_window(db, user_id, group: dict, start: str, end: str, live: bool = True) -> dict:
+    """{wins, won_revenue, source} for one client and window, the one wins figure every tool gives (QA3 W2:
+    check_targets said 4 and the funnel 3 for Lizzie Jayne's November; the funnel counted the month's leads that
+    are won now, check_targets the opportunities won in the month). From the cached preset when its dates are the
+    window and it was computed today, else GoHighLevel live (`live`), else {wins: None, source: reason}."""
+    from core.constants import META_CACHE_PRESETS, ghl_date_bounds
+    from datetime import date as _d
+    if not group.get("ghl_location_id"):
+        return {"wins": None, "won_revenue": None, "source": "no GoHighLevel location linked"}
+    cache = group.get("ghl_opp_cache")
+    if cache is None:
+        g = await db["client_groups"].find_one({"user_id": user_id, "id": group["id"]}, {"_id": 0, "ghl_opp_cache": 1})
+        cache = (g or {}).get("ghl_opp_cache") or {}
+    from core.constants import stamp_local_day
+    fresh = stamp_local_day(cache.get("updated_at")) == _d.today().isoformat()
+    for preset in META_CACHE_PRESETS:
+        if fresh and preset != "maximum" and ghl_date_bounds(preset) == (start, end) and isinstance(cache.get(preset), dict):
+            b = cache[preset]
+            return {"wins": b.get("won"), "won_revenue": b.get("won_revenue"), "source": f"cache:{preset}"}
+    if not live:
+        return {"wins": None, "won_revenue": None, "source": "not read (no cached window for these dates)"}
+    out = await get_ghl_opp_stats_windowed(db, user_id, group["id"], start, end)
+    stats = (out or {}).get("stats") if (out or {}).get("ok") else None
+    if not stats:
+        return {"wins": None, "won_revenue": None, "source": (out or {}).get("error") or "no data"}
+    return {"wins": stats.get("won"), "won_revenue": stats.get("won_revenue"), "source": "ghl_live"}
+
+
 async def get_ghl_opp_stats_monthly(db, user_id, group_id, year):
     """
     Return month-by-month opp stats for a given year. Fetches opps once

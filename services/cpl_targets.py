@@ -130,3 +130,47 @@ async def targets_for(db, user_id: str, group_ids: list[str] | None = None) -> l
         rows.append({"client_group_id": g.get("id"), "name": g.get("name"),
                      "currency": g.get("ad_account_currency"), **res})
     return sorted(rows, key=lambda r: (r["source"] == OWN, (r.get("name") or "").lower()))
+
+
+def default_check(default_cpl, bands: list) -> dict:
+    """{implausible_default, clients_median_cpl, ratio, note} for the agency's "default for new clients" CPL
+    against its clients' own median CPLs (QA3 W10: a £50 default against clients whose leads cost about £5). The
+    flag is set when the default is IMPLAUSIBLE_RATIO times the clients' median or more (or that far below)."""
+    default = _num(default_cpl)
+    medians = [b["median"] for b in bands if b and b.get("median")]
+    if default is None or not medians:
+        return {"implausible_default": False, "clients_median_cpl": None, "ratio": None, "note": None}
+    mid = round(median(medians), 2)
+    ratio = round(default / mid, 1)
+    bad = ratio >= IMPLAUSIBLE_RATIO or ratio <= 1 / IMPLAUSIBLE_RATIO
+    note = (f"The default CPL target for new clients ({default:g}) is {ratio:g}x the clients' own median CPL "
+            f"({mid:g}): it is only a starting default. The agents judge each client on its own target, or its own "
+            "recent CPL when it has none.") if bad else None
+    return {"implausible_default": bad, "clients_median_cpl": mid, "ratio": ratio, "note": note}
+
+
+async def agency_default_check(db, user_id: str) -> dict:
+    default = await agency_default_cpl(db, user_id)
+    if _num(default) is None:
+        return default_check(None, [])
+    bands = []
+    async for g in db["client_groups"].find({"user_id": user_id, "client_status": {"$ne": "Inactive"}},
+                                            {"_id": 0, "facebook_cache.entities": 1,
+                                             f"facebook_cache.presets.{PRESET}": 1, f"facebook_cache.{PRESET}": 1}):
+        bands.append(band_for_group(g))
+    return default_check(default, bands)
+
+
+def api_target(res: dict, agency_default: dict | None = None) -> dict:
+    """The cpl_target a client row serves (/api/client-groups), from resolve(). Backward compatible: `target` is
+    what chat judges the client against, the derived band's top included, `source` stays the stored
+    classification (own | agency_default | none) and `source_used` says what `target` is (own | derived | none).
+    QA3 W10 adds `target_label` (the caption for the FE) and `implausible_default`: the stored target is the agency
+    default and it is implausible for this client, or the agency default is implausible across the clients."""
+    out = {k: res.get(k) for k in ("target", "source", "source_used", "trusted", "implausible", "stored_target")}
+    out["target_label"] = {OWN: "client target", DERIVED: "from its own history"}.get(res.get("source_used"))
+    out["implausible_default"] = bool(res.get("source") == DEFAULT and (
+        res.get("implausible") or (agency_default or {}).get("implausible_default")))
+    if res.get("derived"):
+        out["band"] = {k: res["derived"].get(k) for k in ("median", "low", "high")}
+    return out

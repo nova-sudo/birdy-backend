@@ -433,3 +433,68 @@ def stamped_window(preset_key: str, tz_name=None, now=None) -> dict:
     day = account_today(tz_name, now)
     start, end = ghl_date_bounds(preset_key, day)
     return {"start": start, "end": end or day.isoformat(), "as_of": day.isoformat()}
+
+
+# The client_groups fields bucket_window reads, for a projection.
+BUCKET_WINDOW_FIELDS = ("ad_account_timezone", "last_meta_refresh", "last_meta_static_refresh")
+
+
+def bucket_window(group: dict, preset_key: str) -> dict | None:
+    """{start, end, stamped} for the dates a client's cached `preset_key` bucket really covers, or None when
+    that can't be told (never refreshed).
+
+    QA3 W1: buckets written before the refresh stamped them (QA2 D2) were taken as current, so a Los Angeles
+    account refreshed at 01:13 UTC (17:13 the day before, its time) served 21-27 Nov as "last 7 days" when
+    yesterday was 28 Nov, and an inactive client last refreshed on 21 Nov served 14-20 Nov. An unstamped
+    bucket's dates are worked out from when it was written: the ongoing presets on every refresh
+    (last_meta_refresh), the static ones on the monthly one (last_meta_static_refresh), each in the account's
+    timezone, which is how Meta resolves a date_preset."""
+    from datetime import timezone as _tz
+    fb = group.get("facebook_cache") or {}
+    bucket = (fb.get("presets") or {}).get(preset_key) or {}
+    stamp = bucket.get("window") if isinstance(bucket, dict) else None
+    if isinstance(stamp, dict) and stamp.get("end"):
+        return {"start": stamp.get("start"), "end": stamp.get("end"), "stamped": True}
+    at = group.get("last_meta_static_refresh") if preset_key in META_STATIC_PRESETS else None
+    at = at or group.get("last_meta_refresh")
+    if isinstance(at, str):
+        try:
+            at = _datetime.fromisoformat(at)
+        except ValueError:
+            at = None
+    if not isinstance(at, _datetime):
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=_tz.utc)
+    w = stamped_window(preset_key, group.get("ad_account_timezone"), at)
+    return {"start": w["start"], "end": w["end"], "stamped": False}
+
+
+def bucket_is_current(group: dict, preset_key: str, want: tuple) -> bool:
+    """True when the cached bucket covers exactly `want` (start, end). An all-time bucket (no start) is
+    always taken as current, and so is one whose dates can't be told (no stamp and no refresh time: every
+    refreshed client has one, so that is a bucket written some other way, e.g. by an import)."""
+    if not want or not want[0]:
+        return True
+    w = bucket_window(group, preset_key)
+    return w is None or (w["start"], w["end"]) == tuple(want)
+
+
+def stamp_local_day(stamp) -> str | None:
+    """The server-local calendar day (YYYY-MM-DD) of a cache stamp. Stamps are written in UTC (naive
+    datetime.utcnow().isoformat(), or aware), while the preset windows are local days (date.today()); comparing
+    the stamp's first ten characters with date.today() called a cache written at 23:30 UTC on 29 Nov "not today"
+    on a server two hours ahead, already 30 Nov (QA3 W16)."""
+    from datetime import datetime as _dt, timezone as _tz
+    if not stamp:
+        return None
+    if isinstance(stamp, _dt):
+        at = stamp
+    else:
+        try:
+            at = _dt.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        except ValueError:
+            return str(stamp)[:10] or None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=_tz.utc)
+    return at.astimezone().date().isoformat()

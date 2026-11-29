@@ -242,7 +242,10 @@ def _quantile(values: list[float], q: float) -> float:
 async def _speed(db, user_id: str, group: dict, target_minutes, start, end) -> dict:
     from services.call_centre import has_call_centre
     if not group.get("ghl_location_id") or not has_call_centre(group):
-        return {"leads": None, "note": f"{NO_DATA}: this client has no call centre linked"}
+        # Not "no data" (QA3 W12): the agent read that as no booking data, while the booked and won tags count.
+        return {"leads": None, "call_centre": "no call centre linked",
+                "note": "no call centre linked: no speed to lead; its booked and closed counts from GoHighLevel tags "
+                        "still stand"}
     m = await lead_speeds(db, user_id, group, start, end)
     leads, seconds = m["leads"], m["seconds"]
     out = {"leads": leads, "leads_called": len(seconds), "leads_not_called": leads - len(seconds),
@@ -348,8 +351,13 @@ async def get_sales_outcomes(db, user_id, group_ids=None, preset=DEFAULT_PRESET,
         ids = coached
     groups = await db["client_groups"].find({"user_id": user_id, "id": {"$in": ids}},
                                             {"_id": 0, "id": 1, "name": 1, "ghl_location_id": 1,
-                                             "call_log_provider": 1, "meta_daily_spend": 1,
+                                             "call_log_provider": 1, "meta_daily_spend": 1, "client_status": 1,
                                              "ad_account_currency": 1}).to_list(length=None)
+    if not group_ids:
+        # The coached clients that are active (QA3 W6: "all" took in every paused client too, and the result was
+        # cut at 11 clients).
+        from services.call_centre import is_active
+        groups = [g for g in groups if is_active(g)]
     if not groups:
         return {"error": "None of those clients exist. Call get_client_groups and pass the client's id."}
     by_dates = explicit or compare
@@ -389,8 +397,10 @@ async def get_sales_outcomes(db, user_id, group_ids=None, preset=DEFAULT_PRESET,
     totals = {"spend": spend_total, "booked": booked_total,
               "spend_per_booked": round(spend_total / booked_total, 2) if booked_total else None,
               "currency": currencies.pop() if len(currencies) == 1 else None}
-    return {
+    speed_rows, speed_totals = speed_summary(rows, groups)
+    out = {
         "preset": None if explicit else preset, "window": {"start": start, "end": end}, "totals": totals,
+        "speed_summary": speed_rows, "speed_totals": speed_totals,
         **({"previous_window": {"start": prev[0], "end": prev[1]}} if prev else {}),
         "definitions": {k: outcomes.get(k) for k in ("booked", "closed")}, "speed_target_minutes": target,
         "clients": rows,
@@ -403,8 +413,51 @@ async def get_sales_outcomes(db, user_id, group_ids=None, preset=DEFAULT_PRESET,
                   "same days (Birdy's daily cache) and spend_per_booked = spend / booked, the owner's booked "
                   "definition: answer 'spend per booked appointment' from it yourself, never with won "
                   "opportunities. 'no data' means the cache holds nothing "
-                  "to count: say so and never estimate. Booked is never won opportunities."),
+                  "to count: say so and never estimate. Booked is never won opportunities. speed_summary has every "
+                  "active client with a call centre linked, one short row each; speed_totals is over all of them."),
     }
+    return _fit(out)
+
+
+def speed_summary(rows: list[dict], groups: list[dict]) -> tuple[list[dict], dict]:
+    """One short speed-to-lead row per active client with a call centre linked (QA3 W6), slowest reach first, and
+    the totals over all of them: within_target_pct is out of every lead added, called or not."""
+    from services.call_centre import has_call_centre
+    linked = {g["id"] for g in groups if g.get("ghl_location_id") and has_call_centre(g)}
+    out, leads, called, within = [], 0, 0, 0
+    for r in rows:
+        if r["client_group_id"] not in linked:
+            continue
+        sp = r.get("speed_to_lead") or {}
+        out.append({"client": r.get("name"), "leads": sp.get("leads"), "called": sp.get("leads_called"),
+                    "median": sp.get("median"), "within_target_pct": sp.get("within_target_pct")})
+        leads += sp.get("leads") or 0
+        called += sp.get("leads_called") or 0
+        within += sp.get("within_target") or 0
+    out.sort(key=lambda x: (x["within_target_pct"] is None, x["within_target_pct"] or 0))
+    return out, {"clients": len(out), "leads": leads, "called": called, "within_target": within,
+                 "within_target_pct": round(100 * within / leads, 1) if leads else None}
+
+
+def _fit(out: dict) -> dict:
+    """The whole result inside the chat's result budget: past it the per-client rows go short (booked, closed,
+    spend per booked), never cut off, while speed_summary keeps every client's speed."""
+    import json
+    from ai.config import MAX_RESULT_CHARS
+    if len(json.dumps(out, default=str)) <= MAX_RESULT_CHARS - 500:
+        return out
+    out["clients"] = [{"name": r.get("name"),
+                       "booked": (r.get("booked") or {}).get("count"), "closed": (r.get("closed") or {}).get("count"),
+                       **({"spend_per_booked": r["spend_per_booked"]} if r.get("spend_per_booked") is not None else {}),
+                       **({"change_pct": r["change_pct"]} if r.get("change_pct") else {})}
+                      for r in out["clients"]]
+    out["clients_note"] = "Short rows (the full result is too long): speed for each client is in speed_summary."
+    if len(json.dumps(out, default=str)) > MAX_RESULT_CHARS - 300:
+        # Still too long: the clients with nothing counted go into one line.
+        empty = [r["name"] for r in out["clients"] if not r.get("booked") and not r.get("closed")]
+        out["clients"] = [r for r in out["clients"] if r.get("booked") or r.get("closed")]
+        out["clients_with_nothing_booked_or_closed"] = len(empty)
+    return out
 
 
 def _spend_per_booked(group: dict, booked: dict, start, end) -> dict:

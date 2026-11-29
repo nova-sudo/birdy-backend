@@ -38,6 +38,21 @@ def previous_window(start: str, end: str) -> tuple[str, str]:
     return (pe - timedelta(days=days - 1)).isoformat(), pe.isoformat()
 
 
+def month_to_date_pair(today: date | None = None) -> tuple[tuple[str, str], tuple[str, str]]:
+    """((start, end), (prev_start, prev_end)): this month to date ending yesterday, and the same days of the
+    month before (QA3 G13). On 29 Nov: 1-28 Nov against 1-28 Oct. The previous window is cut at the end of its
+    month (1-31 Mar against 1-28 Feb). On the 1st, yesterday is the last day of the previous month, so the pair
+    is that whole month against the same days of the month before it."""
+    import calendar
+    today = today or date.today()
+    end = today - timedelta(days=1)
+    start = end.replace(day=1)
+    prev_last = start - timedelta(days=1)
+    prev_start = prev_last.replace(day=1)
+    prev_end = prev_start.replace(day=min(end.day, calendar.monthrange(prev_start.year, prev_start.month)[1]))
+    return (start.isoformat(), end.isoformat()), (prev_start.isoformat(), prev_end.isoformat())
+
+
 def _bounds(preset):
     from core.constants import ghl_date_bounds
     return ghl_date_bounds(preset)
@@ -104,9 +119,12 @@ async def _group_docs(db, user_id, group_ids, presets):
     query = {"user_id": user_id}
     if group_ids:
         query["id"] = {"$in": list(group_ids)}
-    projection = {"_id": 0, "id": 1, "name": 1, "facebook_cache.currency": 1, "ad_account_currency": 1}
+    from core.constants import BUCKET_WINDOW_FIELDS
+    projection = {"_id": 0, "id": 1, "name": 1, "facebook_cache.currency": 1, "ad_account_currency": 1,
+                  **{f: 1 for f in BUCKET_WINDOW_FIELDS}}
     for p in presets:
         projection[f"facebook_cache.presets.{p}.metrics"] = 1
+        projection[f"facebook_cache.presets.{p}.window"] = 1
         projection[f"facebook_cache.{p}.metrics"] = 1
     return await db["client_groups"].find(query, projection).to_list(None)
 
@@ -141,6 +159,78 @@ async def _live_client_totals(db, user_id, start, end, ids, docs):
     return out, served, errors
 
 
+DAILY_SOURCE = "daily_rows"
+
+
+def daily_window_totals(group: dict, start: str, end: str) -> dict | None:
+    """Summed figures for [start, end] from the client's own daily Meta rows (meta_daily_spend), or None when
+    those rows can't give the window exactly: written before the window's last day was over in the account's
+    timezone (a partial day), rows without impressions and clicks, or rows in another currency than the cache.
+    Days with no row had no spend (the rows list only days with spend)."""
+    from datetime import datetime, timezone
+    from core.constants import account_today
+    rows = group.get("meta_daily_spend")
+    at = group.get("meta_daily_spend_updated_at")
+    if not isinstance(rows, list) or not at:
+        return None
+    try:
+        at = at if isinstance(at, datetime) else datetime.fromisoformat(str(at))
+    except ValueError:
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    if account_today(group.get("ad_account_timezone"), at).isoformat() <= end:
+        return None  # the last day was still filling in when the rows were written
+    cur = (group.get("facebook_cache") or {}).get("currency") or group.get("ad_account_currency")
+    out = {k: 0.0 for k in SUM_KEYS}
+    for r in rows:
+        d = str(r.get("date") or "")
+        if not (start <= d <= end):
+            continue
+        if "impressions" not in r or "clicks" not in r:
+            return None
+        if cur and r.get("currency") and r["currency"] != cur:
+            return None
+        out["spend"] += _num(r.get("spend"))
+        out["impressions"] += _num(r.get("impressions"))
+        out["clicks"] += _num(r.get("clicks"))
+        out["results"] += _num(r.get("results"))
+    return out
+
+
+async def exact_totals(db, user_id, start: str, end: str, ids, docs=None) -> tuple[dict, list, dict]:
+    """({group_id: summed figures or None}, errors, {group_id: source}) for exactly [start, end], for clients
+    whose cached preset covers other dates (QA3 W1): from the client's daily rows when they cover the window,
+    else read live from Meta. Never the stale bucket."""
+    from core.constants import BUCKET_WINDOW_FIELDS
+    ids = list(ids or [])
+    if not ids:
+        return {}, [], {}
+    groups = await db["client_groups"].find(
+        {"user_id": user_id, "id": {"$in": ids}},
+        {"_id": 0, "id": 1, "name": 1, "meta_daily_spend": 1, "meta_daily_spend_updated_at": 1,
+         "facebook_cache.currency": 1, "ad_account_currency": 1, **{f: 1 for f in BUCKET_WINDOW_FIELDS}},
+    ).to_list(None)
+    out, sources, live_ids = {}, {}, []
+    for g in groups:
+        t = daily_window_totals(g, start, end)
+        if t is None:
+            live_ids.append(g["id"])
+        else:
+            out[g["id"]], sources[g["id"]] = t, DAILY_SOURCE
+    errors: list = []
+    if live_ids:
+        live, _, errors = await _live_client_totals(db, user_id, start, end, live_ids, docs or groups)
+        out.update(live)
+        sources.update({gid: "meta_live" for gid in live})
+    return out, errors, sources
+
+
+def _stale_ids(docs, preset, want) -> set:
+    from core.constants import bucket_is_current
+    return {d["id"] for d in docs if not bucket_is_current(d, preset, want)}
+
+
 async def client_totals(db, user_id, start: str, end: str, group_ids=None):
     """
     ({group_id: totals() or None}, {group_id: {name, currency}}, window {start, end, source}, errors).
@@ -158,31 +248,50 @@ async def client_totals(db, user_id, start: str, end: str, group_ids=None):
     errors: list = []
     raw: dict = {}
     if preset and preset != "maximum":
-        from ai.tools.meta_tools import stale_cache_groups
-        stale = await stale_cache_groups(db, user_id, preset, (start, end), ids)
+        stale = _stale_ids(docs, preset, (start, end))
         raw = {d["id"]: _cached_insights(d, preset) for d in docs if d["id"] not in stale}
         window = {"start": start, "end": end, "source": f"cache:{preset}"}
-        if stale:  # cached for other dates: read live for exactly this window (D2)
-            live, _, errors = await _live_client_totals(db, user_id, start, end, sorted(stale), docs)
-            raw.update(live)
-            window["live_for"] = len(stale)
+        if stale:  # cached for other dates: exactly this window from the daily rows or live (D2, W1)
+            exact, errors, sources = await exact_totals(db, user_id, start, end, sorted(stale), docs)
+            raw.update(exact)
+            window.update(_rebuilt_counts(sources))
     elif (start, end) == prev7:
-        live_ids = []
+        s7, e7 = _bounds("last_7d")
+        s14, e14 = _bounds("last_14d")
+        # Both buckets must cover their own dates, or the difference is some other 7 days (W1).
+        rebuild = _stale_ids(docs, "last_14d", (s14, e14)) | _stale_ids(docs, "last_7d", (s7, e7))
         for d in docs:
+            if d["id"] in rebuild:
+                continue
             diff = _diff(_cached_insights(d, "last_14d"), _cached_insights(d, "last_7d"))
             if diff is None:
-                live_ids.append(d["id"])
+                rebuild.add(d["id"])
             else:
                 raw[d["id"]] = diff
         window = {"start": start, "end": end, "source": DIFF_SOURCE}
-        if live_ids:
-            live, _, errors = await _live_client_totals(db, user_id, start, end, live_ids, docs)
-            raw.update(live)
-            window["live_for"] = len(live_ids)
+        if rebuild:
+            exact, errors, sources = await exact_totals(db, user_id, start, end, sorted(rebuild), docs)
+            raw.update(exact)
+            window.update(_rebuilt_counts(sources))
     else:
-        raw, served, errors = await _live_client_totals(db, user_id, start, end, ids, docs)
-        window = served or {"start": start, "end": end, "source": "meta_live"}
+        # Any other window: each client's daily rows when they cover it, else live (W1/W2).
+        raw, errors, sources = await exact_totals(db, user_id, start, end, ids, docs)
+        window = {"start": start, "end": end,
+                  "source": DAILY_SOURCE if sources and all(v == DAILY_SOURCE for v in sources.values()) else "meta_live",
+                  **_rebuilt_counts(sources)}
     return {gid: totals(raw.get(gid)) if gid in raw else None for gid in ids}, meta, window, errors
+
+
+def _rebuilt_counts(sources: dict) -> dict:
+    """{live_for, daily_rows_for}: how many clients were read some other way than the cached bucket."""
+    out = {}
+    live = sum(1 for v in sources.values() if v == "meta_live")
+    daily = sum(1 for v in sources.values() if v == DAILY_SOURCE)
+    if live:
+        out["live_for"] = live
+    if daily:
+        out["daily_rows_for"] = daily
+    return out
 
 
 def _ad_key(r):
@@ -199,8 +308,14 @@ async def ad_rows(db, user_id, start: str, end: str, group_ids=None, last_7d_row
         if last_7d_rows is None:
             last_7d_rows = (await _cached_levels(db, user_id, "last_7d", ("ads",), group_ids))["ads"]
         b = {_ad_key(r): r for r in last_7d_rows}
-        out, bad_groups = {}, set()
+        from ai.tools.meta_tools import stale_cache_groups
+        # Both buckets must cover their own dates, or the difference is some other 7 days (QA3 W1).
+        bad_groups = (await stale_cache_groups(db, user_id, "last_14d", _bounds("last_14d"), group_ids)
+                      | await stale_cache_groups(db, user_id, "last_7d", _bounds("last_7d"), group_ids))
+        out = {}
         for r in a:
+            if r.get("client_group_id") in bad_groups:
+                continue
             diff = _diff(r, b.get(_ad_key(r)) or {})
             if diff is None:
                 bad_groups.add(r.get("client_group_id"))
@@ -242,6 +357,14 @@ def check_windows(start_a, end_a, start_b, end_b):
         return None, None, "start_a, end_a, start_b and end_b must all be YYYY-MM-DD."
     if a[0] > a[1] or b[0] > b[1]:
         return None, None, "Each window's start must be on or before its end."
+    # Each ends yesterday at the latest (QA3 W14); the later window's note is kept for the header.
+    from ai.tools.window_check import clamp
+    a0, a1, _, err_a = clamp(a[0], a[1])
+    b0, b1, _, err_b = clamp(b[0], b[1])
+    if err_a or err_b:
+        return None, None, err_a or err_b
+    a, b = (a0, a1), (b0, b1)
+    start_a, end_a, start_b, end_b = a0.isoformat(), a1.isoformat(), b0.isoformat(), b1.isoformat()
     if a[0] <= b[1] and b[0] <= a[1]:
         prev = previous_window(start_b, end_b)
         return None, None, (f"The windows overlap ({start_a}..{end_a} and {start_b}..{end_b}), so the change would "
