@@ -449,6 +449,139 @@ async def _evaluate_scope(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Per campaign / ad set / ad (tracking_mode per_campaign | per_adset | per_ad)
+# ─────────────────────────────────────────────────────────────────────────────
+
+ENTITY_OPERATORS = ("gt", "lt", "eq", "neq")
+TRACKING_MODES = ("total", "per_client", "per_campaign", "per_adset", "per_ad")
+TRACKING_HELP = (
+    "tracking_mode: total (default; every chosen client added up, one check), per_client (each client on its own), "
+    "per_campaign / per_adset / per_ad (each Meta campaign, ad set or ad on its own figures; the alert fires when any "
+    "one crosses, and names which: use it for 'any campaign' alerts such as CPL over 4 for any campaign). "
+    "per_campaign / per_adset / per_ad take Meta metrics (spend, impressions, clicks, reach, ctr, cpc, cpm, cpl, "
+    "cost_per_result, meta_leads, frequency, meta_conversion) and the operators gt, lt, eq, neq."
+)
+
+
+def tracking_error(tracking_mode: str | None, metric: str | None, operator: str | None) -> str | None:
+    """Why this tracking_mode can't be used (unknown, or a metric / operator it can't check), or None."""
+    if tracking_mode is None:
+        return None
+    if tracking_mode not in TRACKING_MODES:
+        return f"Invalid tracking_mode '{tracking_mode}'. Valid: {', '.join(TRACKING_MODES)}."
+    return entity_check_error(tracking_mode, metric, operator)
+MAX_ENTITY_RESULTS = 100   # stored on the alert's last_eval_result: the tripped ones first, then the closest
+
+
+def entity_check_error(tracking_mode: str | None, metric: str | None, operator: str | None) -> str | None:
+    """Why an alert can't be checked per campaign / ad set / ad, or None when it can (or isn't one)."""
+    from services import report_entities as ents
+    level = ents.TRACKING_LEVELS.get(tracking_mode or "")
+    if not level:
+        return None
+    if metric not in ents.ALERT_METRICS:
+        return (f"tracking_mode={tracking_mode} checks each {ents.LEVEL_LABELS[level].lower()} on its own Meta "
+                f"figures, so the metric must be one of {', '.join(ents.ALERT_METRICS)}.")
+    if operator not in ENTITY_OPERATORS:
+        return (f"tracking_mode={tracking_mode} takes the operators gt, lt, eq or neq (a % change is checked "
+                "per client or in total).")
+    return None
+
+
+def _progress(operator: str, value: float, threshold: float) -> float:
+    if operator == "gt":
+        return min(100.0, value / threshold * 100) if threshold > 0 else (100.0 if value > 0 else 0.0)
+    if operator == "lt":
+        return (min(100.0, max(0.0, (1 - (value - threshold) / threshold) * 100)) if threshold > 0
+                else (100.0 if value <= threshold else 0.0))
+    diff = abs(value - threshold)
+    if operator == "eq":
+        return max(0.0, 100.0 - diff / max(threshold, 1) * 100)
+    return 100.0 if diff >= 0.01 else min(100.0, diff / max(threshold, 1) * 100)
+
+
+def _trips(operator: str, value: float, threshold: float) -> bool:
+    return {"gt": value > threshold, "lt": value < threshold, "eq": abs(value - threshold) < 0.01,
+            "neq": abs(value - threshold) >= 0.01}.get(operator, False)
+
+
+def evaluate_entities(groups: list, level: str, metric: str, operator: str, threshold: float, preset: str) -> list:
+    """Each campaign / ad set / ad with spend in the window, checked against the condition on its own figures.
+    Rows whose metric can't be worked out (a CPL with no leads) are left out. Tripped first (furthest past the
+    line first), then the closest."""
+    from services import report_entities as ents
+    out = []
+    for g in groups:
+        for row in ents.group_rows(g, level, preset):
+            value = ents.figure(ents.ALERT_METRICS[metric], row["raw"])
+            if value is None:
+                continue
+            out.append({
+                "level": level, "entity_id": row["id"], "entity_name": row["name"],
+                "group_id": row["client_id"], "group_name": row["client_name"],
+                "current_value": round(value, 4), "threshold": threshold,
+                "triggered": _trips(operator, value, threshold),
+                "progress_pct": round(_progress(operator, value, threshold), 1),
+                "spend": round(row["raw"]["spend"], 2),
+            })
+
+    def how_far(r):  # past (or toward) the line, uncapped, so the worst offender leads
+        v = r["current_value"]
+        if operator == "gt" and threshold > 0:
+            return v / threshold
+        if operator == "lt" and v > 0:
+            return threshold / v
+        return r["progress_pct"] / 100
+
+    out.sort(key=lambda r: (not r["triggered"], -how_far(r), -r["spend"]))
+    return out
+
+
+def _entity_result(alert: dict, groups: list, level: str, preset: str, period_label: str) -> dict:
+    from services import report_entities as ents
+    condition = alert.get("condition", {})
+    metric, operator = condition.get("metric", ""), condition.get("operator", "")
+    threshold = float(condition.get("value", 0))
+    noun = ents.LEVEL_LABELS[level].lower()
+    problem = entity_check_error(alert.get("tracking_mode"), metric, operator)
+    if problem:
+        return {"triggered": False, "current_value": 0.0, "progress_pct": 0.0, "threshold": threshold,
+                "message": problem, "entity_results": [], "level": level}
+    results = evaluate_entities(groups, level, metric, operator, threshold, preset)
+    label = METRIC_LABELS.get(metric, metric).replace(" ($)", "").replace(" (%)", "")
+    tripped = [r for r in results if r["triggered"]]
+    if tripped:
+        names = [f"{r['entity_name']} ({r['group_name']})" for r in tripped]
+        more = f" +{len(names) - 3} more" if len(names) > 3 else ""
+        message = f"Triggered for: {', '.join(names[:3])}{more}"
+    elif results:
+        top = results[0]
+        message = (f"No {noun} past the threshold ({period_label}); closest {top['entity_name']} "
+                   f"({top['group_name']}) {label} {top['current_value']:.2f}, threshold "
+                   f"{OPERATOR_LABELS.get(operator, operator)} {threshold}")
+    else:
+        message = f"No {noun} has {label} figures for {period_label}"
+    worst = results[0] if results else None
+    # A per-client rollup, so screens that read per_client_results see which clients have a tripped campaign.
+    per_client = {}
+    for r in results:
+        c = per_client.setdefault(r["group_id"], {"group_id": r["group_id"], "group_name": r["group_name"],
+                                                  "triggered": False, "current_value": r["current_value"],
+                                                  "progress_pct": r["progress_pct"], "threshold": threshold})
+        c["triggered"] = c["triggered"] or r["triggered"]
+    return {
+        "triggered": bool(tripped),
+        "current_value": worst["current_value"] if worst else 0.0,
+        "progress_pct": worst["progress_pct"] if worst else 0.0,
+        "threshold": threshold,
+        "message": message,
+        "level": level,
+        "entity_results": results[:MAX_ENTITY_RESULTS],
+        "per_client_results": list(per_client.values()),
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Public entry point
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -460,6 +593,11 @@ async def evaluate_alert(alert: dict, mongo_client) -> dict:
     tracking_mode = "per_client" → evaluate each client independently;
                                    triggered = True if ANY client crosses threshold.
                                    per_client_results has the full breakdown.
+    tracking_mode = "per_campaign" | "per_adset" | "per_ad"
+                                 → evaluate each campaign / ad set / ad on its own Meta
+                                   figures; triggered = True if ANY crosses. entity_results
+                                   names each one (tripped first), per_client_results rolls
+                                   them up by client.
     """
     if alert.get("scope") == "creative_tests":
         from services.creatives.alerts import evaluate_creative_alert
@@ -521,6 +659,11 @@ async def evaluate_alert(alert: dict, mongo_client) -> dict:
     else:
         ghl_date_filter = {"$gte": (now - timedelta(days=period_days)).isoformat()}
 
+    from services import report_entities as ents
+    level = ents.TRACKING_LEVELS.get(tracking_mode)
+    if level:
+        projection.update(ents.projection([level], [meta_preset]))
+
     # Fetch all relevant group docs once — alerts only ever apply to active clients
     groups_query = {"user_id": user_id, "client_status": {"$ne": "Inactive"}}
     if group_ids:
@@ -554,6 +697,10 @@ async def evaluate_alert(alert: dict, mongo_client) -> dict:
     )
 
     try:
+        # ── PER-CAMPAIGN / AD SET / AD mode ───────────────────────────────────
+        if level:
+            return _entity_result(alert, all_groups, level, meta_preset, period_label)
+
         # ── TOTAL mode ────────────────────────────────────────────────────────
         if tracking_mode != "per_client":
             return await _evaluate_scope(

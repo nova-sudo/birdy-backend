@@ -37,8 +37,8 @@ NAMES = {BIRDY: "Agency Ops (Birdy)", MEDIA_BUYER: "Marketing Guru", SALES_COACH
 ASK = {BIRDY: "ask_birdy", MEDIA_BUYER: "ask_media_buyer", SALES_COACH: "ask_sales_coach"}
 AREA = {MEDIA_BUYER: "campaign, ad set, ad or creative level", SALES_COACH: "calls"}
 
-# Levels below the client. The report data has none today (birdy_data `by` is client or day), so a
-# template asking for one would be cut back to client totals by validation: it is Marketing Guru's.
+# Levels below the client: birdy_data "level" (campaign / adset / ad, services/report_entities.py) makes a
+# table or chart of campaigns, ad sets or ads, and a placeholder asking for one is Marketing Guru's too.
 LEVELS = frozenset({"campaign", "campaigns", "adset", "adsets", "ad_set", "ad_sets", "ad set", "ad",
                     "ads", "creative", "creatives"})
 AD_TOKENS = frozenset({"flagged_ads"})          # the open "pause these ads" suggestions, by ad

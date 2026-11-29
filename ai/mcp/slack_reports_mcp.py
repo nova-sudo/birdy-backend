@@ -54,7 +54,13 @@ _TEMPLATE_HELP = (
     'yesterday vs the day before per client: {"type": "data_visualization", "title": "Leads: yesterday vs day before", '
     '"birdy_data": {"chart": "bar", "by": "client", "metrics": ["leads"], "compare": "previous"}}; '
     'a calls / sales-team table (Sales Coach): {"type": "data_table", "caption": "Sales team", "birdy_data": {"metrics": '
-    '["booked", "closed", "speed_to_lead", "speed_within_target", "hp_total_calls"], "sort": "booked"}}. '
+    '["booked", "closed", "speed_to_lead", "speed_within_target", "hp_total_calls"], "sort": "booked"}}; '
+    'campaigns instead of clients (Marketing Guru): add "level": "campaign" | "adset" | "ad" to a table or chart, e.g. '
+    '{"type": "data_table", "caption": "Campaigns by CPL", "birdy_data": {"level": "campaign", "metrics": ["spend", '
+    '"leads", "cpl"], "sort": "cpl", "order": "worst", "limit": 10, "clients": ["<client name, optional>"]}}: rows are '
+    'campaigns with their client, so there is no campaign_name metric. For an alert_fired report, {{alert_matches}} lists '
+    'what tripped the alert ("Campaign (Client): CPL £5.20, over £4.00") and a data_table with "birdy_data": {"source": '
+    '"alert_matches"} shows it as a table; an alert names campaigns when it was created with tracking_mode="per_campaign". '
     "If the tool refuses the template, its error lists what is wrong and the valid metric names: fix it and call again "
     "yourself before saying anything to the owner."
 )
@@ -205,8 +211,7 @@ async def create_slack_report(name: str, trigger: dict, channel_id: str | None =
         raise ToolError(_detail(e))
 
     async def preview():
-        # MERGE (feat/report-campaign-data): pass trigger=report["trigger"] once preview_payload takes it.
-        shown = await preview_payload(db, user_id, report["template"])
+        shown = await preview_payload(db, user_id, report["template"], trigger=report["trigger"])
         return {"name": report["name"], "owner": owner, "owner_name": _NAMES[owner],
                 "schedule": ops.schedule_label(report["trigger"]),
                 "sends_to": await ops.sends_to(db, user_id, report.get("channel_id"), report.get("channel_name")),
@@ -283,7 +288,7 @@ async def delete_slack_report(report_id: str) -> dict:
 
 @mcp.tool(**LIVE)
 async def send_test_slack_report(report_id: str, confirm_code: str | None = None) -> dict:
-    """Post a Slack report to its channel right now as a test, with today's real figures (event reports get sample event details). It is not recorded as a run and doesn't change what the next scheduled send compares against.
+    """Post a Slack report to its channel right now as a test, with today's real figures (an event report gets a sample event built from current figures, e.g. the campaigns closest to tripping its alert, and leads with a line saying it is a test). It is not recorded as a run and doesn't change what the next scheduled send compares against.
 
     Two steps. Called without confirm_code it posts nothing and returns a preview (the report's name, the Slack channel and the message text with today's figures; a one-line Birdy take, if the report has one, is written only when it's sent) and a one-time confirm_code. Show the preview to the user and only call again with confirm_code after they say yes.
     The second call must repeat the same report_id. If Slack isn't connected, the report has no channel to send to or has nothing to send, you get an error and no code.

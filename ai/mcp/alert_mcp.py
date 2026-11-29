@@ -21,7 +21,8 @@ from core.database import get_db
 from core.mongo_client import get_shared_mongo_client
 from core.utils import mongo_to_dict
 from fastmcp.exceptions import ToolError
-from services.alert_service import format_condition_display, evaluate_alert, normalize_channels
+from services.alert_service import (TRACKING_HELP, format_condition_display, evaluate_alert, normalize_channels,
+                                    tracking_error)
 from services import slack_reports
 from services.slack_bot_service import get_slack_bot_status
 from ai.mcp.access import READ, WRITE
@@ -140,7 +141,8 @@ _CREATE_ALERT_DESCRIPTION = (
     "notification_channels chooses where it notifies: in_app (default), slack, email. "
     "Slack posting is done by a Slack report on the alert_fired event; if slack is chosen and no such report "
     "posts this alert (or Slack isn't connected), the alert is still created, `warning` says so in words for the "
-    "user, and `next_step` (when present) is what you do next: follow it, never show it."
+    "user, and `next_step` (when present) is what you do next: follow it, never show it. "
+    + TRACKING_HELP
 )
 
 
@@ -156,6 +158,7 @@ async def create_alert(
     target_group_ids: list[str] | None = None,
     description: str = "",
     notification_channels: list[Literal["in_app", "slack", "email"]] | None = None,
+    tracking_mode: Literal["total", "per_client", "per_campaign", "per_adset", "per_ad"] | None = None,
 ) -> dict:
     """Create an alert. notification_channels picks where it notifies: "in_app" (default), "slack", "email".
     A Slack report on the alert_fired event does the Slack posting; if none posts this alert, or Slack isn't
@@ -181,6 +184,8 @@ async def create_alert(
     valid_periods = ("today", "day", "week", "month")
     if period not in valid_periods:
         return {"error": f"Invalid period '{period}'. Valid: {', '.join(valid_periods)}"}
+    if problem := tracking_error(tracking_mode, metric, operator):
+        return {"error": problem}
 
     alert_id = f"alert_{user_id}_{int(datetime.utcnow().timestamp() * 1000)}"
 
@@ -210,6 +215,7 @@ async def create_alert(
         "target_group_names": group_names,
         "notification_channels": channels,
         "frequency": frequency or "daily",
+        "tracking_mode": tracking_mode or "total",
         "status": "active",
         "last_triggered_at": None,
         "last_evaluated_at": None,
@@ -268,6 +274,7 @@ async def update_alert(
     description: str | None = None,
     snooze_hours: int | None = None,
     notification_channels: list[Literal["in_app", "slack", "email"]] | None = None,
+    tracking_mode: Literal["total", "per_client", "per_campaign", "per_adset", "per_ad"] | None = None,
 ) -> dict:
     """Update an existing alert. Only provided fields are changed.
 
@@ -288,6 +295,8 @@ async def update_alert(
         description: New description.
         snooze_hours: Snooze alert for this many hours.
         notification_channels: Replace where it notifies: in_app, slack, email. Omit to leave unchanged.
+        tracking_mode: total, per_client, or per_campaign / per_adset / per_ad (each Meta campaign, ad set or ad
+            checked on its own, so the alert names which tripped; Meta metrics with gt, lt, eq or neq).
     """
     user_id = _current_user_id()
     mongo_client = get_shared_mongo_client()
@@ -317,6 +326,14 @@ async def update_alert(
         update_fields["frequency"] = frequency
     if channels is not None:
         update_fields["notification_channels"] = channels
+    mode = tracking_mode if tracking_mode is not None else alert.get("tracking_mode")
+    if tracking_mode is not None or (mode in ("per_campaign", "per_adset", "per_ad")
+                                     and (metric is not None or operator is not None)):
+        cond = alert.get("condition") or {}
+        if problem := tracking_error(mode, metric or cond.get("metric"), operator or cond.get("operator")):
+            return {"error": problem}
+        if tracking_mode is not None:
+            update_fields["tracking_mode"] = tracking_mode
 
     if any(v is not None for v in (metric, operator, value, period)):
         condition = alert.get("condition", {})

@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from ai.tools.registry import registry
 from core.constants import METRIC_LABELS, OPERATOR_LABELS
 from core.utils import mongo_to_dict
-from services.alert_service import format_condition_display, evaluate_alert
+from services.alert_service import TRACKING_HELP, TRACKING_MODES, format_condition_display, evaluate_alert, tracking_error
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +54,7 @@ async def create_alert(
     period="day", type="warning", frequency="daily",
     target_group_ids=None,
     description="",
+    tracking_mode=None,
     **_,
 ):
     """Create a new alert with a metric threshold condition."""
@@ -70,6 +71,8 @@ async def create_alert(
     valid_periods = ("today", "day", "week", "month")
     if period not in valid_periods:
         return {"error": f"Invalid period '{period}'. Valid: {', '.join(valid_periods)}"}
+    if problem := tracking_error(tracking_mode, metric, operator):
+        return {"error": problem}
 
     alert_id = f"alert_{user_id}_{int(datetime.utcnow().timestamp() * 1000)}"
 
@@ -99,6 +102,7 @@ async def create_alert(
         "target_group_names": group_names,
         "notification_channels": ["in_app"],
         "frequency": frequency or "daily",
+        "tracking_mode": tracking_mode or "total",
         "status": "active",
         "last_triggered_at": None,
         "last_evaluated_at": None,
@@ -145,7 +149,7 @@ async def update_alert(
     name=None, status=None, type=None, frequency=None,
     metric=None, operator=None, value=None, period=None,
     target_group_ids=None, description=None,
-    snooze_hours=None,
+    snooze_hours=None, tracking_mode=None,
     **_,
 ):
     """Update an existing alert. Only provided fields are changed."""
@@ -165,6 +169,14 @@ async def update_alert(
         update_fields["type"] = type
     if frequency is not None:
         update_fields["frequency"] = frequency
+    mode = tracking_mode if tracking_mode is not None else alert.get("tracking_mode")
+    if tracking_mode is not None or (mode in ("per_campaign", "per_adset", "per_ad")
+                                     and (metric is not None or operator is not None)):
+        cond = alert.get("condition") or {}
+        if problem := tracking_error(mode, metric or cond.get("metric"), operator or cond.get("operator")):
+            return {"error": problem}
+        if tracking_mode is not None:
+            update_fields["tracking_mode"] = tracking_mode
 
     # Partial condition update — merge with existing
     if any(v is not None for v in (metric, operator, value, period)):
@@ -251,7 +263,7 @@ def register_alert_tools():
             "hp_leads_with_calls, hp_answered_calls, hp_talk_time, hp_connect_rate, hp_answer_rate) and account-wide per-agent "
             "(hp_agent_outbound, hp_agent_inbound, hp_agent_answered, hp_agent_convos, hp_agent_appts, hp_agent_talk_min, hp_agent_answer_rate). "
             "For GHL tags, use 'tag:TAG_NAME' as the metric (e.g., 'tag:Hot Lead', 'tag:booked consult hp'). "
-            f"Valid operators: {_VALID_OPERATORS}."
+            f"Valid operators: {_VALID_OPERATORS}. " + TRACKING_HELP
         ),
         parameters={
             "type": "object",
@@ -268,6 +280,8 @@ def register_alert_tools():
                     "description": "Client group IDs to monitor. Omit for all groups.",
                 },
                 "description": {"type": "string", "description": "Optional description."},
+                "tracking_mode": {"type": "string", "enum": list(TRACKING_MODES),
+                                  "description": "How it is checked (default total). per_campaign for 'any campaign'."},
             },
             "required": ["name", "metric", "operator", "value"],
         },
@@ -298,6 +312,8 @@ def register_alert_tools():
                 },
                 "description": {"type": "string", "description": "New description."},
                 "snooze_hours": {"type": "integer", "description": "Snooze alert for this many hours."},
+                "tracking_mode": {"type": "string", "enum": list(TRACKING_MODES),
+                                  "description": "total, per_client, per_campaign, per_adset or per_ad."},
             },
             "required": ["alert_id"],
         },
