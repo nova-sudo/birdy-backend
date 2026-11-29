@@ -63,3 +63,15 @@ async def test_d10_suggestion_currency_is_the_currency_the_money_is_in(mock_db):
     # Nothing cached yet: the owner's currency, which is what the refresh will convert into.
     await mock_db["users"].insert_one({"user_id": U, "default_currency": "GBP"})
     assert await resolve_currency(mock_db, U, {"id": "new", "ad_account_currency": "USD", "facebook_cache": {}}) == "GBP"
+
+
+async def test_d10_agent_cards_keep_the_account_currency_of_raw_meta_rows(mock_db):
+    """agent_ad_days stores Meta's spend unconverted, so the stock agents' cards stay in the account's currency."""
+    from ai.agents.snapshot import load_client_ctx
+    await mock_db["users"].insert_one({"user_id": U, "default_currency": "GBP"})
+    await mock_db["client_groups"].insert_one({"user_id": U, "id": "lj", "name": "Lizzie", "ad_account_currency": "USD",
+                                               "facebook_cache": {"currency": "GBP", "original_currency": "USD"}})
+    ctx = await load_client_ctx(mock_db, U, "lj", {"_id": "a1"})
+    assert ctx.currency_symbol == "$"
+    assert await currency_symbol(mock_db, U, {"id": "lj", "ad_account_currency": "USD",
+                                              "facebook_cache": {"currency": "GBP"}}) == "£"

@@ -139,8 +139,36 @@ async def resolve_currency(db, user_id: str | None, group: dict) -> str | None:
     return None
 
 
-async def currency_symbol(db, user_id: str | None, group: dict) -> str:
-    return _symbol(await resolve_currency(db, user_id, group))
+async def account_currency(db, user_id: str | None, group: dict) -> str | None:
+    """The ad account's own currency: what raw Meta rows are in (agent_ad_days keeps spend unconverted, see
+    integrations/facebook_utils/meta_ad_daily.py). ad_account_currency, facebook_cache.original_currency, the
+    latest insights row, then the owner's currency (an account with nothing stored yet)."""
+    cur = group.get("ad_account_currency") or (group.get("facebook_cache") or {}).get("original_currency")
+    if cur:
+        return str(cur).upper()
+    gid = group.get("id")
+    try:
+        if gid is not None and db is not None:
+            row = await db["client_groups"].find_one({"id": gid, "user_id": user_id},
+                                                     {"ad_account_currency": 1, "facebook_cache.original_currency": 1,
+                                                      "_id": 0}) or {}
+            cur = row.get("ad_account_currency") or (row.get("facebook_cache") or {}).get("original_currency")
+            if cur:
+                return str(cur).upper()
+            for coll in _INSIGHT_COLLECTIONS:
+                row = await db[coll].find_one({"client_group_id": gid, "insight_data.account_currency": {"$nin": [None, ""]}},
+                                              {"insight_data.account_currency": 1, "_id": 0}, sort=[("date_start", -1)])
+                if row:
+                    return str(row["insight_data"]["account_currency"]).upper()
+    except Exception as e:
+        logger.warning("account currency lookup failed for %s: %s", gid, e)
+    return await resolve_currency(db, user_id, {"id": None, "facebook_cache": {}}) if user_id else None
+
+
+async def currency_symbol(db, user_id: str | None, group: dict, *, raw_meta: bool = False) -> str:
+    """The symbol for a client's money: the cached (converted) money by default; raw_meta for figures read
+    straight from Meta in the account's own currency."""
+    return _symbol(await (account_currency if raw_meta else resolve_currency)(db, user_id, group))
 
 
 def _is_active(status) -> bool:
