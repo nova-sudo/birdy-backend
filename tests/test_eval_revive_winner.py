@@ -17,7 +17,7 @@ def make_days(ad_id, rows, start=date(2026, 6, 1), adset_id="as1"):
     ]
 
 
-def make_ad(ad_id="a", status="PAUSED", paused_days=40, created_days=60, adset_id="as1"):
+def make_ad(ad_id="a", status="PAUSED", paused_days=20, created_days=60, adset_id="as1"):
     created = datetime.combine(AS_OF - timedelta(days=created_days), datetime.min.time()) if created_days is not None else None
     paused = AS_OF - timedelta(days=paused_days) if paused_days is not None else None
     return AdState(ad_id, adset_id, "c1", f"Ad {ad_id}", status, created, paused)
@@ -27,8 +27,8 @@ def make_adset(status="ACTIVE", camp="ACTIVE"):
     return AdsetState("as1", "c1", "Set One", status, camp, 50.0, 0.0)
 
 
-def make_client(target=22.0, sym="£"):
-    return ClientCtx(GID, "Acme", sym, target)
+def make_client(target=22.0, sym="£", source="own"):
+    return ClientCtx(GID, "Acme", sym, target, target_source=source)
 
 
 def make_rule(params=None, overrides=None):
@@ -65,7 +65,7 @@ def test_fires_for_old_winner():
     assert f.action.type == ACTION_ENABLE_ADS
     assert f.action.targets == [{"object_id": "a", "object_type": "ad", "name": "Ad a"}]
     assert f.title == "Turn back on “Ad a”"
-    assert f.description == "Paused 40 days ago at £17 CPL vs £22 target · creative 60 days old"
+    assert f.description == "Paused 20 days ago at £17 CPL vs £22 target · creative 60 days old"
 
 
 def test_currency_symbol():
@@ -74,7 +74,24 @@ def test_currency_symbol():
 
 
 def test_too_recent():
-    assert run(make_ad(paused_days=10)) == []
+    assert run(make_ad(paused_days=3)) == []
+
+
+def test_paused_too_long_is_stale():
+    # QA M4: numbers from more than ~30 days ago are stale; no revival.
+    assert run(make_ad(paused_days=31)) == []
+    assert run(make_ad(paused_days=39), near_miss=True) == []
+    assert len(run(make_ad(paused_days=30))) == 1
+
+
+def test_legacy_rule_min_30_still_has_a_window():
+    rule = make_rule({"min_paused_days": 30})
+    assert len(run(make_ad(paused_days=20), rule=rule)) == 1
+
+
+def test_agency_default_target_never_revives():
+    assert run(client=make_client(source="agency_default")) == []
+    assert run(client=make_client(source="agency_default"), near_miss=True) == []
 
 
 def test_creative_too_old():
@@ -132,16 +149,16 @@ def test_near_miss_cpl_within_15pct():
 
 
 def test_near_miss_paused_days_and_leads():
-    nm = run(make_ad(paused_days=28), near_miss=True)
+    nm = run(make_ad(paused_days=5), near_miss=True)
     assert len(nm) == 1 and nm[0].near_miss
-    assert run(make_ad(paused_days=26), near_miss=True) == []
+    assert run(make_ad(paused_days=3), near_miss=True) == []
     nm = run(rows=[(80, 4)], near_miss=True)  # 1 lead short, CPL 20
     assert len(nm) == 1 and nm[0].near_miss
     assert run(rows=[(60, 3)], near_miss=True) == []  # 2 short
 
 
 def test_two_short_is_not_near_miss():
-    assert run(make_ad(paused_days=28), rows=[(125, 5)], near_miss=True) == []
+    assert run(make_ad(paused_days=5), rows=[(125, 5)], near_miss=True) == []
 
 
 def test_fire_not_duplicated_with_near_miss():
