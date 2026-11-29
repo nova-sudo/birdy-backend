@@ -33,8 +33,10 @@ _COMPARE_METRICS = [
 ]
 
 _COMPARE_PERIODS_DESCRIPTION = (
-    "Compare two date presets side-by-side with absolute and percentage change for each metric. "
-    "preset_a is the baseline (older period), preset_b is the comparison (current period). "
+    "Compare two periods per client with absolute and percentage change for each metric: two date presets "
+    "(preset_a the baseline, preset_b the comparison), or two explicit windows (start_a..end_a the earlier "
+    "baseline, start_b..end_b the later one), which must not overlap. For 'last 7 days vs the 7 before' pass the "
+    "two 7-day windows. "
     "Use when the user says 'vs', 'compared to', 'change from', etc. "
     "cpl is spend / results (Meta's lead count), the same CPL every other tool gives; total_leads is the "
     "leads Birdy collected, which can differ by a few. "
@@ -98,72 +100,55 @@ def _compute_changes(a: dict, b: dict) -> dict:
 
 
 @mcp.tool(description=_COMPARE_PERIODS_DESCRIPTION, **READ, meta=card("scorecard"))
-async def compare_periods(preset_a: str, preset_b: str, group_ids: list[str] | None = None) -> dict:
+async def compare_periods(preset_a: str | None = None, preset_b: str | None = None,
+                          group_ids: list[str] | None = None, start_a: str | None = None, end_a: str | None = None,
+                          start_b: str | None = None, end_b: str | None = None) -> dict:
+    """
+    Args:
+        preset_a: Baseline (older) preset.
+        preset_b: Comparison (current) preset.
+        group_ids: Filter to specific group IDs. Omit for all groups.
+        start_a: Baseline (earlier) window's first day, YYYY-MM-DD. Use start_a/end_a/start_b/end_b instead of
+            presets for any two windows; they must not overlap.
+        end_a: Baseline window's last day, YYYY-MM-DD (inclusive).
+        start_b: Comparison (later) window's first day, YYYY-MM-DD.
+        end_b: Comparison window's last day, YYYY-MM-DD (inclusive).
+    """
     user_id = _current_user_id()
     db = get_db(get_shared_mongo_client())
 
-    # An unknown preset used to read as zeros (O2); an alias (this_week) must be its cache key.
-    from core.constants import check_preset
-    preset_a, err_a = check_preset(preset_a, default="last_7d")
-    preset_b, err_b = check_preset(preset_b, default="last_7d")
-    if err_a or err_b:
-        return {"error": err_a or err_b}
-
-    query = {"user_id": user_id}
-    if group_ids:
-        query["id"] = {"$in": group_ids}
-
-    groups = await db["client_groups"].find(
-        query,
-        {
-            "id": 1, "name": 1,
-            # Split shape and legacy bucket — preferred in that order below.
-            f"facebook_cache.presets.{preset_a}.metrics": 1,
-            f"facebook_cache.presets.{preset_b}.metrics": 1,
-            f"facebook_cache.{preset_a}.metrics": 1,
-            f"facebook_cache.{preset_b}.metrics": 1,
-            "facebook_cache.currency": 1,
-            "_id": 0,
-        },
-    ).to_list(None)
+    # Rows for two presets or two explicit windows (one copy, ai/tools/compare_tools.gather_pair).
+    from ai.tools.compare_tools import gather_pair
+    rows, header, err = await gather_pair(db, user_id, preset_a, preset_b, group_ids, start_a, end_a, start_b, end_b)
+    if err:
+        return {"error": err}
 
     per_group = []
     totals_a = {"spend": 0, "impressions": 0, "clicks": 0, "reach": 0, "results": 0, "total_leads": 0}
     totals_b = {**totals_a}
 
-    for g in groups:
-        fb = g.get("facebook_cache", {})
-        _split = fb.get("presets") or {}
-
-        def _insights(preset):
-            bucket = _split.get(preset) or fb.get(preset) or {}
-            return (bucket.get("metrics") or {}).get("insights") or {}
-
-        ins_a = _insights(preset_a)
-        ins_b = _insights(preset_b)
-
-        row_a = {k: _safe_float(ins_a.get(k)) or 0 for k in _COMPARE_METRICS}
-        row_b = {k: _safe_float(ins_b.get(k)) or 0 for k in _COMPARE_METRICS}
-
-        enrich(row_a)
-        enrich(row_b)
+    for g in rows:
+        row_a, row_b = g["period_a"], g["period_b"]
+        both = row_a is not None and row_b is not None
+        if row_a is not None:
+            enrich(row_a)
+        if row_b is not None:
+            enrich(row_b)
 
         per_group.append({
-            "group_id": g.get("id"),
-            "group_name": g.get("name"),
-            "currency": fb.get("currency"),
-            "period_a": row_a,
-            "period_b": row_b,
-            "changes": _compute_changes(row_a, row_b),
-            "cpl_drivers": _cpl_drivers(row_a, row_b),
+            **g,
+            "changes": _compute_changes(row_a, row_b) if both else None,
+            "cpl_drivers": _cpl_drivers(row_a, row_b) if both else None,
         })
 
-        for k in totals_a:
-            totals_a[k] += row_a.get(k, 0) or 0
-            totals_b[k] += row_b.get(k, 0) or 0
+        if both:
+            for k in totals_a:
+                totals_a[k] += row_a.get(k, 0) or 0
+                totals_b[k] += row_b.get(k, 0) or 0
 
     # Past the cap, keep the clients that spend most (either period), not the first the database returned.
-    per_group.sort(key=lambda r: max(r["period_a"].get("spend") or 0, r["period_b"].get("spend") or 0), reverse=True)
+    per_group.sort(key=lambda r: max((r["period_a"] or {}).get("spend") or 0, (r["period_b"] or {}).get("spend") or 0),
+                   reverse=True)
 
     overall_a = enrich({**totals_a})
     overall_b = enrich({**totals_b})
@@ -176,7 +161,8 @@ async def compare_periods(preset_a: str, preset_b: str, group_ids: list[str] | N
             "cpl_drivers": _cpl_drivers(overall_a, overall_b),
         },
         "groups": per_group[:MAX_RESULT_ITEMS],
-        "preset_a": preset_a,
-        "preset_b": preset_b,
+        "preset_a": header.get("preset_a"),
+        "preset_b": header.get("preset_b"),
+        **{k: v for k, v in header.items() if k not in ("preset_a", "preset_b")},
         "total_groups": len(per_group),
     }

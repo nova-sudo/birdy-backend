@@ -32,18 +32,8 @@ def _compute_changes(a: dict, b: dict) -> dict:
     return changes
 
 
-async def compare_periods(db, user_id, preset_a, preset_b, group_ids=None):
-    """
-    Compare two date presets side-by-side with absolute and percentage change.
-    preset_a is the baseline, preset_b is the comparison period.
-    """
-    # An unknown preset used to read as zeros (O2); an alias (this_week) must be its cache key.
-    from core.constants import check_preset
-    preset_a, err_a = check_preset(preset_a, default="last_7d")
-    preset_b, err_b = check_preset(preset_b, default="last_7d")
-    if err_a or err_b:
-        return {"error": err_a or err_b}
-
+async def _preset_pair(db, user_id, preset_a, preset_b, group_ids):
+    """Per-client rows for two cached presets: [{group_id, group_name, currency, period_a, period_b}]."""
     query = {"user_id": user_id}
     if group_ids:
         query["id"] = {"$in": group_ids}
@@ -62,10 +52,7 @@ async def compare_periods(db, user_id, preset_a, preset_b, group_ids=None):
         },
     ).to_list(None)
 
-    per_group = []
-    totals_a = {"spend": 0, "impressions": 0, "clicks": 0, "reach": 0, "results": 0, "total_leads": 0}
-    totals_b = {**totals_a}
-
+    out = []
     for g in groups:
         fb = g.get("facebook_cache", {})
         _split = fb.get("presets") or {}
@@ -74,30 +61,92 @@ async def compare_periods(db, user_id, preset_a, preset_b, group_ids=None):
             bucket = _split.get(preset) or fb.get(preset) or {}
             return (bucket.get("metrics") or {}).get("insights") or {}
 
-        ins_a = _insights(preset_a)
-        ins_b = _insights(preset_b)
-
-        row_a = {k: _safe_float(ins_a.get(k)) or 0 for k in _COMPARE_METRICS}
-        row_b = {k: _safe_float(ins_b.get(k)) or 0 for k in _COMPARE_METRICS}
-
-        enrich(row_a)
-        enrich(row_b)
-
-        per_group.append({
-            "group_id": g.get("id"),
-            "group_name": g.get("name"),
-            "currency": fb.get("currency"),
-            "period_a": row_a,
-            "period_b": row_b,
-            "changes": _compute_changes(row_a, row_b),
+        out.append({
+            "group_id": g.get("id"), "group_name": g.get("name"), "currency": fb.get("currency"),
+            "period_a": {k: _safe_float(_insights(preset_a).get(k)) or 0 for k in _COMPARE_METRICS},
+            "period_b": {k: _safe_float(_insights(preset_b).get(k)) or 0 for k in _COMPARE_METRICS},
         })
+    return out
 
-        for k in totals_a:
-            totals_a[k] += row_a.get(k, 0) or 0
-            totals_b[k] += row_b.get(k, 0) or 0
+
+def overlap_warning(preset_a, preset_b):
+    """A warning when two presets' dates overlap (last_14d contains last_7d), else None."""
+    from core.constants import ghl_date_bounds
+    a, b = ghl_date_bounds(preset_a), ghl_date_bounds(preset_b)
+    if not a[0] or not b[0]:
+        return None
+    if a[0] <= b[1] and b[0] <= a[1]:
+        return (f"{preset_a} ({a[0]}..{a[1]}) and {preset_b} ({b[0]}..{b[1]}) overlap, so these changes count the "
+                "same days twice and are not period-over-period changes. For a real change pass explicit "
+                "windows (start_a/end_a/start_b/end_b), e.g. the same number of days just before.")
+    return None
+
+
+async def gather_pair(db, user_id, preset_a=None, preset_b=None, group_ids=None,
+                      start_a=None, end_a=None, start_b=None, end_b=None):
+    """(rows, header, error): per-client period_a/period_b rows from two presets or two explicit windows,
+    and the result's header (which presets or windows, and any warning)."""
+    from ai.tools import period_windows as pw
+    if any((start_a, end_a, start_b, end_b)):
+        a, b, err = pw.check_windows(start_a, end_a, start_b, end_b)
+        if err:
+            return None, None, err
+        rows, window_a, window_b, errors = await pw.window_pair(db, user_id, a, b, group_ids)
+        header = {"window_a": window_a, "window_b": window_b}
+        if errors:
+            header["errors"] = errors
+        return rows, header, None
+    # An unknown preset used to read as zeros (O2); an alias (this_week) must be its cache key.
+    from core.constants import check_preset
+    if not preset_a or not preset_b:
+        return None, None, "Pass preset_a and preset_b, or start_a, end_a, start_b and end_b."
+    preset_a, err_a = check_preset(preset_a, default="last_7d")
+    preset_b, err_b = check_preset(preset_b, default="last_7d")
+    if err_a or err_b:
+        return None, None, err_a or err_b
+    rows = await _preset_pair(db, user_id, preset_a, preset_b, group_ids)
+    header = {"preset_a": preset_a, "preset_b": preset_b}
+    warning = overlap_warning(preset_a, preset_b)
+    if warning:
+        header["warning"] = warning
+    return rows, header, None
+
+
+_TOTAL_KEYS = ("spend", "impressions", "clicks", "reach", "results", "total_leads")
+
+
+async def compare_periods(db, user_id, preset_a=None, preset_b=None, group_ids=None,
+                          start_a=None, end_a=None, start_b=None, end_b=None):
+    """
+    Compare two periods side-by-side with absolute and percentage change: two date presets, or two explicit
+    windows (start_a..end_a the baseline, start_b..end_b the comparison). Period a is the baseline.
+    """
+    rows, header, err = await gather_pair(db, user_id, preset_a, preset_b, group_ids, start_a, end_a, start_b, end_b)
+    if err:
+        return {"error": err}
+
+    per_group = []
+    totals_a = {k: 0 for k in _TOTAL_KEYS}
+    totals_b = {**totals_a}
+
+    for g in rows:
+        row_a, row_b = g["period_a"], g["period_b"]
+        if row_a is not None:
+            enrich(row_a)
+        if row_b is not None:
+            enrich(row_b)
+        per_group.append({
+            **g,
+            "changes": _compute_changes(row_a, row_b) if row_a is not None and row_b is not None else None,
+        })
+        if row_a is not None and row_b is not None:
+            for k in totals_a:
+                totals_a[k] += (row_a.get(k) or 0)
+                totals_b[k] += (row_b.get(k) or 0)
 
     # Past the cap, keep the clients that spend most (either period), not the first the database returned.
-    per_group.sort(key=lambda r: max(r["period_a"].get("spend") or 0, r["period_b"].get("spend") or 0), reverse=True)
+    per_group.sort(key=lambda r: max((r["period_a"] or {}).get("spend") or 0, (r["period_b"] or {}).get("spend") or 0),
+                   reverse=True)
 
     overall_a = enrich({**totals_a})
     overall_b = enrich({**totals_b})
@@ -109,20 +158,31 @@ async def compare_periods(db, user_id, preset_a, preset_b, group_ids=None):
             "changes": _compute_changes(overall_a, overall_b),
         },
         "groups": per_group[:MAX_RESULT_ITEMS],
-        "preset_a": preset_a,
-        "preset_b": preset_b,
+        "preset_a": header.get("preset_a"),
+        "preset_b": header.get("preset_b"),
+        **{k: v for k, v in header.items() if k not in ("preset_a", "preset_b")},
         "total_groups": len(per_group),
     }
+
+
+COMPARE_DESCRIPTION = (
+    "Compare two periods per client with absolute and percentage change for each metric: two date presets "
+    "(preset_a the baseline, preset_b the comparison), or two explicit windows (start_a..end_a the earlier "
+    "baseline, start_b..end_b the later one), which must not overlap. For 'last 7 days vs the 7 before' pass "
+    "the two 7-day windows. Use when the user says 'vs', 'compared to', 'change from', etc."
+)
+WINDOW_PARAMS = {
+    "start_a": {"type": "string", "description": "Baseline (earlier) window's first day, YYYY-MM-DD. Use with end_a, start_b, end_b instead of presets."},
+    "end_a": {"type": "string", "description": "Baseline window's last day, YYYY-MM-DD (inclusive)."},
+    "start_b": {"type": "string", "description": "Comparison (later) window's first day, YYYY-MM-DD."},
+    "end_b": {"type": "string", "description": "Comparison window's last day, YYYY-MM-DD (inclusive)."},
+}
 
 
 def register_compare_tools():
     registry.register(
         name="compare_periods",
-        description=(
-            "Compare two date presets side-by-side with absolute and percentage change for each metric. "
-            "preset_a is the baseline (older period), preset_b is the comparison (current period). "
-            "Use when the user says 'vs', 'compared to', 'change from', etc."
-        ),
+        description=COMPARE_DESCRIPTION,
         parameters={
             "type": "object",
             "properties": {
@@ -134,13 +194,14 @@ def register_compare_tools():
                     "type": "string",
                     "description": f"Comparison period preset. Valid: {_PRESET_LIST}.",
                 },
+                **WINDOW_PARAMS,
                 "group_ids": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Filter to specific group IDs. Omit for all groups.",
                 },
             },
-            "required": ["preset_a", "preset_b"],
+            "required": [],
         },
         executor=compare_periods,
     )
