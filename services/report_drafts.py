@@ -49,10 +49,18 @@ async def saved_brief(db, user_id: str) -> Optional[dict]:
     return template if rt.has_content(template) else None
 
 
-async def preview_payload(db, user_id: str, template: dict) -> dict:
-    """The rendered message, with real figures when there are any to show."""
+async def preview_payload(db, user_id: str, template: dict, trigger: dict | None = None) -> dict:
+    """The rendered message, with real figures when there are any to show. An event report (`trigger`, or a
+    template showing {{alert_matches}} / an alert_matches table) is filled with a sample event built from the
+    account's current figures, so the preview names real campaigns; `sample_event` says so."""
+    from services.slack_report_ops import sample_event
     ctx = await rt.build_context(db, user_id, template, datetime.now(timezone.utc),
                                   allow_sample=True, preview=True)
+    if (trigger or {}).get("type") != "event" and rt.uses_alert_matches(template):
+        trigger = {"type": "event", "event": "alert_fired", "alert_id": None}
+    event = await sample_event(db, user_id, trigger)
+    if event:
+        ctx.event = event
     take = rt.has_take(template)
     placeholder = None
     if take:
@@ -60,7 +68,10 @@ async def preview_payload(db, user_id: str, template: dict) -> dict:
         placeholder = ("Birdy writes two or three sentences here each time the report goes out"
                        + (f", focused on {focus}." if focus else "."))
     blocks, text = rt.render(template, ctx, take=placeholder)
-    return {"blocks": blocks, "text": text, "sample": ctx.sample, "template": template}
+    out = {"blocks": blocks, "text": text, "sample": ctx.sample, "template": template}
+    if event:
+        out["sample_event"] = True
+    return out
 
 
 async def stored_template(db, user_id: str, source: str) -> Optional[dict]:

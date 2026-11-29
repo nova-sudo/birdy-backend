@@ -43,6 +43,10 @@ class PreviewBody(BaseModel):
     # Coach's booked / closed / speed metrics and compare="previous" fill for every owner, from the
     # owner's own Sales Coach setup. Accepted so the card can send what it has.
     owner: Optional[Literal["birdy", "media_buyer", "sales_coach"]] = None
+    # When the report sends ({"type": "event", "event": "alert_fired", "alert_id": ...}): an event report's
+    # preview fills its event placeholders and alert_matches tables with a sample from current figures.
+    # Without it, a template showing alert_matches still gets an alert sample.
+    trigger: Optional[dict] = None
 
 
 def _validate(template: dict, names: dict[str, str], metrics: list[str] | None = None) -> dict:
@@ -87,4 +91,4 @@ async def preview(body: PreviewBody, current_user: str = Depends(get_current_use
             return await preview_stored(db, current_user, body.source)
         template = _validate(body.template, await client_names(db, current_user),
                              await rt.metric_names(db, current_user))
-        return await preview_payload(db, current_user, template)
+        return await preview_payload(db, current_user, template, trigger=body.trigger)

@@ -12,6 +12,7 @@ import logging
 
 from ai.tools.registry import registry
 from services import report_blocks as rt
+from services import report_entities as ents
 from services import report_sales
 from services.report_drafts import load_draft, save_draft, saved_brief
 
@@ -48,9 +49,18 @@ async def list_report_metrics(db, user_id, **_):
         "placeholders": rt.PLACEHOLDER_GUIDE,
         "blocks": rt.BLOCKS_GUIDE,
         "daily_metrics": [{"id": k, "label": v["label"]} for k, v in rt.DAILY_METRICS.items()],
+        "levels": {level: {"metrics": list(ents.LEVEL_METRICS), "rows": f"one per {label.lower()}, with its client"}
+                   for level, label in ents.LEVEL_LABELS.items()},
+        "alert_matches": ("Reports sent when an alert fires: {{alert_matches}} lists what tripped it (campaign, client, "
+                          "figure vs threshold); a table or data_table with \"birdy_data\": {\"source\": "
+                          "\"alert_matches\"} shows it as a table."),
         "note": ("Use a metric's id as its placeholder name, e.g. {{cpl}}. Metrics with available=false "
                  "have no connected data source yet; avoid them unless the user asks. "
-                 "show=target / show=vs_target only work where has_target=true."),
+                 "show=target / show=vs_target only work where has_target=true. "
+                 "Campaign, ad set and ad names are not metrics: add \"level\": \"campaign\" (or adset / ad) to a "
+                 "table, data_table, chart or carousel binding and its rows are campaigns, with any metric listed under "
+                 "levels; sort, order (worst = highest CPL first), limit (top N) and clients (one client's) work there "
+                 "too. See blocks for examples."),
     }
 
 
@@ -91,7 +101,9 @@ def register_report_designer_tools():
     )
     registry.register(
         name="list_report_metrics",
-        description="List the metrics a Slack report can include, with labels, data source, availability and whether a target comparison exists.",
+        description=("List the metrics a Slack report can include, with labels, data source, availability and whether a "
+                     "target comparison exists, the metrics a campaign / ad set / ad table or chart can show (levels), "
+                     "and the block shapes."),
         parameters={"type": "object", "properties": {}},
         executor=list_report_metrics,
     )
