@@ -380,6 +380,37 @@ async def _last_callers(db, user_id: str, location: str, keys: set) -> dict:
     return {k: v[0] for k, v in out.items()}
 
 
+NO_AD_NOTE = "GoHighLevel recorded no ad for this booking"
+
+
+def booking_attribution(data: dict) -> tuple[dict, str | None]:
+    """(attribution, ad id) for a GoHighLevel contact: the first touch (attributionSource) when it names an ad,
+    else the last touch (lastAttributionSource). QA3 W11: 2,551 contacts name their ad only in the last touch."""
+    for key in ("attributionSource", "lastAttributionSource"):
+        attr = data.get(key) or {}
+        if attr.get("adId"):
+            return attr, str(attr["adId"])
+    return data.get("attributionSource") or data.get("lastAttributionSource") or {}, None
+
+
+def recorded_source(data: dict) -> str | None:
+    """What GoHighLevel did record for a contact with no ad: "Referral via calendar, from bit.ly, landing
+    claim-discount.com/..." (W11: Skin Beautiful's booking came through a calendar link from Instagram)."""
+    from urllib.parse import urlparse
+    attr = data.get("attributionSource") or data.get("lastAttributionSource") or {}
+    parts = []
+    if attr.get("sessionSource") or attr.get("medium"):
+        parts.append(" via ".join(str(x) for x in (attr.get("sessionSource"), attr.get("medium")) if x))
+    if attr.get("referrer"):
+        parts.append("from " + (urlparse(str(attr["referrer"])).netloc or str(attr["referrer"])[:40]))
+    if attr.get("url"):
+        u = urlparse(str(attr["url"]))
+        parts.append("landing " + ((u.netloc + u.path) or str(attr["url"]))[:80])
+    if not parts and data.get("source"):
+        parts.append(f"source '{data['source']}'")
+    return ", ".join(parts) or None
+
+
 async def _bookings(db, user_id: str, groups: list[dict], start, end) -> dict:
     from ai.team import setup as team_setup
     settings = await team_setup.sales_coach_settings(db, user_id)
@@ -407,12 +438,16 @@ async def _bookings(db, user_id: str, groups: list[dict], start, end) -> dict:
         callers = await _last_callers(db, user_id, g["ghl_location_id"], keys)
         for c, data, b, cl in hits:
             rep = next((callers[k] for k in c.get("match_keys") or [] if k in callers), None)
-            attr = data.get("attributionSource") or {}
-            ad_key = attr.get("adId") or None
+            attr, ad_key = booking_attribution(data)
             r = by_rep.setdefault(rep or "no call logged", {"booked": 0, "closed": 0})
-            a = by_ad.setdefault(ad_key or "no ad recorded", {
+            a = by_ad.setdefault(ad_key or f"no ad recorded:{g['id']}", {
                 "ad_id": ad_key, "ad_name": attr.get("utmContent"), "campaign": attr.get("campaign"),
-                "client": g.get("name"), "booked": 0, "closed": 0})
+                "client": g.get("name"), "booked": 0, "closed": 0,
+                **({} if ad_key else {"note": NO_AD_NOTE, "recorded_sources": []})})
+            if not ad_key:
+                seen = recorded_source(data)
+                if seen and seen not in a["recorded_sources"] and len(a["recorded_sources"]) < 3:
+                    a["recorded_sources"].append(seen)
             for flag, k in ((b, "booked"), (cl, "closed")):
                 if flag:
                     r[k] += 1
@@ -450,7 +485,9 @@ async def get_bookings_by_rep_and_ad(db, user_id, group_ids=None, preset="last_3
         "by_rep": reps[:15], "by_ad": ads[:15], "ads_total": len(ads),
         "basis": ("Contacts added in the window that carry the booked (or closed) tag or sit in that stage now. "
                   "Each is credited to the last rep who called them (Birdy has no time for the tag itself) and to "
-                  "the ad GoHighLevel recorded for them (attributionSource; 'no ad recorded' otherwise). Cost per "
+                  "the ad GoHighLevel recorded for them (attributionSource, else lastAttributionSource). A row with ad_id null "
+                  "means GoHighLevel recorded no ad for those bookings: say exactly that, with recorded_sources (what "
+                  "it did record), never 'no ad recorded'. Cost per "
                   "booked call per ad = that ad's spend (Marketing Guru, via ask_birdy) / booked. Spend per booked "
                   "appointment per client: get_sales_outcomes (spend_per_booked), answered yourself; never with won "
                   "opportunities."),

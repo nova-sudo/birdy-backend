@@ -343,3 +343,17 @@ def test_cpl_target_carries_the_derived_target_and_the_default_flag():
     own = ct.api_target(ct.resolve(8, 50, band), check)
     assert own["target"] == 8 and own["target_label"] == "client target" and own["implausible_default"] is False
     assert not ct.default_check(5, [band])["implausible_default"]
+
+
+# ── W11: a booking's ad comes from the first or last touch; none is said plainly ──
+
+def test_booking_ad_falls_back_to_the_last_touch_and_says_when_there_is_none():
+    from ai.tools.coach_tools import booking_attribution, recorded_source
+    attr, ad = booking_attribution({"attributionSource": {"medium": "calendar"},
+                                    "lastAttributionSource": {"adId": "123", "campaign": "C"}})
+    assert ad == "123" and attr["campaign"] == "C"
+    skin = {"attributionSource": {"sessionSource": "Referral", "medium": "calendar", "referrer": "https://bit.ly/4alGGFO",
+                                  "url": "https://claim-discount.com/skin-beautiful-50-off-bodysculpting/"}}
+    assert booking_attribution(skin)[1] is None
+    assert recorded_source(skin) == ("Referral via calendar, from bit.ly, "
+                                     "landing claim-discount.com/skin-beautiful-50-off-bodysculpting/")
