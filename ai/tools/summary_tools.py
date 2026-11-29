@@ -189,6 +189,7 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         # entity lists, so it needs the preset's metrics from whichever
         # shape the document is in but no entity identity to rehydrate.
         projection.update({f"facebook_cache.presets.{canonical}.metrics": 1,
+                           f"facebook_cache.presets.{canonical}.window": 1,
                            f"facebook_cache.{canonical}.metrics": 1})
     groups = await db["client_groups"].find(query, projection).to_list(None)
 
@@ -206,6 +207,7 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
             g.get("id"): (g.get("gohighlevel_cache", {}).get("metrics", {}).get("tag_breakdown") or {}) for g in groups})
 
     per_group = []
+    stale_windows = {}
     for g in groups:
         fb = g.get("facebook_cache", {})
         if month:
@@ -214,6 +216,10 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
             # Split shape first, legacy bucket second.
             preset_data = ((fb.get("presets") or {}).get(canonical) or fb.get(canonical) or {})
             insights = (preset_data.get("metrics") or {}).get("insights") or {}
+            stamp = preset_data.get("window") if isinstance(preset_data.get("window"), dict) else None
+            if stamp and window.get("start") and (stamp.get("start"), stamp.get("end")) != (window["start"], window["end"]):
+                # The bucket was fetched for other dates (D2): say which, never state it as this window.
+                stale_windows[g.get("id")] = {"start": stamp.get("start"), "end": stamp.get("end")}
         ghl = g.get("gohighlevel_cache", {}).get("metrics", {})
 
         row = {
@@ -237,6 +243,8 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         enrich(row)
         row["leads"] = row["results"]
         row["cpl"] = round(row["spend"] / row["results"], 2) if row["results"] else None
+        if g.get("id") in stale_windows:
+            row["data_window"] = stale_windows[g.get("id")]
         per_group.append(row)
 
     by_currency = _totals_by_currency(per_group)
@@ -310,6 +318,10 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         "total_groups": len(per_group),
         "shown_groups": len(shown),
         **extra,
+        **({"stale_windows": {"clients": len(stale_windows),
+                              "note": ("These clients' cached figures cover data_window, not window: their "
+                                       "account's day has not turned yet or the last refresh was before "
+                                       "midnight. State data_window for them.")}} if stale_windows else {}),
         **({"errors": errors} if errors else {}),
     }
 

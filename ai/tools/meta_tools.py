@@ -272,6 +272,22 @@ async def _cached_levels(db, user_id, preset, levels, group_ids=None):
     return out
 
 
+async def stale_cache_groups(db, user_id, preset, want: tuple, group_ids=None) -> set:
+    """Ids of the clients whose cached `preset` bucket was stamped with other dates than `want` (start, end).
+    A bucket with no stamp (written before stamping) is taken as current."""
+    query = {"user_id": user_id}
+    if group_ids:
+        query["id"] = {"$in": list(group_ids)}
+    docs = await db["client_groups"].find(query, {"_id": 0, "id": 1, f"facebook_cache.presets.{preset}.window": 1}
+                                          ).to_list(None)
+    out = set()
+    for d in docs:
+        w = ((((d.get("facebook_cache") or {}).get("presets") or {}).get(preset) or {}).get("window")) or None
+        if isinstance(w, dict) and w.get("end") and (w.get("start"), w.get("end")) != tuple(want) and want[0]:
+            out.add(d.get("id"))
+    return out
+
+
 async def _get_cached_data(db, user_id, level, group_ids=None, start_date=None, end_date=None):
     """
     Rows from the facebook_cache preset whose dates are exactly the request, or [] when no
@@ -335,6 +351,18 @@ async def window_rows(db, user_id, level, start_date=None, end_date=None, group_
         rows = await _cached_levels(db, user_id, preset, levels, group_ids)
         p_start, p_end = ghl_date_bounds(preset)
         served = {"start": p_start, "end": p_end or end, "source": f"cache:{preset}"}
+        stale = await stale_cache_groups(db, user_id, preset, (p_start, p_end or end), group_ids)
+        if not stale:
+            return rows, served, []
+        # A bucket fetched for other dates (an account whose day has not turned yet, a refresh that missed
+        # midnight) would be stated as this window: those clients are read live for the exact dates (D2).
+        for lv in levels:
+            rows[lv] = [r for r in rows[lv] if r.get("client_group_id") not in stale]
+        if p_start:
+            live, errors = await _live_levels(db, user_id, p_start, p_end or end, levels, sorted(stale))
+            for lv in levels:
+                rows[lv].extend(live.get(lv) or [])
+            return rows, {**served, "live_for": len(stale)}, errors
         return rows, served, []
     if not start:
         return None, None, ["Give a start_date with the end_date, or neither for all time."]

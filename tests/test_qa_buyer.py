@@ -149,7 +149,7 @@ async def test_m3_get_budgets_cbo_abo_and_learning(mock_db, meta):
     assert json.loads(meta.gets[0][1]["filtering"]) == [{"field": "effective_status", "operator": "IN",
                                                          "value": ["ACTIVE"]}]
     camps = (await bt.get_budgets(mock_db, U, level="campaign"))["clients"][0]["campaigns"]
-    assert camps[0]["budget_level"] == "CBO" and camps[0]["spend_cap"] is None and camps[1]["budget_level"] == "ABO"
+    assert camps[0]["budget_level"] == "CBO" and camps[0].get("spend_cap") is None and camps[1]["budget_level"] == "ABO"
 
 
 async def test_m3_scoped_client_filters_its_campaigns(mock_db, meta):

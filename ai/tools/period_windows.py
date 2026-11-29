@@ -158,8 +158,14 @@ async def client_totals(db, user_id, start: str, end: str, group_ids=None):
     errors: list = []
     raw: dict = {}
     if preset and preset != "maximum":
-        raw = {d["id"]: _cached_insights(d, preset) for d in docs}
+        from ai.tools.meta_tools import stale_cache_groups
+        stale = await stale_cache_groups(db, user_id, preset, (start, end), ids)
+        raw = {d["id"]: _cached_insights(d, preset) for d in docs if d["id"] not in stale}
         window = {"start": start, "end": end, "source": f"cache:{preset}"}
+        if stale:  # cached for other dates: read live for exactly this window (D2)
+            live, _, errors = await _live_client_totals(db, user_id, start, end, sorted(stale), docs)
+            raw.update(live)
+            window["live_for"] = len(stale)
     elif (start, end) == prev7:
         live_ids = []
         for d in docs:

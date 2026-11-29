@@ -1445,7 +1445,7 @@ async def fetch_meta_all_presets_for_group(
         user_currency = ad_account_currency
 
     grp = await client_groups_collection.find_one(
-        {"id": group_id}, {"ad_account_currency": 1, "meta_campaign_ids": 1}
+        {"id": group_id}, {"ad_account_currency": 1, "meta_campaign_ids": 1, "ad_account_timezone": 1}
     )
     campaign_ids = (grp or {}).get("meta_campaign_ids")
     if not ad_account_currency:
@@ -1689,7 +1689,12 @@ async def fetch_meta_all_presets_for_group(
     # refreshed since.
     entities, split_presets = split_preset_data(preset_data)
     facebook_cache_update["facebook_cache.entities"] = entities
+    from core.constants import stamped_window
+    account_tz = (grp or {}).get("ad_account_timezone")
     for preset_key, bucket in split_presets.items():
+        # The dates this bucket really covers (QA2 D2): readers compare them with the window they
+        # would state, instead of assuming the cache is as of today.
+        bucket["window"] = stamped_window(preset_key, account_tz)
         facebook_cache_update[f"facebook_cache.presets.{preset_key}"] = bucket
 
     for preset_key, data in preset_data.items():

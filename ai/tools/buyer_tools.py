@@ -5,7 +5,8 @@ Marketing Guru's media-buying reads (QA brief 2026-11-29, M3 M4 M11 M12 M13 M15)
 applies an owner-approved Meta change (M14).
 
 Reads (every one takes group_ids, pinned server-side in a one-client run):
-  get_budget_pacing       month-to-date spend against each client's monthly budget (cached, no Meta call)
+  get_budget_pacing       month-to-date spend against each client's monthly budget, or its live Meta daily
+                          budgets (CBO and ABO) when it has no monthly target; one short row per client
   get_budgets             live: campaign or ad set budgets, CBO/ABO, daily/lifetime, remaining, spend cap,
                           bid strategy; ad sets also learning phase and delivery issues
   get_ad_daily_series     live: per-ad daily spend/leads/CPL/CTR, lifetime frequency, creative age and a
@@ -102,10 +103,81 @@ def _client(g: dict) -> dict:
 
 # ── M3: pacing ───────────────────────────────────────────────────────────────
 
-async def get_budget_pacing(db, user_id, mongo_client=None, group_ids=None, **_):
+PACING_ROWS = 20          # rows listed; the summary counts every client
+PACING_LIVE_CONCURRENCY = 6
+_PACING_FIELDS = ("id,daily_budget,lifetime_budget,effective_status,"
+                  "adsets.limit(100){daily_budget,lifetime_budget,effective_status}")
+
+
+def daily_budget_of(campaigns: list[dict], cur) -> dict:
+    """{daily, cbo, abo, lifetime_only}: today's daily budget across ACTIVE campaigns, in the account currency.
+    A CBO campaign's budget counts once at campaign level; an ABO campaign counts its active ad sets' budgets
+    (D6: ad-set-only reads saw no budget on CBO accounts)."""
+    daily, cbo, abo, lifetime_only = 0.0, 0, 0, 0
+    for c in campaigns:
+        if (c.get("effective_status") or "ACTIVE") != "ACTIVE":
+            continue
+        c_daily = mb.to_major(c.get("daily_budget"), cur)
+        if c_daily or mb.to_major(c.get("lifetime_budget"), cur):
+            cbo += 1
+            daily += c_daily or 0.0
+            lifetime_only += 0 if c_daily else 1
+            continue
+        for a in (c.get("adsets") or {}).get("data") or []:
+            if (a.get("effective_status") or "ACTIVE") != "ACTIVE":
+                continue
+            a_daily = mb.to_major(a.get("daily_budget"), cur)
+            if a_daily or mb.to_major(a.get("lifetime_budget"), cur):
+                abo += 1
+                daily += a_daily or 0.0
+                lifetime_only += 0 if a_daily else 1
+    return {"daily": round(daily, 2), "cbo": cbo, "abo": abo, "lifetime_only": lifetime_only}
+
+
+async def _meta_daily_budgets(db, user_id, mongo_client, groups) -> tuple[dict, str | None]:
+    """{group_id: daily_budget_of(...) with the daily budget in the display currency} for clients with an ad
+    account, read live (one call a client); ({}, reason) without a Meta connection."""
+    import asyncio
+    from ai.tools.display_money import RATE_KEY, annotate_groups
+    accounts = [g for g in groups if g.get("meta_ad_account_id")]
+    if not accounts:
+        return {}, None
+    try:
+        token = await _token(db, user_id, mongo_client)
+    except mb.MetaError as e:
+        return {}, e.message
+    await annotate_groups(db, user_id, accounts)
+    gate = asyncio.Semaphore(PACING_LIVE_CONCURRENCY)
+
+    async def one(g):
+        act = str(g["meta_ad_account_id"])
+        act = act if act.startswith("act_") else f"act_{act}"
+        cur = g.get("ad_account_currency")
+        async with gate:
+            try:
+                rows = await mb.graph_list(f"{act}/campaigns", {
+                    "fields": _PACING_FIELDS,
+                    **mb.filtering(mb.campaign_scope(g, "id"), ("effective_status", "IN", ["ACTIVE"]))}, token)
+            except mb.MetaError as e:
+                return g["id"], {"error": e.message}
+            except Exception as e:  # one account must not sink the read
+                return g["id"], {"error": str(e)[:120]}
+        b = daily_budget_of(rows, cur)
+        b["daily"] = round(b["daily"] * (g.get(RATE_KEY) or 1.0), 2)
+        return g["id"], b
+
+    return dict(await asyncio.gather(*(one(g) for g in accounts))), None
+
+
+async def budget_pacing(db, user_id, mongo_client=None, group_ids=None, read_meta=True) -> dict:
+    """Pacing for every client, compact: one short row per client (D6). The budget is the monthly_spend
+    target, else this month at the active Meta daily budgets (CBO campaigns and ABO ad sets) when Meta can be
+    read. Spend is the cached month to date, in the owner's currency."""
+    import calendar
     from ai.mcp.pacing_mcp import PRESET, pace_row
     from ai.tools.derived_metrics import _safe_float
     today = datetime.now(timezone.utc).date()
+    days = calendar.monthrange(today.year, today.month)[1]
     q = {"user_id": user_id}
     if group_ids:
         q["id"] = {"$in": list(group_ids)}
@@ -113,26 +185,62 @@ async def get_budget_pacing(db, user_id, mongo_client=None, group_ids=None, **_)
         q["client_status"] = {"$ne": "Inactive"}
     groups = await db["client_groups"].find(
         q, {"id": 1, "name": 1, "targets.monthly_spend": 1, "facebook_cache.currency": 1, "ad_account_currency": 1,
+            "meta_ad_account_id": 1, "meta_campaign_ids": 1,
             f"facebook_cache.presets.{PRESET}.metrics.insights.spend": 1,
             f"facebook_cache.{PRESET}.metrics.insights.spend": 1, "_id": 0}).to_list(None)
+    need_meta = [g for g in groups if not _safe_float((g.get("targets") or {}).get("monthly_spend"))]
+    meta, meta_error = (await _meta_daily_budgets(db, user_id, mongo_client, need_meta)) if read_meta else ({}, None)
     clients = []
     for g in groups:
         fb = g.get("facebook_cache") or {}
         bucket = (fb.get("presets") or {}).get(PRESET) or fb.get(PRESET) or {}
         spend = _safe_float(((bucket.get("metrics") or {}).get("insights") or {}).get("spend")) or 0.0
         budget = _safe_float((g.get("targets") or {}).get("monthly_spend")) or None
-        clients.append({"client": _client(g), "currency": fb.get("currency") or g.get("ad_account_currency"),
-                        **pace_row(spend, budget, today)})
-    clients.sort(key=lambda c: (c["budget"] is None, -((c["used_pct"] or 0) - c["expected_pct"]), -c["spend"]))
+        source, daily = ("monthly_target" if budget else None), None
+        b = meta.get(g.get("id")) or {}
+        if not budget and b.get("daily"):
+            daily = b["daily"]
+            budget, source = round(daily * days, 2), "meta_daily_budgets"
+        row = pace_row(spend, budget, today)
+        compact = {"client": _client(g),
+                   "currency": fb.get("currency") or g.get("ad_account_currency"),
+                   "spend": row["spend"], "budget": budget, "budget_source": source, "used_pct": row["used_pct"],
+                   "projected": row["projected"], "status": row["status"], "runs_out_on": row["runs_out_on"]}
+        if daily is not None:
+            compact["daily_budget"] = daily
+        if b.get("error"):
+            compact["meta_error"] = b["error"][:80]
+        clients.append(compact)
+    currencies = {c["currency"] for c in clients}
+    expected = round((today.day - 0.5) / days * 100, 1)
+    clients.sort(key=lambda c: (c["budget"] is None, -((c["used_pct"] or 0) - expected), -c["spend"]))
     with_budget = [c for c in clients if c["budget"]]
-    return {
-        "month": today.strftime("%Y-%m"), "day": today.day, "clients_total": len(clients),
-        "clients": clients,
+    # Short rows (the whole agency has to fit one result): nulls left out, one currency stated once.
+    shown = [{k: v for k, v in c.items() if v is not None and not (k == "currency" and len(currencies) == 1)}
+             for c in clients[:PACING_ROWS]]
+    out = {
+        **({"currency": next(iter(currencies))} if len(currencies) == 1 else {}),
+        "month": today.strftime("%Y-%m"), "day": today.day, "days_in_month": days, "expected_pct": expected,
+        "window": {"start": today.replace(day=1).isoformat(), "end": today.isoformat(), "includes_today": True,
+                   "source": f"cache:{PRESET}"},
+        "clients_total": len(clients), "clients_shown": len(shown), "clients": shown,
         "summary": {s: sum(1 for c in with_budget if c["status"] == s) for s in ("over", "on_pace", "under")}
-        | {"no_budget": len(clients) - len(with_budget)},
-        "basis": ("Month-to-date spend from the cached this-month numbers against each client's monthly_spend "
-                  "target. budget null = no monthly budget set. Every client is listed; say how many."),
+        | {"no_budget": len(clients) - len(with_budget),
+           "from_meta_budgets": sum(1 for c in clients if c["budget_source"] == "meta_daily_budgets")},
+        "basis": ("Month-to-date spend (cached this_month, owner's currency) against the monthly_spend target, or, "
+                  "with no target, this month at the client's active Meta daily budgets (CBO campaign budgets "
+                  "plus ABO ad set budgets; budget_source says which). no_budget: neither exists. summary counts "
+                  "every client; clients lists the first clients_shown."),
     }
+    if len(clients) > len(shown):
+        out["more"] = f"{len(clients) - len(shown)} more clients are counted in summary; pass group_ids to list them."
+    if meta_error:
+        out["meta_note"] = f"Meta budgets were not read ({meta_error}); only monthly targets count."
+    return out
+
+
+async def get_budget_pacing(db, user_id, mongo_client=None, group_ids=None, **_):
+    return await budget_pacing(db, user_id, mongo_client, group_ids)
 
 
 # ── M3: budgets (+ M7 learning / issues on ad sets) ──────────────────────────
@@ -186,9 +294,45 @@ def adset_budget_row(a: dict, cur) -> dict:
     return row
 
 
-async def get_budgets(db, user_id, mongo_client=None, level="adset", group_ids=None, include_paused=False, **_):
+BUDGET_ROWS_MULTI = 5   # rows a client when several clients are read: the result has to fit (D6)
+
+
+_BRIEF_KEYS = ("id", "name", "status", "budget_level", "budget_type", "daily_budget", "lifetime_budget",
+               "campaign_daily_budget", "campaign_lifetime_budget", "spend", "impressions", "leads")
+
+
+def _drop_empty(row: dict, brief: bool = False) -> dict:
+    """The row without empty fields; `brief` (several clients in one result) keeps only budget and spend, with
+    learning as its status and issues as a count."""
+    out = {k: v for k, v in row.items() if v not in (None, [], {})}
+    if brief:
+        short = {k: out[k] for k in _BRIEF_KEYS if k in out}
+        if (out.get("learning") or {}).get("status"):
+            short["learning"] = out["learning"]["status"]
+        if out.get("issues"):
+            short["issues"] = len(out["issues"])
+        return short
+    return out
+
+
+async def _window_spend(g, token, level, start, end) -> dict:
+    """{object id: {spend, impressions, leads}} for the window at `level`, every status (a paused ad set's
+    spend still counts toward its campaign)."""
+    key = f"{level}_id"
+    rows = await mb.graph_list(f"{g['act']}/insights", {
+        "level": level, "fields": f"{key},spend,impressions,actions", **_time_range(start, end),
+        **mb.filtering(mb.campaign_scope(g))}, token, max_pages=5)
+    return {str(r.get(key)): {"spend": round(mb.num(r.get("spend")), 2), "impressions": int(mb.num(r.get("impressions"))),
+                              "leads": _leads(r)} for r in rows if r.get(key)}
+
+
+async def get_budgets(db, user_id, mongo_client=None, level="adset", group_ids=None, include_paused=False,
+                      start_date=None, end_date=None, **_):
     if level not in ("campaign", "adset"):
         return _fail("level must be campaign or adset")
+    start, end, err = window(start_date, end_date, default_days=7)
+    if err:
+        return _fail(err)
     groups, note = await _accounts(db, user_id, group_ids)
     if not groups:
         return _fail("No client with a Meta ad account matches.")
@@ -197,6 +341,7 @@ async def get_budgets(db, user_id, mongo_client=None, level="adset", group_ids=N
     except mb.MetaError as e:
         return _fail(e.message)
     statuses = None if include_paused else ["ACTIVE"]
+    per_client = MAX_ROWS if len(groups) == 1 else BUDGET_ROWS_MULTI
     out, errors = [], []
     for g in groups:
         cur = g.get("currency")
@@ -214,6 +359,16 @@ async def get_budgets(db, user_id, mongo_client=None, level="adset", group_ids=N
         except mb.MetaError as e:
             errors.append({"client": _client(g), "error": e.message})
             continue
+        # Every row carries its own spend for the window, CBO ad sets too (D2: they showed only "the
+        # campaign holds the budget" and no spend, though Meta had 90.97 + 25.64 on them).
+        try:
+            spend = await _window_spend(g, token, level, start, end)
+        except mb.MetaError as e:
+            spend = None
+            errors.append({"client": _client(g), "error": f"spend not read: {e.message}"})
+        for i in items:
+            if spend is not None:
+                i.update(spend.get(str(i["id"])) or {"spend": 0.0, "impressions": 0, "leads": 0})
         total_daily = sum((i.get("daily_budget") or i.get("campaign_daily_budget") or 0) for i in items
                           if level == "campaign" or i["budget_level"] == "ABO")
         if level == "adset":   # a CBO campaign's daily budget counts once, not once per ad set
@@ -222,13 +377,30 @@ async def get_budgets(db, user_id, mongo_client=None, level="adset", group_ids=N
                 if i["budget_level"] == "CBO" and i["campaign"]["id"] not in seen:
                     seen.add(i["campaign"]["id"])
                     total_daily += i.get("campaign_daily_budget") or 0
-        out.append({"client": _client(g), "currency": cur, "ad_account_id": g["act"], level + "s": items[:MAX_ROWS],
-                    "count": len(items), "total_daily_budget": round(total_daily, 2)})
+        items.sort(key=lambda i: -(i.get("spend") or 0))
+        entry = {"client": _client(g), "currency": cur, "ad_account_id": g["act"],
+                 level + "s": [_drop_empty(i, brief=len(groups) > 1) for i in items[:per_client]],
+                 "count": len(items), "total_daily_budget": round(total_daily, 2)}
+        if spend is not None:
+            listed = {str(i["id"]) for i in items}
+            window_total = round(sum(v["spend"] for v in spend.values()), 2)
+            entry["window_spend"] = window_total
+            unlisted = round(sum(v["spend"] for k, v in spend.items() if k not in listed), 2)
+            if unlisted > 0.01:
+                entry["spend_not_listed"] = unlisted
+                entry["spend_not_listed_note"] = (f"{level}s not in this list (paused, ended or deleted) spent this "
+                                                  "in the window; the rows plus this add up to window_spend.")
+            hidden = round(sum(i.get("spend") or 0 for i in items[per_client:]), 2)
+            if hidden > 0.01:
+                entry["more_rows"] = {"rows": len(items) - per_client, "spend": hidden}
+        out.append(entry)
     return {"ok": True, "level": level, "status_filter": "all" if include_paused else "ACTIVE only",
-            "clients": out, "errors": errors, "note": note,
+            "window": {"start_date": start, "end_date": end}, "clients": out, "errors": errors, "note": note,
             "basis": ("Live from Meta. CBO = campaign budget (Advantage campaign budget), ABO = ad set budgets. "
-                      "Money is in each account's currency. learning.status: LEARNING, SUCCESS (exited) or FAIL "
-                      "(Learning Limited); null = Meta returned none.")}
+                      "spend / impressions / leads are each row's own for window (CBO ad sets included). "
+                      "Biggest spend first. Money is in each account's currency. learning.status: LEARNING, "
+                      "SUCCESS (exited) or FAIL (Learning Limited). With several clients each row is brief "
+                      "(budget and spend); pass one client's group_ids for learning details and delivery issues.")}
 
 
 # ── M11: ad-level daily series and fatigue ───────────────────────────────────
@@ -896,17 +1068,21 @@ def register_buyer_tools(reg=registry):
     reg.register("get_budget_pacing",
                  "This month's budget pacing per client: month-to-date spend against the client's monthly budget "
                  "(monthly_spend target) next to how far through the month we are, with projected month-end spend "
-                 "and the day the budget runs out. Lists every client; cached numbers, no Meta call.",
+                 "and the day the budget runs out. With no monthly target the budget is this month at the active "
+                 "Meta daily budgets (CBO campaign + ABO ad set budgets; budget_source says which). One short row per "
+                 "client (first 20 listed, summary counts all).",
                  {"type": "object", "properties": {"group_ids": GROUP_IDS}}, get_budget_pacing)
     reg.register("get_budgets",
                  "Live budgets from Meta. level campaign: each campaign's CBO/ABO, daily or lifetime budget, budget "
                  "remaining, spend cap and bid strategy. level adset: each ad set's budget (or its campaign's when "
                  "CBO), bid strategy and amount, optimization goal, learning phase (LEARNING / SUCCESS / FAIL = "
-                 "Learning Limited) and delivery issues. Active only unless include_paused.",
+                 "Learning Limited) and delivery issues. Every row has its own spend, impressions and leads for the "
+                 "window (default the last 7 full days), CBO ad sets included. Active only unless include_paused.",
                  {"type": "object", "properties": {
                      "level": {"type": "string", "enum": ["campaign", "adset"], "description": "Default adset"},
                      "group_ids": GROUP_IDS,
-                     "include_paused": {"type": "boolean", "description": "Also paused ones. Default false."}}},
+                     "include_paused": {"type": "boolean", "description": "Also paused ones. Default false."},
+                     **DATES}},
                  get_budgets)
     reg.register("get_ad_daily_series",
                  "Ad-level daily series from Meta for creative fatigue: per ad per day spend, leads, CPL, CTR and "
