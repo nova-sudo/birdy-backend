@@ -36,6 +36,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -313,8 +314,35 @@ def _candidate_hmac_keys():
     return keys
 
 
-def _verify_webhook_signature(headers: dict, body: str) -> None:
+# How far a signed webhook timestamp may sit from our clock. A delivery signed
+# longer ago than this is a replay of a captured request, not a Whop retry
+# (Whop signs each delivery attempt afresh).
+WEBHOOK_TOLERANCE_SECONDS = 300
+
+
+def _check_webhook_timestamp(ts: str, now: Optional[float] = None) -> int:
+    """Parse a signed webhook timestamp and refuse it outside the tolerance.
+
+    Returns the timestamp in unix seconds. Milliseconds are accepted too, in
+    case a delivery sends them.
+    """
+    try:
+        value = int(str(ts).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"webhook timestamp is not a number: {ts!r}")
+    if value > 10**12:  # milliseconds
+        value //= 1000
+    now = time.time() if now is None else now
+    if abs(now - value) > WEBHOOK_TOLERANCE_SECONDS:
+        raise ValueError(f"webhook timestamp {value} is outside the {WEBHOOK_TOLERANCE_SECONDS}s window")
+    return value
+
+
+def _verify_webhook_signature(headers: dict, body: str) -> int:
     """Verify a Whop webhook signature, raising on any mismatch.
+
+    Returns the signed timestamp (unix seconds), already checked to be within
+    ``WEBHOOK_TOLERANCE_SECONDS`` of now.
 
     Whop signs with the account webhook secret, but the framing depends on the
     delivery:
@@ -327,8 +355,10 @@ def _verify_webhook_signature(headers: dict, body: str) -> None:
 
     Whop's ``ws_...`` secret isn't the base64 vanilla Standard Webhooks assumes,
     so for the base64 header we try each plausible key derivation and accept the
-    first that matches (logging which one, so it can be pinned later). The
-    handler is idempotent, so the ±300s replay window is intentionally skipped.
+    first that matches (logging which one, so it can be pinned later).
+
+    The timestamp is checked only after the signature matches, so an unsigned
+    request never learns anything about our clock.
     """
     lower = {k.lower(): v for k, v in headers.items()}
 
@@ -344,7 +374,7 @@ def _verify_webhook_signature(headers: dict, body: str) -> None:
             if hmac.compare_digest(expected, sent_sig.strip()):
                 if name != "raw":
                     logger.info("Whop webhook verified (x-whop-signature, key=%s)", name)
-                return
+                return _check_webhook_timestamp(ts)
         raise ValueError("x-whop-signature HMAC mismatch")
 
     # ── Standard Webhooks headers: webhook-signature ──
@@ -363,7 +393,7 @@ def _verify_webhook_signature(headers: dict, body: str) -> None:
             if any(hmac.compare_digest(expected, s) for s in sent):
                 if name != "base64":
                     logger.info("Whop webhook verified (webhook-signature, key=%s)", name)
-                return
+                return _check_webhook_timestamp(msg_ts)
         raise ValueError("No matching signature found")
 
     raise ValueError("no recognized Whop signature header (x-whop-signature / webhook-signature)")
@@ -648,9 +678,10 @@ async def whop_webhook(request: Request):
     raw = await request.body()
     payload_str = raw.decode("utf-8")
 
+    event_ts: Optional[int] = None
     if WHOP_WEBHOOK_SECRET:
         try:
-            _verify_webhook_signature(dict(request.headers), payload_str)
+            event_ts = _verify_webhook_signature(dict(request.headers), payload_str)
         except Exception as e:
             present = {k.lower() for k in request.headers}
             logger.warning(
@@ -677,15 +708,59 @@ async def whop_webhook(request: Request):
 
     async with get_mongo_client() as mc:
         if event_type.startswith("membership."):
-            await _handle_membership(data, mc)
+            await _handle_membership(data, mc, event_ts)
         elif event_type in ("payment.succeeded", "payment_succeeded"):
             await _handle_payment(data, mc)
         elif event_type.startswith("payment."):
             logger.info(f"💳 Whop payment {event_type}: {data.get('id')}")
 
-    # Upserts are idempotent (rebuilt from full membership state), so Whop's
+    # Upserts are idempotent (rebuilt from full membership state), and an event
+    # older than the last one applied for its membership is ignored, so Whop's
     # at-least-once redelivery is safe to ack unconditionally.
     return {"success": True}
+
+
+# ── Event ordering ────────────────────────────────────────────────────────────
+#
+# ``subscription.webhook_ts`` maps a Whop membership id to the signed timestamp
+# of the newest event applied for it. An event for that membership signed
+# earlier is stale (a replay, or a delivery that arrived out of order) and is
+# dropped, so it cannot revive a cancelled membership or undo a newer change.
+# Ordering is per membership: a new membership's first event is never held back
+# by an older membership's later one.
+
+def _orderable(membership_id: Optional[str], event_ts: Optional[int]) -> bool:
+    """Whether this event can be ordered: it was signed, and its membership id
+    is safe to use as a Mongo field name."""
+    return (
+        event_ts is not None
+        and bool(membership_id)
+        and "." not in membership_id
+        and not membership_id.startswith("$")
+    )
+
+
+def _is_stale(sub: dict, membership_id: Optional[str], event_ts: Optional[int]) -> bool:
+    if not _orderable(membership_id, event_ts):
+        return False
+    seen = ((sub or {}).get("webhook_ts") or {}).get(membership_id)
+    return seen is not None and event_ts < seen
+
+
+def _not_stale_filter(membership_id: Optional[str], event_ts: Optional[int]) -> dict:
+    """A Mongo filter clause that matches only when this event is not older
+    than the last one applied for its membership (atomic, for update_one)."""
+    if not _orderable(membership_id, event_ts):
+        return {}
+    field = f"subscription.webhook_ts.{membership_id}"
+    return {"$or": [{field: {"$exists": False}}, {field: {"$lte": event_ts}}]}
+
+
+def _stamp(membership_id: Optional[str], event_ts: Optional[int]) -> dict:
+    """The $set entry recording this event as the newest for its membership."""
+    if not _orderable(membership_id, event_ts):
+        return {}
+    return {f"subscription.webhook_ts.{membership_id}": event_ts}
 
 
 async def _resolve_user_id(data: dict, mongo_client) -> Optional[str]:
@@ -754,7 +829,7 @@ async def _handle_payment(data: dict, mongo_client):
     await add_topup(_db(mongo_client), user_id, pack_credits, payment_id)
 
 
-async def _handle_membership(data: dict, mongo_client):
+async def _handle_membership(data: dict, mongo_client, event_ts: Optional[int] = None):
     membership_id = data.get("id")
     whop_plan_id  = (data.get("plan") or {}).get("id", "")
     status        = data.get("status", "")
@@ -766,7 +841,7 @@ async def _handle_membership(data: dict, mongo_client):
 
     # Extra-client-slot add-on membership → adjust the slot count, leave the base plan alone.
     if WHOP_PLAN_EXTRA_CLIENT and whop_plan_id == WHOP_PLAN_EXTRA_CLIENT:
-        await _handle_extra_slots(user_id, membership_id, data, status, mongo_client)
+        await _handle_extra_slots(user_id, membership_id, data, status, mongo_client, event_ts)
         return
 
     if whop_plan_id not in PLAN_METADATA:
@@ -776,10 +851,17 @@ async def _handle_membership(data: dict, mongo_client):
     meta = _plan_meta(whop_plan_id)
 
     if status not in ACTIVE_STATUSES:
-        await _deactivate(user_id, membership_id, status, mongo_client)
+        await _deactivate(user_id, membership_id, status, mongo_client, event_ts)
         return
 
     existing = await _get_sub(user_id, mongo_client) or {}
+    if _is_stale(existing, membership_id, event_ts):
+        logger.warning(
+            f"Whop webhook: ignoring stale {status} event for membership {membership_id} "
+            f"(signed {event_ts}, newest applied {existing['webhook_ts'][membership_id]})"
+        )
+        return
+
     extra_paid = existing.get("extra_clients_paid", 0) if meta["id"] in EXTRA_CLIENTS_ALLOWED_PLANS else 0
 
     sub_doc = {
@@ -800,50 +882,76 @@ async def _handle_membership(data: dict, mongo_client):
     if meta["id"] in EXTRA_CLIENTS_ALLOWED_PLANS and existing.get("whop_extra_membership_id"):
         sub_doc["whop_extra_membership_id"] = existing["whop_extra_membership_id"]
 
+    # Carry the event clock across the rewrite, for the memberships still linked.
+    keep = {membership_id, sub_doc.get("whop_extra_membership_id")}
+    webhook_ts = {mid: ts for mid, ts in (existing.get("webhook_ts") or {}).items() if mid in keep}
+    if _orderable(membership_id, event_ts):
+        webhook_ts[membership_id] = event_ts
+    if webhook_ts:
+        sub_doc["webhook_ts"] = webhook_ts
+
     await _save_sub(user_id, sub_doc, mongo_client)
     logger.info(f"✅ Whop membership {membership_id} → {user_id} ({meta['name']}, {status}, extra={extra_paid})")
 
 
-async def _handle_extra_slots(user_id: str, membership_id: str, data: dict, status: str, mongo_client):
+async def _handle_extra_slots(user_id: str, membership_id: str, data: dict, status: str, mongo_client,
+                              event_ts: Optional[int] = None):
     """A membership on the dedicated 'extra client slot' plan tracks how many
-    additional Scale slots the user has purchased."""
+    additional Scale slots the user has purchased. An event older than the
+    last one applied for this add-on is ignored."""
     users = _db(mongo_client)["users"]
+    not_stale = _not_stale_filter(membership_id, event_ts)
 
     if status in ACTIVE_STATUSES:
         try:
             qty = int(data.get("quantity") or 1)
         except (TypeError, ValueError):
             qty = 1
-        await users.update_one(
-            {"user_id": user_id},
+        result = await users.update_one(
+            {"user_id": user_id, **not_stale},
             {"$set": {
                 "subscription.extra_clients_paid":      max(qty, 0),
                 "subscription.whop_extra_membership_id": membership_id,
                 "subscription.updated_at":              datetime.now(timezone.utc),
+                **_stamp(membership_id, event_ts),
             }},
         )
+        if not_stale and not result.matched_count:
+            logger.warning(
+                f"Whop webhook: extra-slot membership {membership_id} not applied for {user_id} "
+                f"(stale {status} event, or no account row)"
+            )
+            return
         logger.info(f"✅ Whop extra-slot membership {membership_id} → {user_id} (qty={qty})")
     else:
-        await users.update_one(
-            {"user_id": user_id, "subscription.whop_extra_membership_id": membership_id},
+        result = await users.update_one(
+            {"user_id": user_id, "subscription.whop_extra_membership_id": membership_id, **not_stale},
             {"$set": {
                 "subscription.extra_clients_paid": 0,
                 "subscription.updated_at":         datetime.now(timezone.utc),
+                **_stamp(membership_id, event_ts),
             }},
         )
-        logger.info(f"❌ Whop extra-slot membership {membership_id} ended for {user_id}")
+        if result.matched_count:
+            logger.info(f"❌ Whop extra-slot membership {membership_id} ended for {user_id}")
 
 
-async def _deactivate(user_id: str, membership_id: str, status: str, mongo_client):
+async def _deactivate(user_id: str, membership_id: str, status: str, mongo_client,
+                      event_ts: Optional[int] = None):
     """Mark the stored subscription inactive — but only if it is the membership
     that actually ended (a stale event for an old membership must not wipe a
-    newer, active one)."""
+    newer, active one), and only if no newer event for it has been applied."""
     result = await _db(mongo_client)["users"].update_one(
-        {"user_id": user_id, "subscription.whop_membership_id": membership_id},
+        {
+            "user_id": user_id,
+            "subscription.whop_membership_id": membership_id,
+            **_not_stale_filter(membership_id, event_ts),
+        },
         {"$set": {
             "subscription.status":               status or "canceled",
             "subscription.cancel_at_period_end": False,
             "subscription.updated_at":           datetime.now(timezone.utc),
+            **_stamp(membership_id, event_ts),
         }},
     )
     if result.matched_count:
