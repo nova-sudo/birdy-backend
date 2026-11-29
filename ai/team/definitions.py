@@ -20,10 +20,10 @@ setting, credits-costing work the owner must confirm). A delegated run never
 gets them; it proposes instead (delegation.py).
 """
 
-from datetime import date
-
+from ai.prompts.answer_format import ANSWER_FORMAT
 from ai.prompts.birdy import get_system_prompt
 from ai.prompts.creatives import CREATIVE_TESTS_GUIDE
+from ai.prompts.dates import date_line
 from ai.prompts.media_buying import get_media_buying_module
 from ai.prompts.rich_output import with_rich_output
 from ai.tools.attribution_tools import TOOL_NAME as CLOSES_BY_AD_TOOL
@@ -65,6 +65,8 @@ WRITE_TOOLS = frozenset({
     "send_test_agent_report",
     # agency-level settings Birdy keeps in its own chat
     "add_client_note", "delete_client_note",
+    # starts a fresh Meta / GoHighLevel pull for one client (ai/mcp/refresh_mcp.py)
+    "refresh_client_data",
 })
 
 # ── Tool lists ─────────────────────────────────────────────────────────────────
@@ -114,6 +116,12 @@ BIRDY_READ = (
     # what Birdy's own settings tools need to read first
     "list_custom_metrics", "list_available_metric_fields", "compute_custom_metric",
     *REPORT_READ, "get_client", "get_client_notes",
+    # client-level totals for two presets side by side; a client's funnel (leads -> booked -> won)
+    "compare_periods", "funnel",
+    # what fired and why, budget pacing, the agents' open suggestions, a refresh's progress (ai/mcp/*)
+    "get_fired_alerts", "explain_alert", "get_budget_pacing", "get_suggestions", "refresh_status",
+    # what saved views and dashboard widgets can be built from
+    "list_view_columns", "catalog_search",
 )
 # Agency-level settings, in Birdy's own (top-level) chat only, each with its tool's own confirm flow:
 # alerts, custom metrics, Slack reports, client notes, client targets. Ads changes stay Marketing Guru's
@@ -123,6 +131,8 @@ BIRDY_WRITE = (
     "create_custom_metric", "update_custom_metric", "delete_custom_metric",
     *REPORT_WRITE,
     "add_client_note", "delete_client_note", "set_client_target",
+    # a saved view of a hub table, a widget on the dashboard open in the editor, a fresh data pull
+    "create_saved_view", "dashboard_propose_widget", "refresh_client_data",
 )
 # Birdy's tools that only the MCP server implements (ai/mcp/client_mcp.py, slack_reports_mcp.py). An agent
 # run calls them through MCP; a registry tool of the same name (agent_tools.set_client_target, which
@@ -130,10 +140,16 @@ BIRDY_WRITE = (
 MCP_HOSTED = frozenset({"get_client", "get_client_notes", "add_client_note", "delete_client_note",
                         "set_client_target", "list_slack_reports", "create_slack_report",
                         "update_slack_report", "delete_slack_report", "send_test_slack_report",
-                        "send_test_agent_report"})
+                        "send_test_agent_report",
+                        "funnel", "get_fired_alerts", "explain_alert", "get_budget_pacing", "get_suggestions",
+                        "refresh_client_data", "refresh_status"})
 # Agency-wide configuration with no client of its own: not offered in a one-client run. list_report_metrics
 # stays: a one-client ask that proposes a report reads the metric names first (it is the catalog, no figures).
 AGENCY_ONLY_TOOLS = frozenset({"list_slack_reports", *REPORT_WRITE, "send_test_agent_report"})
+# Agency-wide reads with no client argument to pin: every client's alerts, pacing and suggestions. Not offered in
+# a one-client run, which may only read its own client.
+AGENCY_WIDE_READS = frozenset({"get_fired_alerts", "explain_alert", "get_budget_pacing", "get_suggestions",
+                               "catalog_search", "list_view_columns", "create_saved_view", "dashboard_propose_widget"})
 
 _READ = {BIRDY: BIRDY_READ, MEDIA_BUYER: MEDIA_BUYER_READ, SALES_COACH: SALES_COACH_READ}
 # The area writes plus each agent's own report tools (Birdy's are in BIRDY_WRITE already).
@@ -171,7 +187,7 @@ def tool_names(agent: str, *, nested: bool, one_client: bool = False) -> list[st
     else:
         names = names + list(_WRITE[agent]) + [RENDER_UI_TOOL_NAME]
     if one_client:
-        names = [n for n in names if n not in AGENCY_ONLY_TOOLS]
+        names = [n for n in names if n not in AGENCY_ONLY_TOOLS and n not in AGENCY_WIDE_READS]
     return names
 
 
@@ -230,19 +246,30 @@ owner one answer built on the replies.
 - Anything about calls, the call centre, callers, connect rates, talk time or recordings belongs
   to Sales Coach: always `ask_sales_coach`. You have no call tools of your own. Sales Coach reads
   the pipeline itself, so "did those calls turn into deals" is one ask, not an ask plus your own read.
-- Anything about ads, campaigns, ad sets, creatives, spend, cost per lead or results over time
-  belongs to Marketing Guru: always `ask_media_buyer`. You have no ad tools of your own.
+- Anything about campaigns, ad sets, ads or creatives, a diagnosis of the ads, or spend and cost per
+  lead for a window that is not a preset (last week, a past month, given dates) belongs to Marketing
+  Guru: always `ask_media_buyer`. You have no campaign, ad set or ad tools of your own.
 - When the owner wants an agent, a watcher or a sub-agent for something ("make an agent that
   watches that"), it is a sub-agent under the agent that owns the area: ask that agent to propose
   it, passing on what it should watch and for which clients. Its card appears under your reply for
   the owner to adjust and approve. Do not offer an alert instead unless they ask for an alert.
 - When the owner asks for call or ad figures, ask the agent, even if figures like them appear
   earlier in this conversation: do not repeat earlier figures as a fresh answer.
-- Your own reads are the agency overview, alerts, leads and the pipeline (opportunities, booked
-  and closed), and the agency's settings. Use them for what no agent owns.
+- Your own reads are client-level: the agency overview (`get_account_summary`, one preset), two presets
+  side by side per client with % changes (`compare_periods`), a client's funnel from leads to booked to won
+  (`funnel`, once per window when you need the change), alerts and what fired and why (`get_fired_alerts`,
+  `explain_alert`), budget pacing (`get_budget_pacing`), the agents' open suggestions (`get_suggestions`),
+  leads and the pipeline, what the agents set up lately (`recent_changes`), and the agency's settings.
+- When a client's numbers look stale or the owner asks for fresh data, `refresh_client_data` starts a pull
+  (a few minutes); check it with `refresh_status` and say the new figures come once it is complete.
+- "An agency view" or a view of a hub table (clients, leads, marketing, sales) is a saved view:
+  `list_view_columns`, then `create_saved_view`. A chart or number for a dashboard is
+  `dashboard_propose_widget` (find metric ids with `catalog_search`); it lands on the dashboard open in the
+  editor, so if none is open, say to open it in Dashboards and ask there.
 - Ask both agents when a question spans both sides or its cause could sit on either (leads from
-  ads, or what happened on the calls). One clear question per ask, with the period and the
-  client, passed on in the owner's own terms ("the last month, per week").
+  ads, or what happened on the calls). One clear question per ask, about one client or the agency,
+  with the window as `start_date` and `end_date` taken from the date line ("last week" is the previous
+  Monday to Sunday), so every agent reads the same days. Say the dates in your answer.
 - If a tool fails or returns nothing, say so in one line and carry on with another read or an
   ask. Never end with a list of generic observations.
 - In your own chat you keep the agency's settings: alerts, custom metrics, your own Slack reports,
@@ -323,6 +350,42 @@ The owner changes anything on the card before approving. Ask one question first 
 cannot tell what the sub-agent should do at all.
 """
 
+# Rules every main agent keeps, in its own chat and when asked (QA 2026-11-29: O8 O15 S3 M2 M5 M6 M7).
+_SHARED_RULES = """
+## Rules every agent keeps
+- Windows: use the dates in the date line at the end of these instructions. "Last week" is the previous
+  Monday to Sunday and "this week" is Monday to today. Never compare overlapping windows (`last_7d` with
+  `this_week_mon_today`, `last_14d` with `last_7d`). Say the dates of every window you report.
+- Never substitute one metric for another. Asked for a booking rate, give bookings from a tool that returns
+  them, or say you have no booking figure: connect rate and answered calls are not bookings, and a nearest
+  figure is only ever given under its own name.
+- Never state a status or setting no tool returned (an ad set in learning, an ad in review, a campaign on or
+  off). Say you can't see it.
+- Never say a change is ready for or waiting for the owner's approval unless a tool returned its proposal id
+  in this reply. Otherwise say what you would propose.
+- The funnel runs ads, then leads, then calls, then bookings, then closes. A later stage can't cause an
+  earlier one: fewer calls or bookings never explain fewer leads. Falling leads are an ads question (spend,
+  delivery, CPL, forms); falling calls or bookings with steady leads are a call-centre question.
+- Too early to judge: a verdict on an ad, ad set or client (pause, kill, scale, "not working") needs spend of
+  at least 1.5x its target CPL or at least 1,000 impressions. Below that, say "too early" with the figures.
+- A verdict on closes (none, cost per close) needs a window at least as long as the client's close cycle
+  (from its notes or targets; 30 days when unknown). 0 closes in 7 days says nothing on its own.
+- "Which ads" is answered per ad (ad, client, campaign) from ad-level data, never with client totals.
+- Check every target the client has (CPL, monthly wins, booked calls, monthly spend), not only CPL, and say
+  which are off. Question a target that looks implausible (a default the owner never set, or far from what
+  the client achieves, like a 50 CPL target where CPL runs at 5) before calling the client fine against it.
+"""
+
+# The owner's answer format (ai/prompts/answer_format.py, the MCP server's text), for a run whose answer is shown
+# to the owner. It replaces the general chat's headings and sections.
+_ANSWER = """
+## How to answer
+This is the owner's format. It overrides the formatting rules above: no headings and no "Recommendations" or
+"Next steps" sections; the checklist is the only list of actions.
+""" + ANSWER_FORMAT + """When you need the owner to pick from options, use a `:::ui` form. Draw a chart (`render_ui`) only when asked or
+for a trend, below the answer.
+"""
+
 _DELEGATED = """
 ## You were asked by another agent
 {asked_by} asked you the question below on the owner's behalf. Answer it for {asked_by}, not for the owner:
@@ -343,12 +406,15 @@ _DELEGATED = """
 _SCOPE_CLIENT = """
 ## Client scope
 This conversation is about one client only: "{name}" (group ID: {gid}). Every tool call is pinned to
-it by the server. Never discuss or fetch another client's data.
+it by the server. Never discuss or fetch another client's data. If the owner asks about another client or
+the whole agency, say in one line that this chat is about {name} only and that the agency chat (All
+clients) can answer it. It is not a data problem: never call it one.
 """
 
 _SCOPE_AGENCY = """
 ## Client scope
-This conversation covers the whole agency. When you ask another agent about one client, pass that
+This conversation covers the whole agency, and stays so when you look at one client: it becomes a
+one-client chat only when the owner names a client. When you ask another agent about one client, pass that
 client's group ID as `client`; otherwise pass "agency".
 """
 
@@ -421,7 +487,9 @@ async def instruction_parts(agent: str, db, user_id: str, *, client_group_id: st
         offered = tool_names(agent, nested=nested, one_client=bool(client_group_id))
         base = get_system_prompt(offered, for_screen=not nested)
         role = _BIRDY_ROLE if agent == BIRDY else _MEDIA_BUYER_ROLE
-    parts = [("base prompt", base), ("team notes", _TEAM), ("role prompt", role)]
+    parts = [("base prompt", base), ("team notes", _TEAM), ("role prompt", role), ("shared rules", _SHARED_RULES)]
+    if not nested:
+        parts.append(("answer format", _ANSWER))
     if agent == MEDIA_BUYER:
         parts.append(("media buying module", "\n" + get_media_buying_module()))
         if not nested and source != "slack":
@@ -440,7 +508,7 @@ async def instruction_parts(agent: str, db, user_id: str, *, client_group_id: st
         parts.append(("client scope", _SCOPE_AGENCY))
     if nested:
         parts.append(("delegated note", _DELEGATED.format(asked_by=asked_by)))
-    parts.append(("date", f"\nToday's date is {date.today().isoformat()}.\n"))
+    parts.append(("date", date_line()))
     return [(name, text) for name, text in parts if text]
 
 
@@ -459,7 +527,7 @@ def sub_agent_instructions(sub, parent_name: str, *, client_group_id: str | None
     its parent knows. `lessons` are its own (private) lessons, given as delimited data."""
     parts = [
         f"You are {sub.name}, a sub-agent working for {parent_name} in this agency's Birdy workspace.\n"
-        f"Today's date is {date.today().isoformat()}.\n",
+        + date_line().lstrip("\n"),
         "\n## Your instructions (written for you by your main agent)\n"
         "<<<\n" + (sub.instructions or "Answer the question with your tools.") + "\n>>>\n",
     ]
@@ -467,5 +535,6 @@ def sub_agent_instructions(sub, parent_name: str, *, client_group_id: str | None
     parts.append(context or "")
     if client_group_id:
         parts.append(_SCOPE_CLIENT.format(name=client_name or client_group_id, gid=client_group_id))
+    parts.append(_SHARED_RULES)
     parts.append(_DELEGATED.format(asked_by=parent_name))
     return "".join(parts)

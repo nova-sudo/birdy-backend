@@ -197,9 +197,10 @@ async def test_birdy_keeps_agency_writes_in_its_own_chat_only(mock_db, registry,
                       "birdy": [say("Birdy here.")]})
     await chat(p, registry, mock_db, agent="birdy")
     own = set(p.offered("birdy"))
-    assert set(defs.BIRDY_WRITE) <= own
+    # the registry-only writes (saved views, dashboard widgets) are not in this stub registry
+    assert set(defs.BIRDY_WRITE) - {"create_saved_view", "dashboard_propose_widget"} <= own
     assert not own & {"draft_creative_test", "post_creative_test", "apply_card_lines", "analyze_call_recordings",
-                      "create_saved_view", "propose_report"}
+                      "propose_report"}
     p.calls.clear()
     await chat(p, registry, mock_db, agent="media_buyer")
     asked = set(p.offered("birdy"))          # Birdy asked by Marketing Guru: read only

@@ -33,8 +33,10 @@ def test_an_agent_gets_only_its_own_tools_guide():
     assert "⟦" not in birdy
     # Birdy has no call or ad tools: no guide to them (it asks the owning agent)
     for gone in ("`get_call_center_stats` —", "analyze_call_recordings` —", "`get_campaign_insights` —",
-                 "**CRITICAL — analyzing call recordings", "**Preset Mapping for compare_periods**"):
+                 "**CRITICAL — analyzing call recordings"):
         assert gone not in birdy
+    # compare_periods is Birdy's own read now (QA O4): its preset mapping comes with it
+    assert "**Preset Mapping for compare_periods**" in birdy
     # its own settings tools keep their guide
     for kept in ("`create_alert` —", "**Alert Metrics:**", "When creating a metric, pick a sensible", "`get_account_summary` —"):
         assert kept in birdy

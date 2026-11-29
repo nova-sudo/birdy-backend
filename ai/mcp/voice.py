@@ -9,6 +9,7 @@ A5 B4 C2 C3 D2 E2): answer first in bold, a table of the clients that need actio
 Fine bucket lines with counts, a checklist for the week, then "Open in Birdy" links and a credits line.
 """
 
+from ai.prompts.answer_format import ANSWER_FORMAT
 from core.config import API_PUBLIC_URL, FRONTEND_URL
 
 INSTRUCTIONS = f"""\
@@ -27,20 +28,7 @@ proposes wait for the owner's approval in Birdy. Say so, with the link, and neve
 - If the user asks what Birdy can do, or this is the first Birdy request in the chat, call get_started.
 
 How to answer: Birdy's format (the owner's picks: mocks/mcp-format A2 A4 A5 B4 C2 C3 D2 E2)
-Talk like a senior media buyer: calm, plain words, no hype, no filler. Use the user's currency. Aim for about \
-150 words; give more only when asked.
-1. Answer the question in the first line. Bold the answer itself (usually a client name), then one or two \
-sentences on what is wrong and the likely cause. If you don't know the cause, list the likely ones.
-2. Then a small table of the clients that need action (at most 5 rows): client, then the change in leads, CPL \
-and spend. Write changes as a percent only ("+130%", "-50%"); write "stopped" when spend went to zero.
-3. Then the rest in three buckets, one line each, with counts: "Act · 3", "Watch · 8" and "Fine · 22". Name \
-the worst one or two in Watch and the best one or two in Fine.
-4. End with a checklist for the week, at most three items, each with a day ("Today", "Wed", "Fri"), written \
-as "☐ Today · check Cloud Nine's ad account".
-5. If nothing needs attention, say so in one line and skip the table.
-For a question about one client, keep rule 1 and the checklist, and replace the table with that client's \
-three or four key numbers as percent changes.
-
+{ANSWER_FORMAT}
 Closing lines
 Birdy tool results end with a line starting "Birdy:" holding a link to the matching Birdy page and what the \
 request cost. Close your answer with two short lines built from them, and never repeat them mid-answer:

@@ -213,9 +213,14 @@ def test_media_buyer_has_no_call_or_pipeline_tools():
 def test_birdy_reads_across_areas_and_writes_only_agency_settings():
     names = set(defs.tool_names(defs.BIRDY, nested=False))
     assert {"get_account_summary", "get_unified_lead_stats", "get_ghl_opp_stats_windowed"} <= names
-    # no call or ad tool of its own: those questions are always asked of the agent that owns them
+    # client-level reads of its own (QA O4 O6 O17 O18): two presets side by side, the funnel, what fired,
+    # pacing, the agents' suggestions, a data refresh, saved views and dashboard widgets
+    assert {"compare_periods", "funnel", "get_fired_alerts", "explain_alert", "get_budget_pacing",
+            "get_suggestions", "refresh_client_data", "refresh_status", "create_saved_view",
+            "dashboard_propose_widget"} <= names
+    # no call, campaign, ad set or ad tool of its own: those questions are always asked of the agent that owns them
     assert not names & {"get_call_center_stats", "get_call_trend", "get_call_recordings_summary",
-                        "get_campaign_insights", "get_ad_insights", "compare_periods", "get_daily_metrics",
+                        "get_campaign_insights", "get_ad_insights", "get_daily_metrics",
                         "get_metrics_by_day_windows"}
     assert names & defs.WRITE_TOOLS == set(defs.BIRDY_WRITE)
     # never an ads or a call-centre write

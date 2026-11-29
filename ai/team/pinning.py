@@ -19,7 +19,7 @@ or filters everything else.
   get_creative_test    refused unless the test has an ad for this client; other clients' ads removed
   list_lessons         this client's lessons and the agency-wide ones, never another client's
 
-Client-named tools (Birdy's client note and target tools) take the client's id instead:
+Client-named tools (Birdy's client note, target, funnel and refresh tools) take the client's id instead:
 CLIENT_ARG_TOOLS have their `client` argument overwritten, the same way group ids are.
 
 Birdy's alert writes in a one-client run (`guard_write`): a new alert targets only this client, and
@@ -33,7 +33,7 @@ PINNED_TOOLS = frozenset({"get_alerts", "find_ads", "list_ad_accounts", "list_ad
 
 # Tools whose `client` argument names the client (an id or a name): pinned to the run's client id.
 CLIENT_ARG_TOOLS = frozenset({"get_client", "get_client_notes", "add_client_note", "delete_client_note",
-                              "set_client_target"})
+                              "set_client_target", "funnel", "refresh_client_data", "refresh_status"})
 
 
 def _dump(value) -> str:
