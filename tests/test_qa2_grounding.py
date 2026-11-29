@@ -167,3 +167,14 @@ def test_paid_analysis_needs_the_form_the_agent_really_put_up():
     assert count is None and why == "typed_not_accepted"
     assert "confirm button" in user_turn.refusal("analyze_call_recordings", why, "credits")["message"]
     user_turn.set_message(None)
+
+
+# ── A7: one minimum-data rule for ads ────────────────────────────────────────
+
+def test_one_minimum_data_rule_for_ads():
+    from ai.tools.buyer_tools import ad_signal
+    # 367 impressions but enough spend: too early now (it was judged on spend alone)
+    assert ad_signal({"spend": 40, "leads": 0, "cpl": None, "impressions": 367}, 5, None, 7) == "too_early"
+    assert ad_signal({"spend": 3, "leads": 0, "cpl": None, "impressions": 884}, 5, None, 7) == "too_early"
+    assert ad_signal({"spend": 40, "leads": 0, "cpl": None, "impressions": 1500}, 5, None, 7) == "kill_candidate"
+    assert ad_signal({"spend": 40, "leads": 0, "cpl": None, "impressions": 1500}, 5, None, 2) == "too_early"

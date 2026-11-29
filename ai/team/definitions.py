@@ -488,8 +488,9 @@ _SHARED_RULES = """
 - The funnel runs ads, then leads, then calls, then bookings, then closes. A later stage can't cause an
   earlier one: fewer calls or bookings never explain fewer leads. Falling leads are an ads question (spend,
   delivery, CPL, forms); falling calls or bookings with steady leads are a call-centre question.
-- Too early to judge: a verdict on an ad, ad set or client (pause, kill, scale, "not working") needs spend of
-  at least 1.5x its target CPL or at least 1,000 impressions. Below that, say "too early" with the figures.
+- Too early to judge: a verdict on an ad, ad set or client (pause, kill, scale, "not working") needs at least
+  1,000 impressions AND spend of at least 1.5x its target CPL AND 3 days. Below that, say "too early" with the
+  figures. For ads, `get_ad_changes` applies this rule: copy its `signal` and `bucket_lists`, never re-judge.
 - A verdict on closes (none, cost per close) needs a window at least as long as the client's close cycle
   (from its notes or targets; 30 days when unknown). 0 closes in 7 days says nothing on its own.
 - "Which ads" is answered per ad (ad, client, campaign) from ad-level data, never with client totals.

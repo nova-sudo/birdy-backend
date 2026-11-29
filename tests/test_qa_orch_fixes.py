@@ -43,7 +43,7 @@ async def test_every_main_agent_gets_the_format_and_the_shared_rules(mock_db):
         own = await defs.build_instructions(agent, mock_db, U, client_group_id=None, client_name=None, asked_by=None)
         assert ANSWER_FORMAT in own, agent
         for rule in ("Never substitute one metric for another", "A later stage can't cause an",
-                     "at least 1.5x its target CPL or at least 1,000 impressions", "Never state a status",
+                     "1,000 impressions AND spend of at least 1.5x its target CPL", "Never state a status",
                      "unless a tool returned its proposal id", "at least as long as the client's close cycle",
                      "Check every target the client has", '"Which ads" is answered per ad'):
             assert rule in own, (agent, rule)

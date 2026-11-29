@@ -367,15 +367,27 @@ async def get_ad_daily_series(db, user_id, mongo_client=None, group_ids=None, st
 
 MIN_IMPRESSIONS_TO_JUDGE = 1000
 MIN_TARGET_MULTIPLE = 1.5     # spend of 1.5x the target CPL is enough to judge (the shared "too early" rule)
+MIN_DAYS_TO_JUDGE = 3         # and a window of at least 3 days (QA2 A7: one rule, all three must hold)
+BUCKET_LIST_MAX = 15          # names per bucket list; `more` counts the rest, so a list always matches its count
 KILL_CPL_MULTIPLE = 1.25      # CPL this far over target: a kill candidate
 SCALE_CPL_RISE_PCT = 20       # CPL at or under target and not rising faster than this: a scale candidate
 AD_CHANGE_SIGNALS = ("kill_candidate", "scale_candidate", "hold", "too_early", "no_target")
 
 
-def ad_signal(now: dict, target, change: dict | None) -> str:
+def enough_data(now: dict, target, days: int | None = None) -> bool:
+    """The one minimum-data rule (QA2 A7): at least 1,000 impressions AND, when the client has a CPL target,
+    spend of 1.5x it AND a window of 3 days or more. An ad with 367 impressions was judged on spend alone while
+    one with 884 was "too early"; now neither is."""
+    if now["impressions"] < MIN_IMPRESSIONS_TO_JUDGE:
+        return False
+    if target is not None and now["spend"] < MIN_TARGET_MULTIPLE * target:
+        return False
+    return days is None or days >= MIN_DAYS_TO_JUDGE
+
+
+def ad_signal(now: dict, target, change: dict | None, days: int | None = None) -> str:
     """The minimum-data verdict first, then kill / scale / hold against the client's CPL target."""
-    enough_spend = target is not None and now["spend"] >= MIN_TARGET_MULTIPLE * target
-    if not enough_spend and now["impressions"] < MIN_IMPRESSIONS_TO_JUDGE:
+    if not enough_data(now, target, days):
         return "too_early"
     if not now["leads"]:
         return "kill_candidate"
@@ -445,6 +457,7 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
     targets = {t["client_group_id"]: t.get("target") for t in await cpl_targets.targets_for(db, user_id, group_ids)}
 
     zero = pw.totals({})
+    days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
     rows, stopped = [], 0
     for key, r in now_rows.items():
         now = pw.totals(r)
@@ -460,12 +473,19 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
                      "status": r.get("status"),
                      "now": {k: now[k] for k in ("spend", "leads", "cpl", "impressions")},
                      "before": {k: before[k] for k in ("spend", "leads", "cpl")} if before else None,
-                     "change": ch, "target_cpl": target, "signal": ad_signal(now, target, ch)})
+                     "change": ch, "target_cpl": target, "signal": ad_signal(now, target, ch, days)})
     for key, r in before_rows.items():
         if pw.totals(r)["spend"] > 0 and pw.totals(now_rows.get(key) or {})["spend"] <= 0:
             stopped += 1
     rows.sort(key=lambda x: -x["now"]["spend"])
     counts = {s: sum(1 for x in rows if x["signal"] == s) for s in AD_CHANGE_SIGNALS}
+    # Every bucket's ads, named, so the lists the answer copies always match the counts (QA2 A7).
+    bucket_lists = {}
+    for s, label in _BUCKET_LABELS:
+        names = [f"{x['ad']} · {x['client']}" for x in rows if x["signal"] == s]
+        if names:
+            bucket_lists[label] = {"count": len(names), "ads": names[:BUCKET_LIST_MAX],
+                                   **({"more": len(names) - BUCKET_LIST_MAX} if len(names) > BUCKET_LIST_MAX else {})}
     shown = rows[:limit]
     single = len({x["client_group_id"] for x in rows}) == 1
     for x in shown:
@@ -477,19 +497,22 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
         "table": _ad_table(rows),
         "buckets": {label: counts[s] for s, label in _BUCKET_LABELS if counts[s]},
         "bucket_line": _bucket_line(counts),
+        "bucket_lists": bucket_lists,
         "ads": shown, "ads_with_spend": len(rows), "shown": len(shown), "sorted_by": "spend",
         "counts": {k: v for k, v in counts.items() if v}, "stopped_since_previous": stopped,
-        "kill_candidates": [f"{x['ad']} · {x['client']}" for x in rows if x["signal"] == "kill_candidate"][:8],
-        "scale_candidates": [f"{x['ad']} · {x['client']}" for x in rows if x["signal"] == "scale_candidate"][:8],
+        "kill_candidates": (bucket_lists.get("Kill") or {}).get("ads", []),
+        "scale_candidates": (bucket_lists.get("Scale") or {}).get("ads", []),
         "basis": (f"Each ad's window against the same number of days just before (previous_window). change pcts "
-                  "are null when the earlier figure was 0; new = no spend before. signal: too_early = spend under "
-                  f"{MIN_TARGET_MULTIPLE:g}x the client's target CPL and under {MIN_IMPRESSIONS_TO_JUDGE:,} "
-                  f"impressions (no verdict yet); kill_candidate = no leads, or CPL over {KILL_CPL_MULTIPLE:g}x "
+                  "are null when the earlier figure was 0; new = no spend before. signal: too_early = under "
+                  f"{MIN_IMPRESSIONS_TO_JUDGE:,} impressions, or spend under {MIN_TARGET_MULTIPLE:g}x the client's "
+                  f"target CPL, or a window under {MIN_DAYS_TO_JUDGE} days (no verdict yet: never a pause or kill "
+                  "candidate); kill_candidate = no leads, or CPL over {KILL_CPL_MULTIPLE:g}x "
                   "target; scale_candidate = CPL at or under target and not rising more than "
                   f"{SCALE_CPL_RISE_PCT}%; hold = in between; no_target = no CPL target or band to judge against. "
                   "target_cpl is the client's own target, else the top of its derived band (get_cpl_targets). "
                   "Counts cover every ad with spend in the window. `table` is the answer's table (one row per ad, "
-                  "kill then scale) and `bucket_line` its bucket line, word for word; quote only these figures."),
+                  "kill then scale), `bucket_line` its bucket line, word for word, and `bucket_lists` the ads in "
+                  "each bucket: put an ad only under the bucket it is listed in; quote only these figures."),
     }
     if errors or before_errors:
         out["errors"] = [*errors, *before_errors][:5]
