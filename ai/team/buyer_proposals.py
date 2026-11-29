@@ -122,6 +122,23 @@ async def _stock_agent(db, user_id) -> dict | None:
     return await db[AGENTS].find_one({"user_id": user_id, "type": TYPE_STOCK})
 
 
+# QA2 A8: budget and bid changes need the Budgets permission, which can't be switched on in Birdy yet. The card
+# still goes up (the exact change, for the owner to make in Ads Manager), but says honestly that approving it
+# changes nothing on Meta: the app shows `blocked_reason.message` in place of "Marketing Guru makes the change".
+BUDGETS_LOCKED = "budgets_locked"
+LOCKED_CARD = ("Budget changes are locked for Marketing Guru, so approving this won't change anything on Meta. "
+               "To make this change now, do it yourself in Ads Manager.")
+LOCKED_NOTE = ("Budget changes are locked for Marketing Guru (the Budgets permission is off and can't be switched on "
+               "in Birdy yet), so approving this card won't change Meta. Say that in this reply, first, and give "
+               "the exact change for the owner to make in Ads Manager.")
+
+
+async def budgets_locked(db, user_id) -> bool:
+    from ai.agents.defaults import DEFAULT_PERMISSIONS
+    agent = await _stock_agent(db, user_id) or {}
+    return not {**DEFAULT_PERMISSIONS, **(agent.get("permissions") or {})}.get("budgets")
+
+
 async def _cap(db, user_id) -> float | None:
     from ai.agents.defaults import DEFAULT_GUARDRAILS
     agent = await _stock_agent(db, user_id) or {}
@@ -129,10 +146,20 @@ async def _cap(db, user_id) -> float | None:
     return float(cap) if cap is not None else None
 
 
+def _wrong_kind(message: str) -> bool:
+    return "nonexisting field" in str(message or "").lower()
+
+
 async def _read(token, object_id, level, group) -> tuple[dict | None, str | None]:
     try:
         obj = await mb.read_object(token, object_id, level)
     except mb.MetaError as e:
+        if _wrong_kind(e.message):
+            # Meta's "(#100) Tried accessing nonexisting field (daily_budget)" means the id is not a {level}: an ad
+            # id passed as an ad set read like "the ad set lacks a daily budget" (QA2 A8).
+            what = "an ad set" if level == "adset" else "a campaign"
+            return None, (f"{object_id} is not {what} id (it is the id of another kind of object, such as an ad). "
+                          f"Use list_adsets or get_budgets for {what}'s id.")
         return None, e.message
     if not _same_account(obj, group) or not _in_scope(obj, group, level):
         return None, f"That {level} is not one of {group.get('name')}'s."
@@ -155,19 +182,24 @@ def _cbo_refusal(obj: dict, level: str, cur) -> str | None:
     return None
 
 
-def _store(frame, *, title: str, detail: str, change: dict, group: dict) -> str:
+def _store(frame, *, title: str, detail: str, change: dict, group: dict, locked: bool = False) -> str:
     pid = "p_" + uuid.uuid4().hex[:12]
     payload = {"proposal_id": pid, "change": change, "client_group_id": group["id"],
                "ad_account_id": group["act"], "apply_with": f"apply_meta_change(proposal_id='{pid}')"}
-    frame.turn.proposals.append({
+    proposal = {
         "id": pid, "agent": defs.MEDIA_BUYER, "title": rt.clip(title, 120), "detail": rt.clip(detail, 1000),
         "kind": KIND, "payload": payload, "status": "pending",
         "proposed_by": frame.agent, "client_group_id": group["id"],
-    })
+    }
+    if locked:
+        proposal["blocked_reason"] = {"code": BUDGETS_LOCKED, "message": LOCKED_CARD}
+        proposal["detail"] = rt.clip(f"{LOCKED_CARD}\n{detail}", 1000)
+    frame.turn.proposals.append(proposal)
     frame.turn.changed()
-    return _result(True, proposed=True, id=pid,
-                   note=("Saved as a proposal with an approval card under your answer. Nothing has changed on Meta. "
-                         "Say it is waiting for the owner's approval, and mention its id."))
+    note = ("Saved as a proposal with an approval card under your answer. Nothing has changed on Meta. "
+            "Say it is waiting for the owner's approval, and mention its id.")
+    return _result(True, proposed=True, id=pid, **({"budgets_locked": True, "note": LOCKED_NOTE + " " + note}
+                                                   if locked else {"note": note}))
 
 
 async def handle(name: str, args: dict, frame, ctx: dict) -> str:
@@ -190,7 +222,7 @@ async def handle(name: str, args: dict, frame, ctx: dict) -> str:
         if name == SHIFT:
             return await _shift(frame, db, user_id, token, group, cur, args, why)
         if name == BID:
-            return await _bid(frame, token, group, cur, args, why)
+            return await _bid(frame, token, group, cur, args, why, locked=await budgets_locked(db, user_id))
         if name == DUPLICATE:
             return await _duplicate(frame, token, group, args, why)
     except (TypeError, ValueError) as e:
@@ -232,7 +264,8 @@ async def _budget(frame, db, user_id, token, group, cur, args, why) -> str:
     title = f"{'Raise' if after > before else 'Lower'} {kind} budget of '{obj.get('name')}' to {_money(after, cur)}"
     detail = (f"{group.get('name')} · {change['budget_level']} {level} · {kind} budget {_money(before, cur)} → "
               f"{_money(after, cur)} ({pct:+.0f}%).\n{why}")
-    return _store(frame, title=title, detail=detail, change=change, group=group)
+    return _store(frame, title=title, detail=detail, change=change, group=group,
+                  locked=await budgets_locked(db, user_id))
 
 
 async def _shift(frame, db, user_id, token, group, cur, args, why) -> str:
@@ -272,10 +305,11 @@ async def _shift(frame, db, user_id, token, group, cur, args, why) -> str:
     title = f"Move {_money(amount, cur)}/day from '{src.get('name')}' to '{dst.get('name')}'"
     detail = (f"{group.get('name')} · daily budgets: '{src.get('name')}' {_money(s_before, cur)} → {_money(s_after, cur)}; "
               f"'{dst.get('name')}' {_money(d_before, cur)} → {_money(d_after, cur)}. Total unchanged.\n{why}")
-    return _store(frame, title=title, detail=detail, change=change, group=group)
+    return _store(frame, title=title, detail=detail, change=change, group=group,
+                  locked=await budgets_locked(db, user_id))
 
 
-async def _bid(frame, token, group, cur, args, why) -> str:
+async def _bid(frame, token, group, cur, args, why, locked: bool = False) -> str:
     level, strategy = args.get("level"), args.get("bid_strategy")
     if level not in ("campaign", "adset"):
         return _result(False, error="level must be campaign or adset")
@@ -300,17 +334,37 @@ async def _bid(frame, token, group, cur, args, why) -> str:
     title = f"Bid strategy of '{obj.get('name')}' to {label}"
     detail = (f"{group.get('name')} · {level} · {before['bid_strategy'] or 'unknown'} → {strategy}"
               + (f" ({_money(amount, cur)})" if amount else "") + f"\n{why}")
-    return _store(frame, title=title, detail=detail, change=change, group=group)
+    return _store(frame, title=title, detail=detail, change=change, group=group, locked=locked)
+
+
+async def _adset_of_ad(token, object_id: str) -> str | None:
+    """The ad set an ad belongs to, when `object_id` is an ad's id; None otherwise."""
+    try:
+        ad = await mb.graph_get(str(object_id), {"fields": "id,adset_id"}, token)
+    except mb.MetaError:
+        return None
+    return str(ad.get("adset_id") or "") or None
 
 
 async def _duplicate(frame, token, group, args, why) -> str:
-    obj, err = await _read(token, str(args.get("adset_id") or ""), "adset", group)
+    asked = str(args.get("adset_id") or "")
+    obj, err = await _read(token, asked, "adset", group)
+    from_ad = None
+    if err and (parent := await _adset_of_ad(token, asked)):
+        # An ad's id: copy its ad set. A copy never needs a budget of its own (a CBO ad set has none).
+        from_ad = asked
+        obj, err = await _read(token, parent, "adset", group)
     if err:
         return _result(False, error=err)
     deep = args.get("deep_copy") is not False
     change = {"type": ACTION_DUPLICATE_ADSET, "level": "adset", "object_id": obj["id"], "name": obj.get("name"),
               "deep_copy": deep, "status_option": "PAUSED"}
     title = f"Copy ad set '{obj.get('name')}'" + (" with its ads" if deep else "")
-    detail = (f"{group.get('name')} · the copy is created PAUSED in the same campaign; it spends nothing until "
-              f"someone turns it on.\n{why}")
+    camp = obj.get("campaign") or {}
+    cbo = bool(camp.get("daily_budget") or camp.get("lifetime_budget"))
+    detail = (f"{group.get('name')} · the copy is created PAUSED in the same campaign"
+              + (" (campaign budget: the copy shares it, no ad set budget needed)" if cbo else "")
+              + f"; it spends nothing until someone turns it on.\n{why}")
+    if from_ad:
+        detail = f"{from_ad} is an ad: this copies its ad set '{obj.get('name')}'.\n" + detail
     return _store(frame, title=title, detail=detail, change=change, group=group)
