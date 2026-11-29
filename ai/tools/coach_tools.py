@@ -123,7 +123,10 @@ def _rep_row(r: dict) -> dict:
     talk = d.get("talkMin") or 0
     return {"rep": r.get("agentName") or r.get("agentEmail") or str(r.get("agentId")), "calls": calls,
             "outbound": d.get("outboundCall") or 0, "inbound": d.get("inboundCall") or 0, "answered": answered,
-            "answer_rate": _pct(answered, calls), "conversations": d.get("convos") or 0,
+            # answered > calls means Hot Prospector's own counts disagree (services/hp_members._fill_missing_calls):
+            # no rate rather than 800%.
+            "answer_rate": _pct(answered, calls) if answered <= calls else None,
+            "conversations": d.get("convos") or 0,
             "talk_min": talk, "talk_min_per_answered": round(talk / answered, 1) if answered else None,
             "bookings": d.get("Appts") or 0}
 

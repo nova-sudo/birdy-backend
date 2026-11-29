@@ -1,0 +1,151 @@
+"""
+tests/test_calls_qa2.py
+-----------------------
+Call-data fixes from the QA round 2 brief (briefs/2026-11-29-agent-qa-round2.md, CALLS C1-C10). In-memory Mongo
+only; no model, Whisper or Hot Prospector call is made.
+"""
+
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from ai.team import user_turn
+
+U = "owner@example.com"
+TODAY = date.today()
+
+
+def _d(n: int) -> str:
+    return (TODAY - timedelta(days=n)).isoformat()
+
+
+@pytest.fixture(autouse=True)
+def _no_turn():
+    t1 = user_turn.current_user_message.set(None)
+    t2 = user_turn.paid_budget.set(None)
+    yield
+    user_turn.current_user_message.reset(t1)
+    user_turn.paid_budget.reset(t2)
+
+
+def _days(calls_by_day: dict) -> list[dict]:
+    return [{"date": _d(n), "calls": c, "answered": c // 2, "inbound": 0, "outbound": c, "transfers": 0,
+             "talk_time": c} for n, c in calls_by_day.items()]
+
+
+async def _clients(db):
+    await db["client_groups"].insert_many([
+        {"user_id": U, "id": "a", "name": "Aura", "call_log_provider": "hotprospector", "ghl_location_id": "la",
+         "hp_daily_calls": _days({1: 50, 8: 20})},
+        {"user_id": U, "id": "b", "name": "Bloom", "call_log_provider": "hotprospector", "ghl_location_id": "lb",
+         "hp_daily_calls": _days({1: 10, 8: 90})},
+        {"user_id": U, "id": "c", "name": "Calm", "call_log_provider": "hotprospector", "ghl_location_id": "lc",
+         "hp_daily_calls": _days({1: 30, 8: 40})},
+        # Set to "no call centre", with a frozen cache an earlier sync left (Lizzie Jayne's).
+        {"user_id": U, "id": "lz", "name": "Lizzie", "call_log_provider": "none", "ghl_location_id": "ll",
+         "hp_daily_calls": _days({1: 456}),
+         "hotprospector_call_cache": {"last_7d": {"total_calls": 456, "leads_with_calls": 93},
+                                      "updated_at": "2026-11-23T10:53:16"}},
+        {"user_id": U, "id": "gone", "name": "Gone", "client_status": "Inactive", "hp_daily_calls": _days({1: 7})},
+    ])
+
+
+# ── C3: one source and one client set for call totals ─────────────────────────
+
+async def test_call_totals_skip_no_call_centre_and_inactive_clients(mock_db):
+    from ai.tools.hp_tools import get_call_center_stats
+    await _clients(mock_db)
+    out = await get_call_center_stats(mock_db, U, preset="last_7d")
+    names = [r["client_group_name"] for r in out["call_center"]]
+    assert names == ["Aura", "Calm", "Bloom"] and out["totals"]["total_calls"] == 90
+    same = await get_call_center_stats(mock_db, U, start_date=_d(7), end_date=_d(1))
+    assert same["totals"]["total_calls"] == 90          # a preset and the same explicit dates agree
+    # Named explicitly, an inactive client is counted; a "no call centre" one never is.
+    named = await get_call_center_stats(mock_db, U, preset="last_7d", group_ids=["gone", "lz"])
+    assert [r["client_group_name"] for r in named["call_center"]] == ["Gone"]
+
+
+# ── C8: "why did calls drop" lists the biggest drop first ─────────────────────
+
+async def test_call_trend_lists_biggest_drop_first(mock_db):
+    from ai.tools.hp_tools import get_call_trend
+    await _clients(mock_db)
+    out = await get_call_trend(mock_db, U, days=7, periods=2)
+    assert [c["client_group_name"] for c in out["clients"]] == ["Bloom", "Calm", "Aura"]
+    assert [c["calls_change"] for c in out["clients"]] == [-80, -10, 30]
+    assert out["clients_fell"] == 2 and out["clients_rose"] == 1 and out["clients_order"] == "biggest drop first"
+    rise = await get_call_trend(mock_db, U, days=7, periods=2, sort="rise")
+    assert rise["clients"][0]["client_group_name"] == "Aura"
+    assert "error" in await get_call_trend(mock_db, U, sort="sideways")
+
+
+# ── C2: impossible Dashboard and rep rows ─────────────────────────────────────
+
+def test_a_stale_preset_bucket_is_rebuilt_from_the_day_rows():
+    from routers.client_groups import _fresh_call_stats
+    rows = _days({1: 5, 2: 4, 6: 1, 9: 99})
+    stale = {"total_calls": 456, "leads_with_calls": 93, "answered_calls": 447}
+    out = _fresh_call_stats({"updated_at": "2026-01-01T10:00:00"}, stale, rows, "last_7d")
+    assert out["total_calls"] == 10 and out["leads_with_calls"] is None and out["answered_calls"] <= 10
+    fresh = _fresh_call_stats({"updated_at": datetime.utcnow().isoformat()}, stale, rows, "last_7d")
+    assert fresh is stale                                   # computed today: served as it is
+
+
+def test_no_call_centre_clients_have_no_call_metrics():
+    from services.call_centre import has_call_centre
+    from services.metric_orchestrator import _hp_call_stats
+    group = {"call_log_provider": "none", "hotprospector_call_cache": {"last_7d": {"total_calls": 456}}}
+    assert not has_call_centre(group) and _hp_call_stats(group, "last_7d") == {}
+    assert has_call_centre({}) and has_call_centre({"call_log_provider": "hotprospector"})
+
+
+async def test_rep_answered_never_exceeds_calls(mock_db):
+    """Hot Prospector's Members data left a rep's inbound calls out of inboundCall but counted them answered."""
+    from ai.tools import coach_tools as ct
+
+    async def no_hp(db, user_id, client):
+        return ct._NoLiveHp(), False
+    day = _d(5)
+    await mock_db["hotprospector_member_daily"].insert_many([
+        {"user_id": U, "date": day, "agentId": "1", "agentName": "Hadley", "metrics": {
+            "outboundCall": "1", "inboundCall": "0", "answered_calls": "8", "talkMin": "1"}},
+        {"user_id": U, "date": day, "agentId": "2", "agentName": "Nobody Logged", "metrics": {
+            "outboundCall": "1", "inboundCall": "0", "answered_calls": "3"}},
+    ])
+    at = datetime.fromisoformat(day + "T10:00:00")
+    await mock_db["call_logs"].insert_many(
+        [{"user_id": U, "started_at": at, "direction": "inbound", "raw_payload": {"caller_name": "Hadley"}}
+         for _ in range(44)])
+    import pytest as _p
+    mp = _p.MonkeyPatch()
+    mp.setattr(ct, "_hp_integration", no_hp)
+    try:
+        out = await ct.get_rep_stats(mock_db, U, start_date=day, end_date=day, trend=False)
+    finally:
+        mp.undo()
+    reps = {r["rep"]: r for r in out["reps"]}
+    assert reps["Hadley"]["calls"] == 45 and reps["Hadley"]["answered"] == 8 and reps["Hadley"]["answer_rate"] == 17.8
+    assert reps["Nobody Logged"]["answer_rate"] is None          # still inconsistent: no 300%
+
+
+# ── C1: the daily slow-speed check uses the CRM arrival time ──────────────────
+
+async def test_slow_speed_finding_counts_called_of_all_leads(mock_db):
+    from ai.suggestions import call_findings as cf
+    from ai.team.sales_coach import HP_TZ
+    added = datetime(TODAY.year, TODAY.month, TODAY.day, 8, 0) - timedelta(days=2)
+    contacts, hp = [], []
+    for i in range(7):
+        contacts.append({"user_id": U, "client_group_id": "a", "match_keys": [f"phone:{i}"],
+                         "contact_data": {"dateAdded": added.isoformat() + "Z"}})
+        if i < 5:                                      # 5 called 3 hours later, 2 never called
+            local = (added + timedelta(hours=3)).replace(tzinfo=timezone.utc).astimezone(ZoneInfo(HP_TZ))
+            hp.append({"user_id": U, "ghl_location_id": "la", "match_keys": [f"phone:{i}"], "lead_data": {
+                "call_logs": [{"call_time_iso": local.replace(tzinfo=None).isoformat(), "call_status": "outbound",
+                               "speed_to_lead": 1}]}})
+    await mock_db["ghl_contacts"].insert_many(contacts)
+    await mock_db["hotprospector_leads"].insert_many(hp)
+    f = await cf.speed_finding(mock_db, U, {"id": "a", "name": "Aura", "ghl_location_id": "la"}, 60, today=TODAY)
+    assert f is not None and "3h" in f.title
+    assert f.evidence.raw["n"] == 5 and f.evidence.raw["leads"] == 7 and f.evidence.raw["within_target"] == 0

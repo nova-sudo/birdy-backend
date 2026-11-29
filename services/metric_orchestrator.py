@@ -72,6 +72,9 @@ def _hp_call_stats(group: dict, preset: str) -> dict:
     Order: hotprospector_call_cache[preset] → hotprospector_call_cache.maximum
            → hotprospector_cache.metrics (lifetime summary).
     """
+    from services.call_centre import has_call_centre
+    if not has_call_centre(group):
+        return {}   # "no call centre": whatever an earlier sync left is not this client's activity (QA2 C2)
     call_cache = group.get("hotprospector_call_cache") or {}
     preset_stats = call_cache.get(preset)
     if preset_stats and isinstance(preset_stats, dict):

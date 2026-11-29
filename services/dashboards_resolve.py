@@ -50,6 +50,7 @@ _GROUP_PROJECTION = {
     "ghl_opp_cache": 1,
     "gohighlevel_cache": 1,
     "hotprospector_call_cache": 1,
+    "call_log_provider": 1,
     "hotprospector_cache": 1,
     **{src["field"]: 1 for src in DAILY_SOURCES.values()},
 }
@@ -145,6 +146,9 @@ def _has_bucket(group: dict, source: Optional[str], preset: str) -> bool:
         bucket = (group.get("ghl_opp_cache") or {}).get(preset)
         return isinstance(bucket, dict) and bool(bucket)
     if source == "hp_call":
+        from services.call_centre import has_call_centre
+        if not has_call_centre(group):
+            return False
         bucket = (group.get("hotprospector_call_cache") or {}).get(preset)
         return isinstance(bucket, dict) and bool(bucket)
     return False  # `ghl` general metrics are not windowed at all
