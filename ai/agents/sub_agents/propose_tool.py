@@ -14,13 +14,13 @@ directly and its buttons call POST /api/agents/sub/{id}/approve or /reject.
 """
 
 from ai.agents.sub_agents import core
-from ai.agents.sub_agents.tools import PARENT_LABELS, parent_tool_names
+from ai.agents.sub_agents.tools import PARENT_LABELS, budgeted_tools, parent_tool_names
 
 TOOL_NAME = "propose_sub_agent"
 
 
 def tool_schema(parent: str) -> dict:
-    tools = sorted(parent_tool_names(parent))
+    tools = sorted(parent_tool_names(parent) | budgeted_tools(parent))
     return {
         "type": "function",
         "function": {
@@ -36,6 +36,11 @@ def tool_schema(parent: str) -> dict:
                     "purpose": {"type": "string", "description": "One line: what it does"},
                     "instructions": {"type": "string", "description": "How it should do the job, written out"},
                     "tools": {"type": "array", "items": {"type": "string", "enum": tools}, "minItems": 1},
+                    "credit_budget": {
+                        "anyOf": [{"type": "number"}, {"type": "null"}],
+                        "description": (f"Credits one run may spend on paid tools ({sorted(budgeted_tools(parent)) or 'none'}), "
+                                        f"at most {core.CREDIT_BUDGET_MAX}. Needed only when it holds one; the owner "
+                                        "approves it on the card.")},
                     "clients": {
                         "description": 'The clients it covers: "all", or a list of client group ids',
                         "anyOf": [{"type": "string", "enum": [core.ALL_CLIENTS]},
@@ -58,12 +63,13 @@ def tool_schema(parent: str) -> dict:
 
 
 async def execute(db, user_id: str, parent: str, /, *, name=None, purpose=None, instructions=None, tools=None,
-                  clients=core.ALL_CLIENTS, schedule=None, session_id: str | None = None, **_ignored) -> dict:
+                  clients=core.ALL_CLIENTS, schedule=None, credit_budget=None, session_id: str | None = None,
+                  **_ignored) -> dict:
     try:
         sub = await core.propose_sub_agent(
             db, user_id, parent=parent, name=name, purpose=purpose, instructions=instructions,
             tools=tools if tools is not None else [], clients=clients, schedule=schedule,
-            source={"session_id": session_id} if session_id else None)
+            credit_budget=credit_budget, source={"session_id": session_id} if session_id else None)
     except core.SubAgentError as e:
         return {"ok": False, "error": e.body["detail"], "code": e.code}
     record = await core.to_api(db, user_id, sub)
