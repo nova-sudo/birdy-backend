@@ -40,18 +40,35 @@ async def _seed(db, *, setup=True, target=5):
         {"user_id": USER, "group_id": "g2", "preset": "yesterday", "tags": {"Booked Call": 1}},
     ])
     await db["ghl_contacts"].insert_many([
-        {"user_id": USER, "client_group_id": "g1", "contact_data": {"dateAdded": YESTERDAY + "T10:00:00Z",
-                                                                  "opportunities": [{"pipelineStageId": "st-won"}]}},
+        {"user_id": USER, "client_group_id": "g1", "match_keys": ["phone:1"], "contact_data": {
+            "dateAdded": YESTERDAY + "T10:00:00Z", "opportunities": [{"pipelineStageId": "st-won"}]}},
+        {"user_id": USER, "client_group_id": "g1", "match_keys": ["phone:2"],
+         "contact_data": {"dateAdded": YESTERDAY + "T10:30:00Z"}},
         {"user_id": USER, "client_group_id": "g1", "contact_data": {"dateAdded": "2020-01-01T10:00:00Z",
                                                                   "opportunities": [{"pipelineStageId": "st-won"}]}},
+        {"user_id": USER, "client_group_id": "g2", "match_keys": ["phone:3"],
+         "contact_data": {"dateAdded": YESTERDAY + "T09:00:00Z"}},
     ])
+    # Speed to lead is from the lead arriving in the CRM to its first outbound call (HotProspector's own
+    # speed_to_lead is ignored: it is in minutes and reads 1 on most calls).
     await db["hotprospector_leads"].insert_many([
-        {"user_id": USER, "ghl_location_id": "loc-1", "lead_data": {"call_logs": [
-            {"call_time_iso": YESTERDAY + "T10:05:00", "speed_to_lead": 120},
-            {"call_time_iso": YESTERDAY + "T11:00:00", "speed_to_lead": 600}]}},
-        {"user_id": USER, "ghl_location_id": "loc-2", "lead_data": {"call_logs": [
-            {"call_time_iso": YESTERDAY + "T09:00:00", "speed_to_lead": 60}]}},
+        {"user_id": USER, "ghl_location_id": "loc-1", "match_keys": ["phone:1"], "lead_data": {"call_logs": [
+            {"call_time_iso": _local(YESTERDAY, "10:02"), "call_status": "outbound", "speed_to_lead": 1},
+            {"call_time_iso": _local(YESTERDAY, "11:00"), "call_status": "outbound", "speed_to_lead": 1}]}},
+        {"user_id": USER, "ghl_location_id": "loc-1", "match_keys": ["phone:2"], "lead_data": {"call_logs": [
+            {"call_time_iso": _local(YESTERDAY, "10:40"), "call_status": "outbound", "speed_to_lead": 1}]}},
+        {"user_id": USER, "ghl_location_id": "loc-2", "match_keys": ["phone:3"], "lead_data": {"call_logs": [
+            {"call_time_iso": _local(YESTERDAY, "09:01"), "call_status": "outbound", "speed_to_lead": 1}]}},
     ])
+
+
+def _local(day: str, hhmm: str) -> str:
+    """A UTC time as Hot Prospector writes it: naive, in the agency's local time."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    from ai.team.sales_coach import HP_TZ
+    utc = datetime.fromisoformat(f"{day}T{hhmm}:00").replace(tzinfo=timezone.utc)
+    return utc.astimezone(ZoneInfo(HP_TZ)).replace(tzinfo=None).isoformat()
 
 
 def V(*blocks, metrics=None):
@@ -98,8 +115,8 @@ async def test_placeholders_count_with_the_owners_definitions(mock_db):
         {"type": "mrkdwn", "text": "*Within target*\n{{speed_within_target client=\"Aura\"}}"}]})
     fields = [f["text"] for f in blocks[0]["fields"]]
     # booked: the tag (any case) on both clients; closed: Aura's contact added yesterday in the stage;
-    # speed: (120 + 600 + 60) s over 3 calls = 4.3 min; Aura within 5 min: 1 of 2 calls
-    assert fields == ["*Booked*\n4", "*Closed*\n1", "*Speed to lead*\n4.3 min", "*Within target*\n50.0%"]
+    # speed: the median of 2, 10 and 1 minutes to the first call = 2 min; Aura within 5 min: 1 of its 2 new leads
+    assert fields == ["*Booked*\n4", "*Closed*\n1", "*Speed to lead*\n2.0 min", "*Within target*\n50.0%"]
 
 
 async def test_a_table_by_client_and_its_total_row(mock_db):
@@ -109,8 +126,8 @@ async def test_a_table_by_client_and_its_total_row(mock_db):
     rows = [[c["text"] for c in r] for r in blocks[0]["rows"]]
     assert rows == [["Client", "Booked", "Closed", "Speed to lead (min)"],
                     ["Aura", "3", "1", "6.0 min"],
-                    ["Bloom", "1", "n/a", "1.0 min"],    # no contacts cached: no data, never 0
-                    ["Total", "4", "1", "4.3 min"]]
+                    ["Bloom", "1", "0", "1.0 min"],      # a contact cached, none in the stage
+                    ["Total", "4", "1", "2.0 min"]]
 
 
 async def test_change_compares_with_the_day_before_as_every_metric_does(mock_db):

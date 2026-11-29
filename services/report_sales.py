@@ -5,8 +5,9 @@ Sales Coach's outcome figures as Slack report metrics (services/report_template.
 
     booked               contacts the owner's "booked" definition counts (a GoHighLevel tag or stage)
     closed               the same for "closed"
-    speed_to_lead        average minutes to the first call, over the calls HotProspector measured it for
-    speed_within_target  the share of those calls made within the owner's speed target
+    speed_to_lead        median minutes from a lead arriving in the CRM to its first outbound call, over the
+                         leads added in the window that got one (ai/team/sales_coach.lead_speeds)
+    speed_within_target  the share of ALL leads added in the window called within the owner's speed target
 
 They are counted when the report is built, by the code Sales Coach's get_sales_outcomes uses
 (ai/team/sales_coach.py), with the definitions and target the owner saved in Sales Coach's setup,
@@ -55,7 +56,7 @@ async def sources(db, user_id: str) -> set[str]:
 
 async def load(db, user_id: str, group_ids: list[str], presets: set[str], metrics: set[str]) -> dict:
     """{(client id, preset): {"booked": n | None, "closed": n | None, "speed": [seconds] | None,
-    "target": minutes | None}} for the coached clients among `group_ids`, for what `metrics` need."""
+    "speed_leads": n | None, "target": minutes | None}} for the coached clients among `group_ids`, for what `metrics` need."""
     from ai.team import sales_coach as sc
     from ai.team import setup as team_setup
     from core.constants import ghl_date_bounds
@@ -69,25 +70,30 @@ async def load(db, user_id: str, group_ids: list[str], presets: set[str], metric
     ids = [g for g in group_ids if g in coached]
     if not ids:
         return {}
-    locations = {g["id"]: g.get("ghl_location_id") for g in await db["client_groups"].find(
-        {"user_id": user_id, "id": {"$in": ids}}, {"_id": 0, "id": 1, "ghl_location_id": 1}).to_list(length=None)}
+    from services.call_centre import has_call_centre
+    groups = {g["id"]: g for g in await db["client_groups"].find(
+        {"user_id": user_id, "id": {"$in": ids}},
+        {"_id": 0, "id": 1, "ghl_location_id": 1, "call_log_provider": 1}).to_list(length=None)}
     want_speed = bool({"speed_to_lead", "speed_within_target"} & metrics)
     out = {}
     for preset in presets:
         start, end = ghl_date_bounds(preset)
         for gid in ids:
-            row = {"booked": None, "closed": None, "speed": None, "target": target}
+            row = {"booked": None, "closed": None, "speed": None, "speed_leads": None, "target": target}
             for key in ("booked", "closed"):
                 if key in metrics and outcomes.get(key):
                     row[key] = (await sc.outcome(db, user_id, gid, outcomes[key], preset, start, end)).get("count")
-            if want_speed and locations.get(gid):
-                row["speed"] = await sc.speed_seconds(db, user_id, locations[gid], start, end)
+            g = groups.get(gid) or {}
+            if want_speed and g.get("ghl_location_id") and has_call_centre(g):
+                m = await sc.lead_speeds(db, user_id, g, start, end)
+                row["speed"], row["speed_leads"] = m["seconds"], m["leads"]
             out[(gid, preset)] = row
     return out
 
 
 def value(metric: str, rows: list[dict]) -> float | None:
-    """One metric over some clients' rows from `load`: counts add up, speed averages over every call."""
+    """One metric over some clients' rows from `load`: counts add up; speed is the median wait over every called
+    lead, and the share within target is out of every lead (an uncalled lead is not within target)."""
     if metric in ("booked", "closed"):
         counts = [r[metric] for r in rows if r.get(metric) is not None]
         return float(sum(counts)) if counts else None
@@ -95,8 +101,10 @@ def value(metric: str, rows: list[dict]) -> float | None:
     if not seconds:
         return None
     if metric == "speed_to_lead":
-        return sum(seconds) / len(seconds) / 60
+        from ai.team.sales_coach import _quantile
+        return _quantile(seconds, 0.5) / 60
     target = next((r["target"] for r in rows if r.get("target")), None)
     if not target:
         return None
-    return 100 * sum(1 for s in seconds if s <= target * 60) / len(seconds)
+    leads = sum(r.get("speed_leads") or 0 for r in rows) or len(seconds)
+    return 100 * sum(1 for s in seconds if s <= target * 60) / leads

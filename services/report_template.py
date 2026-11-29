@@ -1043,8 +1043,8 @@ Placeholders: {{name key=value key="value with spaces"}}
 - {{birdy_take focus="…"}} → a short written read of the numbers (at most one)
 - {{period}} → "Yesterday"/"Last 7 days", {{date}} → "Mon 13 Oct", {{client_count}}
 - Sales Coach's outcomes (listed only when its setup has what they need): {{booked}}, {{closed}} (the owner's own
-  booked / closed definitions), {{speed_to_lead}} (average minutes), {{speed_within_target}} (share of calls within the
-  speed target). Calls: {{hp_total_calls}}, {{hp_answered_calls}}, {{hp_connect_rate}} ... e.g. {{booked client="Aura" show=change}}
+  booked / closed definitions), {{speed_to_lead}} (median minutes from a lead arriving to its first outbound call),
+  {{speed_within_target}} (share of all new leads called within the speed target). Calls: {{hp_total_calls}}, {{hp_answered_calls}}, {{hp_connect_rate}} ... e.g. {{booked client="Aura" show=change}}
 - Reports sent by a Birdy event only: {{event}} → "Alert: CPL above £40", {{alert_name}}, {{alert_message}}, {{account_name}}, {{metric_name}} (blank in scheduled reports)
 - {{alert_matches}} [limit=10] (alert_fired reports): one bullet per campaign / ad set / ad / client that tripped the alert,
   e.g. "• Lead gen · Spring (Glow Clinic): CPL £5.20, over £4.00". As a table: {"type": "data_table", "caption": "What tripped",

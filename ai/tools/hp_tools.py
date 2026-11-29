@@ -1,10 +1,10 @@
 """
 ai/tools/hp_tools.py
 --------------------
-HotProspector (call center) chat tool. Reads the per-preset call stats that
-services/hp_service.py caches onto each client_group under
-`hotprospector_call_cache.{preset}` (same cache-first pattern as the Meta tools
-in meta_tools.py — no live HotProspector call here).
+HotProspector (call center) chat tools. Every window is summed from the per-day call rows
+services/hp_service.py caches onto each client_group (`hp_daily_calls`), over one client set
+(call_groups: active clients with a call centre), the same rows and set Bird's Eye and the
+Dashboard use (QA round 2, C3). No live HotProspector call here.
 
 Exposes `get_call_center_stats`, which closes the lead-quality funnel past GHL:
 it lets the agent see whether an ad's leads are actually reachable (connect rate)
@@ -29,6 +29,73 @@ ANSWERED_NOTE = (f"answered_calls are calls of at least {ANSWERED_MIN_SECONDS}s 
                  "get_rep_stats gives HotProspector's own answered count, as the Members tab shows it.")
 
 
+CLIENT_SET_NOTE = ("Clients counted: active clients with a call centre (Bird's Eye and the Dashboard count the same "
+                   "set); a client set to 'no call centre' or inactive is left out unless named in group_ids. "
+                   "Counts are summed from the per-day call rows, the same rows Bird's Eye and the Dashboard draw; "
+                   "quote totals from `totals`, never add the rows up yourself.")
+
+
+async def call_groups(db, user_id, group_ids=None, fields=None) -> list[dict]:
+    """The one client set every call figure uses (QA round 2, C3): clients with a call centre, active ones unless
+    group_ids names them. A client set to "no call centre" keeps whatever call caches an earlier sync left, so it
+    is always left out."""
+    from services.call_centre import has_call_centre, is_active
+    query = {"user_id": user_id}
+    if group_ids:
+        query["id"] = {"$in": list(group_ids)}
+    proj = {"_id": 0, "id": 1, "name": 1, "client_status": 1, "call_log_provider": 1, **(fields or {})}
+    rows = await db["client_groups"].find(query, proj).to_list(None)
+    return [g for g in rows if has_call_centre(g) and (group_ids or is_active(g))]
+
+
+def _cache_is_today(cache: dict) -> bool:
+    """A preset bucket is only right on the day it was computed: last_7d computed on 23 Nov is 16-22 Nov."""
+    stamp = str((cache or {}).get("updated_at") or "")[:10]
+    return stamp == date.today().isoformat()
+
+
+async def _stats_for_window(db, user_id, since: str | None, until: str | None, group_ids, *, preset=None):
+    """Per client and in total, from the per-day call rows (`hp_daily_calls`) over [since, until] (None: all
+    retained days). leads_with_calls is a distinct count that the day rows cannot sum, so it comes from the preset
+    cache, and only when that cache was computed today."""
+    fields = {"hp_daily_calls": 1}
+    if preset:
+        fields[f"hotprospector_call_cache.{preset}"] = 1
+        fields["hotprospector_call_cache.updated_at"] = 1
+    groups = await call_groups(db, user_id, group_ids, fields)
+    lo, hi = since or "", until or "9999-12-31"
+    results = []
+    for g in groups:
+        rows = g.get("hp_daily_calls")
+        if not isinstance(rows, list) or not rows:
+            continue          # no call data for this client: left out, not shown as zeros
+        t = _window_totals(rows, lo, hi)
+        row = {
+            "client_group_id": g.get("id"), "client_group_name": g.get("name"),
+            "total_calls": t["calls"], "inbound_count": t["inbound"], "outbound_count": t["outbound"],
+            "transfers": t["transfers"], "answered_calls": t["answered"], "total_talk_min": t["talk_min"],
+            "connect_rate": t["connect_rate"] if t["connect_rate"] is not None else 0.0,
+        }
+        if preset:
+            cache = g.get("hotprospector_call_cache") or {}
+            bucket = cache.get(preset) if isinstance(cache.get(preset), dict) else {}
+            fresh = _cache_is_today(cache)
+            row["preset"] = preset
+            row["leads_with_calls"] = bucket.get("leads_with_calls") if fresh and bucket else None
+            row["total_leads_all_time"] = bucket.get("total_leads") if fresh and bucket else None
+            # The lead count is all time, so a coverage rate only means something over all time.
+            row["leads_called_rate"] = (round((bucket.get("leads_with_calls") or 0) / bucket["total_leads"] * 100, 1)
+                                        if preset == "maximum" and fresh and bucket.get("total_leads") else None)
+        results.append(row)
+    results.sort(key=lambda r: r["total_calls"], reverse=True)    # the cut keeps the busiest clients
+    totals = {k: sum(r[k] for r in results) for k in ("total_calls", "inbound_count", "outbound_count", "transfers",
+                                                        "answered_calls")}
+    totals["total_talk_min"] = round(sum(r["total_talk_min"] for r in results), 1)
+    totals["connect_rate"] = (round(totals["answered_calls"] / totals["total_calls"] * 100, 1)
+                              if totals["total_calls"] else 0.0)
+    return results, totals
+
+
 async def _stats_for_dates(db, user_id, start_date, end_date, group_ids):
     """get_call_center_stats for explicit dates, summed from the per-day call rows (`hp_daily_calls`), the
     rows the Sales Coach dashboard draws, so the two agree."""
@@ -36,34 +103,18 @@ async def _stats_for_dates(db, user_id, start_date, end_date, group_ids):
         start, end = parse_window(start_date, end_date)
     except DateArgError as e:
         return {"error": str(e)}
-    query = {"user_id": user_id}
-    if group_ids:
-        query["id"] = {"$in": group_ids}
-    groups = await db["client_groups"].find(query, {"id": 1, "name": 1, "hp_daily_calls": 1, "_id": 0}).to_list(None)
-    since, until = start.isoformat(), end.isoformat()
-    results = []
-    for g in groups:
-        rows = g.get("hp_daily_calls")
-        if not isinstance(rows, list) or not rows:
-            continue
-        t = _window_totals(rows, since, until)
-        results.append({
-            "client_group_id": g.get("id"), "client_group_name": g.get("name"),
-            "total_calls": t["calls"], "inbound_count": t["inbound"], "outbound_count": t["outbound"],
-            "transfers": t["transfers"], "answered_calls": t["answered"], "total_talk_min": t["talk_min"],
-            "connect_rate": t["connect_rate"] if t["connect_rate"] is not None else 0.0,
-        })
-    results.sort(key=lambda r: r["total_calls"], reverse=True)
+    results, totals = await _stats_for_window(db, user_id, start.isoformat(), end.isoformat(), group_ids)
     return {"call_center": results[:MAX_RESULT_ITEMS], "total": len(results),
-            "shown": min(len(results), MAX_RESULT_ITEMS), "window": window_info(start, end),
-            "note": ANSWERED_NOTE}
+            "shown": min(len(results), MAX_RESULT_ITEMS), "window": window_info(start, end), "totals": totals,
+            "note": f"{CLIENT_SET_NOTE} {ANSWERED_NOTE}"}
 
 
 async def get_call_center_stats(db, user_id, preset="last_7d", group_ids=None, start_date=None, end_date=None, **_):
-    """Per-client HotProspector call stats for a date-window preset, read from the
-    `hotprospector_call_cache` on client_groups, or for explicit dates (start_date/end_date, summed from the
-    per-day rows). Adds derived connect_rate (answered / total calls) and leads_called_rate (leads worked /
-    total leads)."""
+    """Per-client HotProspector call stats for a date-window preset or explicit dates (start_date/end_date), and
+    the total across them. Every window is summed from the per-day call rows, the source Bird's Eye and the
+    Dashboard use, over one client set (call_groups), so the three agree (QA round 2, C3). The per-preset cache
+    used to be read here: it is only right on the day it was computed, and a client set to "no call centre" kept a
+    frozen one (Lizzie Jayne's: 456 "last 7 days" calls from 16-22 Nov, served on 29 Nov)."""
     if start_date or end_date:
         return await _stats_for_dates(db, user_id, start_date or end_date, end_date, group_ids)
     if preset not in META_CACHE_PRESETS:
@@ -71,57 +122,17 @@ async def get_call_center_stats(db, user_id, preset="last_7d", group_ids=None, s
         return {"error": f"Unknown preset {preset!r}. Use one of: {', '.join(META_CACHE_PRESETS)}. "
                          "To compare a period with the one before it (this week against last week), "
                          "use get_call_trend instead."}
-    query = {"user_id": user_id}
-    if group_ids:
-        query["id"] = {"$in": group_ids}
-
-    groups = await db["client_groups"].find(
-        query,
-        {"id": 1, "name": 1, f"hotprospector_call_cache.{preset}": 1},
-    ).to_list(None)
-
-    results = []
-    for g in groups:
-        stats = (g.get("hotprospector_call_cache") or {}).get(preset)
-        if not stats:
-            # No HotProspector data cached for this client/preset — skip rather
-            # than emit misleading zeros.
-            continue
-
-        total_calls = stats.get("total_calls", 0) or 0
-        answered = stats.get("answered_calls", 0) or 0
-        total_leads = stats.get("total_leads", 0) or 0
-        leads_with_calls = stats.get("leads_with_calls", 0) or 0
-
-        # The cache holds one lead count per client, all time, under every preset. Dividing a window's
-        # called leads by it gave a coverage rate that meant nothing (47 called this week / 915 ever),
-        # so the rate is only given where both sides cover the same period.
-        all_time = preset == "maximum"
-        results.append({
-            "client_group_id": g.get("id"),
-            "client_group_name": g.get("name"),
-            "preset": preset,
-            "total_calls": total_calls,
-            "inbound_count": stats.get("inbound_count", 0),
-            "outbound_count": stats.get("outbound_count", 0),
-            "transfers": stats.get("transfers", 0),
-            "answered_calls": answered,
-            "total_talk_min": stats.get("total_talk_min", 0),
-            "total_leads_all_time": total_leads,
-            "leads_with_calls": leads_with_calls,
-            # % of placed calls that connected (at least ANSWERED_MIN_SECONDS long).
-            "connect_rate": round(answered / total_calls * 100, 1) if total_calls else 0.0,
-            # % of leads that got >= 1 call — call-center coverage. Low coverage is
-            # an operations gap, not a lead-quality problem.
-            "leads_called_rate": (round(leads_with_calls / total_leads * 100, 1) if total_leads else 0.0)
-                                 if all_time else None,
-        })
-
-    results.sort(key=lambda r: r["total_calls"], reverse=True)  # the cut keeps the busiest clients
-    return {"call_center": results[:MAX_RESULT_ITEMS], "total": len(results),
-            "shown": min(len(results), MAX_RESULT_ITEMS), "preset": preset,
-            "note": "total_leads_all_time is every lead the client has in HotProspector, not the leads of "
-                    "this period; leads_called_rate is given for preset=maximum only. " + ANSWERED_NOTE}
+    from core.constants import ghl_date_bounds
+    since, until = ghl_date_bounds(preset)
+    results, totals = await _stats_for_window(db, user_id, since, until, group_ids, preset=preset)
+    out = {"call_center": results[:MAX_RESULT_ITEMS], "total": len(results),
+           "shown": min(len(results), MAX_RESULT_ITEMS), "preset": preset, "totals": totals,
+           "note": ("leads_with_calls (distinct leads called) comes from today's per-preset cache and is null where "
+                    "that cache is not from today; leads_called_rate is given for preset=maximum only. "
+                    f"{CLIENT_SET_NOTE} {ANSWERED_NOTE}")}
+    if since and until:
+        out["window"] = window_info(date.fromisoformat(since), date.fromisoformat(until))
+    return out
 
 
 def _window_totals(rows, since: str, until: str) -> dict:
@@ -166,15 +177,24 @@ def _explicit_windows(start_date, end_date, compare_start_date, compare_end_date
     return windows
 
 
+TREND_SORTS = ("drop", "rise", "busiest")
+
+
 async def get_call_trend(db, user_id, days=7, periods=2, group_ids=None, start_date=None, end_date=None,
-                         compare_start_date=None, compare_end_date=None, **_):
+                         compare_start_date=None, compare_end_date=None, sort="drop", **_):
     """Call-centre activity in consecutive periods of `days` full days, newest first: the last
     `days` days, the `days` before them, and so on for `periods` periods (7 x 4 = the last four
     weeks, week by week). With start_date (and end_date) the newest period is those dates instead, and
     compare_start_date/compare_end_date set the other one (one Monday against another). Totals per period,
     plus the busiest clients' calls per period. Read from the per-day call rows on client_groups
     (`hp_daily_calls`), the rows the Sales Coach charts draw.
+    Clients are listed biggest drop first (sort="drop", the default: "why did calls drop"), biggest rise first
+    (sort="rise"), or busiest first (sort="busiest"). Before QA round 2 (C8) they were always busiest first, so
+    "why did calls drop" named clients whose calls had risen.
     Kept small on purpose: a tool result is cut at a few thousand characters."""
+    sort = str(sort or "drop").strip().lower()
+    if sort not in TREND_SORTS:
+        return {"error": f"sort must be one of {', '.join(TREND_SORTS)}"}
     try:
         days, periods = int(days), int(periods)
     except (TypeError, ValueError):
@@ -202,10 +222,7 @@ async def get_call_trend(db, user_id, days=7, periods=2, group_ids=None, start_d
         # spans[0] is the newest: the `days` full days ending yesterday (today is still filling in).
         spans = [(today - timedelta(days=days * (n + 1)), today - timedelta(days=days * n + 1)) for n in range(periods)]
 
-    query = {"user_id": user_id}
-    if group_ids:
-        query["id"] = {"$in": group_ids}
-    groups = await db["client_groups"].find(query, {"id": 1, "name": 1, "hp_daily_calls": 1, "_id": 0}).to_list(None)
+    groups = await call_groups(db, user_id, group_ids, {"hp_daily_calls": 1})
 
     windows = [(a.isoformat(), b.isoformat()) for a, b in spans]
 
@@ -219,22 +236,33 @@ async def get_call_trend(db, user_id, days=7, periods=2, group_ids=None, start_d
         clients.append({
             "client_group_id": g.get("id"), "client_group_name": g.get("name"),
             "calls": [p["calls"] for p in per], "answered": [p["answered"] for p in per],
+            "calls_change": per[0]["calls"] - per[1]["calls"],
             "calls_change_pct": _change(per[0]["calls"], per[1]["calls"]),
         })
     if not clients:
         return {"error": "No call centre data is stored for these clients yet."}
 
     totals = [{**window_info(a, b, today), **_window_totals(all_rows, a.isoformat(), b.isoformat())} for a, b in spans]
-    clients.sort(key=lambda c: c["calls"][0], reverse=True)
+    if sort == "drop":
+        clients.sort(key=lambda c: (c["calls_change"], -c["calls"][1]))
+    elif sort == "rise":
+        clients.sort(key=lambda c: (-c["calls_change"], -c["calls"][0]))
+    else:
+        clients.sort(key=lambda c: c["calls"][0], reverse=True)
+    fell = sum(1 for c in clients if c["calls_change"] < 0)
+    rose = sum(1 for c in clients if c["calls_change"] > 0)
+    order = {"drop": "biggest drop first", "rise": "biggest rise first", "busiest": "busiest first"}[sort]
     return {
         "today": describe(today),
         "days_per_period": days,
         "periods": totals,                                   # newest first
         "change_pct_latest_vs_previous": {k: _change(totals[0][k], totals[1][k]) for k in (*_SUMMED, "talk_min")},
         "clients": clients[:TREND_CLIENTS], "total_clients": len(clients), "shown_clients": min(len(clients), TREND_CLIENTS),
+        "clients_order": order, "clients_fell": fell, "clients_rose": rose,
         "note": "Periods and each client's calls/answered lists are newest first, each with its weekdays "
                 "(from/to): name days by them. Without explicit dates, full days only and today is left out. "
-                f"{ANSWERED_NOTE} Clients are the busiest in the newest period; pass group_ids for others. These "
+                f"{ANSWERED_NOTE} calls_change = newest period minus the one before; to explain a drop, name only "
+                "clients whose calls_change is negative. Active clients with a call centre only. These "
                 "are calls only: closed deals (won) and open opportunities come from get_ghl_opportunity_stats "
                 "or get_ghl_opp_stats_windowed, and lead counts are not here.",
     }
@@ -273,7 +301,8 @@ def register_hp_tools():
             "Get HotProspector call-center stats per client for a date window: total / "
             "inbound / outbound calls, transfers, answered calls, talk time, leads called, "
             "plus connect_rate (answered = at least 30s / total calls — lead reachability) and "
-            "leads_called_rate (coverage). Use for lead-quality analysis: an ad with a "
+            "leads_called_rate (coverage), and `totals` across the clients: quote agency totals from it. Always call "
+            "this (or get_call_trend) before stating any call count; never give a count from memory. Use for lead-quality analysis: an ad with a "
             "cheap CPL but a low connect_rate is producing unreachable / low-intent leads. "
             "If leads_called_rate is low, that's a call-center coverage (operations) gap, "
             "not a media problem. Pass a preset, or start_date/end_date for any dates, and optional group_ids."
@@ -305,6 +334,9 @@ def register_hp_tools():
                 "compare_start_date": {"type": "string", "description": "The window to compare with, first day. "
                                        "Default: the same length just before."},
                 "compare_end_date": {"type": "string", "description": "The compare window's last day, inclusive."},
+                "sort": {"type": "string", "enum": list(TREND_SORTS),
+                         "description": "Client order: drop (default, biggest fall first: 'why did calls drop'), "
+                                        "rise (biggest rise first) or busiest."},
             },
             "required": [],
         },

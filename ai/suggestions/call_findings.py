@@ -112,24 +112,27 @@ def client_findings(group: dict, *, today: date, rules: list[dict]) -> list[Find
 async def speed_finding(db, user_id: str, group: dict, target_minutes, *, today: date) -> Finding | None:
     if not target_minutes:
         return None
-    from ai.team.sales_coach import _quantile, _hm, first_touch_seconds
+    from ai.team.sales_coach import _hm, _quantile, lead_speeds
     start = (today - timedelta(days=7)).isoformat()
     end = (today - timedelta(days=1)).isoformat()
-    seconds = await first_touch_seconds(db, user_id, group["ghl_location_id"], start, end)
+    m = await lead_speeds(db, user_id, group, start, end)
+    seconds, leads = m["seconds"], m["leads"]
     if len(seconds) < SPEED_MIN_LEADS:
         return None
     median = _quantile(seconds, 0.5) / 60
     if median <= target_minutes:
         return None
     name = group.get("name") or "Client"
+    within = sum(1 for s in seconds if s <= target_minutes * 60)
     return _finding(
         "slow_speed", group["id"], name, SEVERITY_MEDIUM,
         f"{name}: new leads wait {_hm(median)} for a first call",
-        f"The median time to the first call over the last 7 days is {_hm(median)} (n={len(seconds)} leads), "
-        f"against a target of {target_minutes} min.",
+        f"The median time to the first call over the last 7 days is {_hm(median)} (n={len(seconds)} called of "
+        f"{leads} new leads), against a target of {target_minutes} min. {within} of {leads} were called within it.",
         [Stat("Median", _hm(median), bad=True), Stat("Target", f"{target_minutes} min"),
-         Stat("Leads", str(len(seconds)))],
-        {"median_minutes": round(median, 1), "n": len(seconds), "target": target_minutes}, f"speed|{group['id']}")
+         Stat("Called", f"{len(seconds)} of {leads}")],
+        {"median_minutes": round(median, 1), "n": len(seconds), "leads": leads, "within_target": within,
+         "target": target_minutes}, f"speed|{group['id']}")
 
 
 # ── per rep ───────────────────────────────────────────────────────────────────

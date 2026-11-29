@@ -190,7 +190,7 @@ async def test_account_summary_keeps_the_biggest_spenders_and_says_how_many(mock
 async def test_call_center_stats_say_how_many_are_shown(mock_db):
     await mock_db["client_groups"].insert_many([
         {"id": f"g{i}", "user_id": ALICE, "name": f"C{i}",
-         "hotprospector_call_cache": {"last_7d": {"total_calls": i + 1, "answered_calls": 1}}}
+         "hp_daily_calls": [{"date": (__import__("datetime").date.today() - __import__("datetime").timedelta(days=1)).isoformat(), "calls": i + 1, "answered": 1}]}
         for i in range(22)
     ])
     out = await hp_tools.get_call_center_stats(mock_db, ALICE)

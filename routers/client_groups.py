@@ -59,6 +59,7 @@ from integrations.hotprospector import (
 # repeated so the writer here and the reader in call_logs.py cannot drift —
 # a second spelling would silently re-enable everything this value turns off.
 from routers.call_logs import NO_CALL_CENTRE
+from services.call_centre import has_call_centre
 
 # Service imports
 from services.meta_service import (
@@ -103,6 +104,28 @@ DEFAULT_CLIENT_HEALTH = "Healthy"
 #
 # Registered ahead of /api/client-groups/{group_id} below, or "daily" would be
 # read as a group id.
+
+
+def _fresh_call_stats(call_cache: dict, stats: dict, daily_calls, preset: str) -> dict:
+    """The preset's call stats, rebuilt from the per-day rows when the cache was not computed today (its
+    rolling windows are then the wrong days). leads_with_calls is a distinct count the day rows cannot sum, so
+    a rebuilt bucket carries None for it."""
+    from datetime import date as _d
+    from core.constants import ghl_date_bounds
+    stamp = str((call_cache or {}).get("updated_at") or "")[:10]
+    if not stats or not stamp or stamp == _d.today().isoformat() or not isinstance(daily_calls, list):
+        return stats
+    since, until = ghl_date_bounds(preset)
+    lo, hi = since or "", until or "9999-12-31"
+    rows = [r for r in daily_calls if isinstance(r, dict) and lo <= (r.get("date") or "") <= hi]
+    total = sum(r.get("calls") or 0 for r in rows)
+    return {**stats, "total_calls": total,
+            "inbound_count": sum(r.get("inbound") or 0 for r in rows),
+            "outbound_count": sum(r.get("outbound") or 0 for r in rows),
+            "transfers": sum(r.get("transfers") or 0 for r in rows),
+            "answered_calls": sum(r.get("answered") or 0 for r in rows),
+            "total_talk_min": round(sum((r.get("talk_time") or r.get("talk_min") or 0) for r in rows), 1),
+            "leads_with_calls": None, "stale_cache_rebuilt": True}
 
 @router.get("/api/client-groups/daily")
 async def get_client_groups_daily(current_user: str = Depends(get_current_user)):
@@ -320,6 +343,10 @@ async def get_client_groups(
                     "hotprospector_cache": 1,
                     f"hotprospector_call_cache.{resolved_preset}": 1,
                     "hotprospector_call_cache.maximum": 1,
+                    "hotprospector_call_cache.updated_at": 1,
+                    # Read to rebuild a stale preset bucket (see _fresh_call_stats);
+                    # served only when the caller asked for the daily series.
+                    "hp_daily_calls": 1,
                     "last_ghl_refresh": 1, "last_meta_refresh": 1, "last_hp_refresh": 1,
                     "status": 1,
                     "meta_token_error": 1,
@@ -454,6 +481,18 @@ async def get_client_groups(
                 daily_calls = group.get("hp_daily_calls")
                 if not isinstance(daily_calls, list):
                     daily_calls = None
+
+                # One window rule (QA round 2, C2): a preset bucket is only right on the
+                # day it was computed, so a stale one is rebuilt from the per-day rows
+                # the trend chart slices (its distinct lead count cannot be summed from
+                # days and is withheld). A client set to "no call centre" serves no call
+                # data at all: its caches stop updating and read as a frozen week
+                # (Lizzie Jayne's: 93 leads called from 23 Nov beside 9 calls).
+                hp_preset_stats = _fresh_call_stats(hp_call_cache, hp_preset_stats, daily_calls, resolved_preset)
+                if not include_daily:
+                    daily_calls = None
+                if not has_call_centre(group):
+                    hp_cache, hp_preset_stats, daily_calls = {}, {}, None
 
                 group_data["hotprospector"] = {
                     **hp_cache,

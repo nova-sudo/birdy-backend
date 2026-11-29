@@ -63,7 +63,9 @@ def _accumulate(sums, metrics):
 def _format(agent_id, name, email, sums):
     out_c, in_c, answered = sums["outboundCall"], sums["inboundCall"], sums["answered_calls"]
     dialed = out_c + in_c
-    answer_rate = (answered / dialed * 100) if dialed else 0
+    # Answered can never exceed calls (see _fill_missing_calls); if HotProspector's counts still disagree the rate
+    # is left out rather than shown as 800%.
+    answer_rate = (answered / dialed * 100) if dialed and answered <= dialed else None
     cr = (sums["convos"] / answered * 100) if answered else 0
     return {
         "agentId": agent_id,
@@ -78,7 +80,7 @@ def _format(agent_id, name, email, sums):
             "Appts": int(sums["Appts"]),
             "SMS": int(sums["SMS"]),
             "talkMin": int(sums["talkMin"]),
-            "answer_rate": f"{round(answer_rate)} %",
+            "answer_rate": f"{round(answer_rate)} %" if answer_rate is not None else None,
             "cr": f"{round(cr, 2)} %",
         },
     }
@@ -222,7 +224,46 @@ async def get_member_dashboard_range(user_id, start_date, end_date, integration,
                         continue
                     _accumulate(_bucket(aid, a.get("agentName"), a.get("agentEmail"))["sums"], a)
 
+    await _fill_missing_calls(user_id, start, end, agg, mongo_client)
     return [_format(aid, info["name"], info["email"], info["sums"]) for aid, info in agg.items()]
+
+
+async def _call_log_counts(user_id, start, end, names, mongo_client) -> dict:
+    """{lowercased rep name: {"inbound": n, "outbound": n}} from the call log, for [start, end]."""
+    rng = {"$gte": datetime.combine(date.fromisoformat(start), datetime.min.time()),
+           "$lt": datetime.combine(date.fromisoformat(end) + timedelta(days=1), datetime.min.time())}
+    out: dict = {}
+    async for c in mongo_client[DB_NAME]["call_logs"].find(
+            {"user_id": user_id, "started_at": rng, "raw_payload.caller_name": {"$in": sorted(names)}},
+            {"direction": 1, "raw_payload.caller_name": 1}):
+        b = out.setdefault(str((c.get("raw_payload") or {}).get("caller_name") or "").strip().lower(),
+                           {"inbound": 0, "outbound": 0})
+        b["inbound" if c.get("direction") == "inbound" else "outbound"] += 1
+    return out
+
+
+async def _fill_missing_calls(user_id, start, end, agg, mongo_client):
+    """HotProspector's Members data counts a rep's answered calls, inbound ones included, but leaves inbound calls
+    the rep took out of inboundCall: Hadley Trevillion on 23 Nov had outboundCall 1, inboundCall 0 and
+    answered_calls 8, while the call log holds his 44 inbound calls ("1 call, 8 answered, 800%", QA round 2, C2).
+    Answered can never exceed calls, so where it does the rep's inbound and outbound counts are taken from the call
+    log for the same days (the larger of the two sources)."""
+    short = {aid: info for aid, info in agg.items()
+             if info["sums"]["answered_calls"] > info["sums"]["outboundCall"] + info["sums"]["inboundCall"]
+             and info.get("name")}
+    if not short:
+        return
+    try:
+        counts = await _call_log_counts(user_id, start, end, {i["name"] for i in short.values()}, mongo_client)
+    except Exception:
+        logger.warning("[hp-members] call log read failed for %s", user_id, exc_info=True)
+        counts = {}
+    for info in short.values():
+        log = counts.get(info["name"].strip().lower()) or {}
+        sums = info["sums"]
+        sums["inboundCall"] = max(sums["inboundCall"], float(log.get("inbound") or 0))
+        sums["outboundCall"] = max(sums["outboundCall"], float(log.get("outbound") or 0))
+        info["calls_from_call_log"] = bool(log)
 
 
 # ── Account-wide aggregation (for metrics / alerts) ──────────────────────────
