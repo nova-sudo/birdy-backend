@@ -297,8 +297,10 @@ async def _live_levels(db, user_id, start, end, levels, group_ids=None):
 
     async def fetch(g):
         async with gate:
-            return await _fetch_insights_live(g["meta_ad_account_id"], access_token, start, end,
-                                              g.get("meta_campaign_ids"))
+            from ai.tools.display_money import convert_live
+            # In the cached presets' currency, so a live window and a cached one compare (D1).
+            return convert_live(await _fetch_insights_live(g["meta_ad_account_id"], access_token, start, end,
+                                                           g.get("meta_campaign_ids")), g)
 
     groups = [g for g in groups if not (g.get("meta_campaign_ids") is not None and len(g["meta_campaign_ids"]) == 0)]
     fetched = await asyncio.gather(*(fetch(g) for g in groups))

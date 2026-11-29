@@ -22,6 +22,7 @@ import logging
 import httpx
 
 from ai.tools.derived_metrics import enrich
+from ai.tools.display_money import convert_live, money_note
 from ai.tools.meta_live_tools import shape_live_items
 from ai.config import MAX_RESULT_ITEMS
 from core.database import get_db
@@ -70,6 +71,9 @@ async def _get_token_and_groups(db, user_id, group_ids=None):
     if not groups:
         return access_token, [], "No client groups with Meta ad accounts found."
 
+    # Live figures in the same currency as the cached presets (D1): the owner's, converted.
+    from ai.tools.display_money import annotate_groups
+    await annotate_groups(db, user_id, groups)
     return access_token, groups, None
 
 
@@ -390,7 +394,8 @@ async def get_meta_insights_live(
                 "note": NO_CAMPAIGNS_NOTE,
             })
             continue
-        data = await _fetch_insights_live(ad_account_id, access_token, start_date, end_date, campaign_ids)
+        data = convert_live(await _fetch_insights_live(ad_account_id, access_token, start_date, end_date,
+                                                       campaign_ids), g)
 
         if "error" in data:
             all_results.append({
@@ -403,6 +408,7 @@ async def get_meta_insights_live(
             "group_id": g["id"],
             "group_name": g["name"],
             "date_range": f"{start_date} to {end_date}",
+            **money_note(g),
             **shape_live_items(data, level, g),
             "aggregated_metrics": data.get("metrics", {}).get("insights", {}),
         })
@@ -452,7 +458,7 @@ async def get_meta_insights_monthly(
                 "note": NO_CAMPAIGNS_NOTE,
             })
             continue
-        data = await _fetch_monthly_insights_live(ad_account_id, access_token, year, campaign_ids)
+        data = convert_live(await _fetch_monthly_insights_live(ad_account_id, access_token, year, campaign_ids), g)
 
         if "error" in data:
             all_results.append({"group_id": g["id"], "group_name": g["name"], "error": data["error"]})
@@ -463,6 +469,7 @@ async def get_meta_insights_monthly(
             "group_id": g["id"],
             "group_name": g["name"],
             "year": year,
+            **money_note(g),
             "months": months,
             "yearly_total_spend": round(sum(m["spend"] for m in months), 2),
             "yearly_total_results": sum(m["results"] for m in months),
