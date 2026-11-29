@@ -23,3 +23,10 @@ def test_change_asks_get_the_previous_window():
     assert "start_a=2026-11-09" in t and "end_a=2026-11-15" in t and "end_b=2026-11-22" in t
     assert change_text(w, "What is Aura's CPL?") == ""
     assert change_text(None, "why did it fall") == ""
+
+
+def test_only_a_real_bucket_line_value_counts_as_grounded():
+    from ai.orchestrator import _REAL_BUCKET_LINE
+    assert _REAL_BUCKET_LINE.search('{"bucket_line": "Act · 2 / Watch · 1 / Fine · 9"}')
+    assert not _REAL_BUCKET_LINE.search('{"grounding": "leave it out unless a tool returned bucket_line"}')
+    assert not _REAL_BUCKET_LINE.search('{"bucket_line": ""}')

@@ -799,6 +799,10 @@ def _agent_tool_names(frame, page=None) -> list:
 _BUCKET_LINE = re.compile(r"(?im)^[\s>*\-•#]*\**\s*(act|watch|fine)\s*\**\s*·\s*\**\s*\d+")
 
 
+# A tool result that carries real counts: a non-empty "bucket_line" value (not a note that merely names it).
+_REAL_BUCKET_LINE = re.compile(r'"bucket_line"\s*:\s*"[^"]')
+
+
 def strip_ungrounded_buckets(reply: str) -> str:
     """Drop the format's Act/Watch/Fine count lines when no tool this turn returned real counts (QA O3/O8):
     gpt-4o copies the format's example counts. A heading left with nothing under it goes too."""
@@ -1417,7 +1421,7 @@ async def run_chat(
                 if not bad_args:
                     _add_ui_block(agent_changes, len(agent_changes) > changes_before, tc.name, result)
 
-                if "bucket_line" in str(result) or _BUCKET_LINE.search(str(result)):
+                if _REAL_BUCKET_LINE.search(str(result)):
                     grounded_buckets[0] = True
                 history.append({
                     "role": "tool",

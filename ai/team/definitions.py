@@ -467,6 +467,8 @@ _ANSWER = """
 This is the owner's format. It overrides the formatting rules above: no headings and no "Recommendations" or
 "Next steps" sections; the checklist is the only list of actions.
 """ + ANSWER_FORMAT + """How to fill the format in this app (it never overrides the facts):
+- Check the question's premise first. If the owner says something fell, rose or broke and the figures show it
+  did not, say so in the first line with the figures, then answer what did change.
 - Every number, percent and count you write comes from a tool result in this turn. The numbers in the format
   above are examples: never copy them.
 - Write a percent change only when a tool returned it as a change: `change` from
