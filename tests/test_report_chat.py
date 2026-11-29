@@ -52,7 +52,7 @@ async def test_an_agents_create_in_its_chat_is_a_proposal_not_a_report(mock_db, 
     assert prop["sends_to"] == {"channel_id": "C0BIRDY", "channel_name": "birdy-reports", "default_channel": True}
     assert prop["schedule_label"] == "Every day · 09:00"
     told = next(m["content"] for _, _, msgs in p.calls for m in msgs if m.get("role") == "tool")
-    assert "waiting for the owner's approval" in told
+    assert "Nothing is saved until they approve" in told
     archived = await mock_db["ai_conversation_log"].find_one({"role": "assistant"})
     assert archived["proposals"][0]["id"] == prop["id"]
     # 2A: the Slack tool is a Slack stop, live and done

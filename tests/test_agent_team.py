@@ -227,8 +227,8 @@ def test_birdy_reads_across_areas_and_writes_only_agency_settings():
     assert names & defs.WRITE_TOOLS == set(defs.BIRDY_WRITE)
     # never an ads or a call-centre write
     assert not names & (set(defs.MEDIA_BUYER_WRITE) | set(defs.SALES_COACH_WRITE))
-    # asked by another agent, Birdy only reads
-    assert not set(defs.tool_names(defs.BIRDY, nested=True)) & defs.WRITE_TOOLS
+    # asked by another agent, Birdy only reads (and may put up report cards, which change nothing)
+    assert set(defs.tool_names(defs.BIRDY, nested=True)) & defs.WRITE_TOOLS == set(defs.CARD_TOOLS[defs.BIRDY])
 
 
 async def test_offered_tools_per_agent(mock_db, registry):
@@ -679,7 +679,9 @@ def test_apply_proposal_runs_the_owner_agent(api, monkeypatch, registry, mock_db
     every = client.get("/api/chat/conversations").json()["conversations"]
     assert {c["session_id"]: c["agent"] for c in every}[out["session_id"]] == "sales_coach"
     msgs = client.get(f"/api/chat/conversations/{first['session_id']}").json()["messages"]
-    assert msgs[-1]["proposals"][0]["status"] == "approved" and msgs[-1]["route"]["steps"]
+    assert msgs[-2]["proposals"][0]["status"] == "approved" and msgs[-2]["route"]["steps"]
+    # the card's chat is told, in a hidden note the app filters out
+    assert msgs[-1]["role"] == "user" and msgs[-1]["content"].startswith("[UI_RESPONSE] Approved the card")
 
 
 def test_dismiss_proposal(api, monkeypatch, registry):

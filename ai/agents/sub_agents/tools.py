@@ -109,7 +109,9 @@ def parent_tool_names(parent: str) -> set[str]:
         raise ValueError(f"unknown parent agent: {parent!r}")
     # A sub-agent only ever reads and proposes, so it may be given its main agent's read tools.
     from ai.team import definitions as team_defs
-    return set(team_defs.tool_names(parent, nested=True)) - _ui_only_tools() - NOT_FOR_SUB_AGENTS
+    # A sub-agent (and a helper) only reads: the report cards a delegated main agent may put up are not its.
+    return (set(team_defs.tool_names(parent, nested=True)) - _ui_only_tools() - NOT_FOR_SUB_AGENTS
+            - team_defs.CARD_TOOL_NAMES)
 
 
 @lru_cache(maxsize=None)

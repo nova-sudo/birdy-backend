@@ -36,6 +36,7 @@ from ai.team import delegation
 from ai.team import lesson_tools as team_lesson_tools
 from ai.team import pinning as team_pinning
 from ai.team import propose_only as team_propose_only
+from ai.team import proposals as team_proposals
 from ai.team import route as team_route
 from ai.team import setup as team_setup
 from ai.team import setup_chat as team_setup_chat
@@ -786,7 +787,8 @@ def _agent_tool_names(frame, page=None) -> list:
         if frame.sub.credit_budget > 0:
             # Paid tools the owner gave it a per-run credit budget for (they spend from it, ai/team/user_turn.py).
             parent |= budgeted_tools(frame.parent_main)
-        return [n for n in frame.sub.tools if n in parent and n not in NOT_FOR_SUB_AGENTS]
+        return [n for n in frame.sub.tools
+                if n in parent and n not in NOT_FOR_SUB_AGENTS and n not in team_defs.CARD_TOOL_NAMES]
     names = team_defs.tool_names(frame.agent, nested=team_propose_only.restricted(frame),
                                  one_client=bool(frame.client_group_id))
     if frame.agent == team_defs.MEDIA_BUYER and not frame.nested and stock_card_tools.current_stock_card.get():
@@ -898,7 +900,8 @@ async def run_chat(
     # that began under older instructions must not keep them.
     if frame is not None:
         fresh = {"role": "system", "content": await _agent_system_prompt(
-            frame, db, user_id, client_group_id, client_name, source, page)}
+            frame, db, user_id, client_group_id, client_name, source, page)
+            + await team_proposals.chat_cards_block(db, user_id, session_id)}
         if history and history[0].get("role") == "system":
             history[0] = fresh
         else:
@@ -1323,7 +1326,8 @@ async def run_chat(
                 elif frame is not None and (tc.name not in offered
                                             or (team_propose_only.restricted(frame)
                                                 and tc.name in team_defs.WRITE_TOOLS
-                                                and not _budgeted_in_sub(frame, tc.name))):
+                                                and not _budgeted_in_sub(frame, tc.name)
+                                                and tc.name not in team_defs.CARD_TOOL_NAMES)):
                     result = json.dumps({"error": (
                         f"{tc.name} isn't available to {team_defs.NAMES.get(frame.agent, 'this agent')} "
                         "here. Use only the tools you were given.")})
@@ -1355,12 +1359,19 @@ async def run_chat(
                     # (services/report_proposals.py). Every create check runs now.
                     fields = {k: v for k, v in args.items() if k != "confirm_code"}
                     result = await delegation.propose_slack_report(frame, db, user_id, _mcp_caller(frame)["agent"],
-                                                                   fields)
+                                                                   fields, session_id=session_id)
+                elif (frame is not None and tc.name in team_defs.TEST_CARD_TOOLS and _mcp_caller(frame)
+                      and (team_propose_only.restricted(frame) or source != conversation_log.SOURCE_SLACK)):
+                    # In the app a test send is a card too: it posts when the owner presses it
+                    # (services/report_proposals.py). In a Slack thread it keeps its two steps.
+                    result = await delegation.propose_slack_test(frame, db, user_id, _mcp_caller(frame)["agent"],
+                                                                 tc.name, args, session_id=session_id)
                 elif frame is not None and tc.name in SETTINGS_CREATE_TOOLS:
                     # In an agent chat a new alert or custom metric is proposed, never saved: the owner
                     # approves it on its card (services/settings_proposals.py). Every create check runs now (O5).
                     fields = {k: v for k, v in args.items() if k != "confirm_code"}
-                    result = await delegation.propose_setting(frame, db, user_id, tc.name, fields)
+                    result = await delegation.propose_setting(frame, db, user_id, tc.name, fields,
+                                                              session_id=session_id)
                 elif (tc.name in mcp_client.MCP_TOOL_NAMES or tc.name in mcp_only) and mcp is not None:
                     result = await mcp_client.call_mcp_tool(mcp, tc.name, args)
                 else:

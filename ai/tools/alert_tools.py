@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from ai.tools.registry import registry
 from core.constants import METRIC_LABELS, OPERATOR_LABELS
 from core.utils import mongo_to_dict
-from services.alert_service import format_condition_display, evaluate_alert
+from services.alert_service import TRACKING_HELP, TRACKING_MODES, format_condition_display, evaluate_alert, tracking_error
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +75,7 @@ async def prepare_alert(
     target_group_ids=None,
     description="",
     notification_channels=None,
+    tracking_mode=None,
     **_,
 ):
     """Check and normalise an alert without saving it: {"error"} or {"fields", "preview"}. `fields` is what
@@ -98,6 +99,8 @@ async def prepare_alert(
     if period is None:
         return {"error": f"Invalid period '{asked_period}'. Valid: {', '.join(VALID_PERIODS)} "
                          "(today; day = yesterday; week = last 7 days; month = last 30 days)."}
+    if problem := tracking_error(tracking_mode, metric, operator):
+        return {"error": problem}
 
     # Alerts only ever target active clients. Empty = every active client, and the preview says so.
     active = await db["client_groups"].find(
@@ -122,6 +125,7 @@ async def prepare_alert(
         "target_group_names": group_names,
         "notification_channels": list(notification_channels or ["in_app"]),
         "frequency": frequency or "daily",
+        "tracking_mode": tracking_mode or "total",
     }
     preview = {
         "name": name,
@@ -132,6 +136,8 @@ async def prepare_alert(
         "frequency": fields["frequency"],
         "notifies": fields["notification_channels"],
     }
+    if fields["tracking_mode"] != "total":
+        preview["tracking_mode"] = fields["tracking_mode"]
     if asked_period != period:
         preview["period_note"] = f"Period '{asked_period}' is saved as '{period}'."
     return {"fields": fields, "preview": preview}
@@ -141,6 +147,8 @@ def describe_alert(preview: dict) -> str:
     """The preview as the lines an approval card shows."""
     lines = [f"When {preview['condition']} ({preview['period']})", f"Covers: {preview['covers']}",
              f"Type: {preview['type']} · checked {preview['frequency']} · notifies {', '.join(preview['notifies'])}"]
+    if preview.get("tracking_mode"):
+        lines.append(f"Checked {preview['tracking_mode'].replace('_', ' ')} (each one on its own figures)")
     if preview.get("period_note"):
         lines.append(preview["period_note"])
     return "\n".join(lines)
@@ -216,7 +224,7 @@ async def create_alert(db, user_id, mongo_client=None, confirm_code=None, **args
 
 
 _CREATE_FIELDS = ("name", "metric", "operator", "value", "period", "type", "frequency", "target_group_ids",
-                  "description", "notification_channels")
+                  "description", "notification_channels", "tracking_mode")
 
 
 async def update_alert(
@@ -224,7 +232,7 @@ async def update_alert(
     name=None, status=None, type=None, frequency=None,
     metric=None, operator=None, value=None, period=None,
     target_group_ids=None, description=None,
-    snooze_hours=None,
+    snooze_hours=None, tracking_mode=None,
     **_,
 ):
     """Update an existing alert. Only provided fields are changed."""
@@ -244,6 +252,14 @@ async def update_alert(
         update_fields["type"] = type
     if frequency is not None:
         update_fields["frequency"] = frequency
+    mode = tracking_mode if tracking_mode is not None else alert.get("tracking_mode")
+    if tracking_mode is not None or (mode in ("per_campaign", "per_adset", "per_ad")
+                                     and (metric is not None or operator is not None)):
+        cond = alert.get("condition") or {}
+        if problem := tracking_error(mode, metric or cond.get("metric"), operator or cond.get("operator")):
+            return {"error": problem}
+        if tracking_mode is not None:
+            update_fields["tracking_mode"] = tracking_mode
 
     # Partial condition update — merge with existing
     if any(v is not None for v in (metric, operator, value, period)):
@@ -333,7 +349,7 @@ def register_alert_tools():
             "hp_leads_with_calls, hp_answered_calls, hp_talk_time, hp_connect_rate, hp_answer_rate) and account-wide per-agent "
             "(hp_agent_outbound, hp_agent_inbound, hp_agent_answered, hp_agent_convos, hp_agent_appts, hp_agent_talk_min, hp_agent_answer_rate). "
             "For GHL tags, use 'tag:TAG_NAME' as the metric (e.g., 'tag:Hot Lead', 'tag:booked consult hp'). "
-            f"Valid operators: {_VALID_OPERATORS}. "
+            f"Valid operators: {_VALID_OPERATORS}. " + TRACKING_HELP + " "
             "Two steps: called without confirm_code it saves nothing and returns a preview (what it watches, "
             "which clients it covers) and a confirm_code; call again with the same arguments plus confirm_code "
             "only after the user says yes. In an agent chat in Birdy the call proposes the alert on an approval card."
@@ -354,6 +370,8 @@ def register_alert_tools():
                     "description": "Client group IDs to monitor. Omit for every active client (the preview says how many).",
                 },
                 "description": {"type": "string", "description": "Optional description."},
+                "tracking_mode": {"type": "string", "enum": list(TRACKING_MODES),
+                                  "description": "How it is checked (default total). per_campaign for 'any campaign'."},
             },
             "required": ["name", "metric", "operator", "value"],
         },
@@ -384,6 +402,8 @@ def register_alert_tools():
                 },
                 "description": {"type": "string", "description": "New description."},
                 "snooze_hours": {"type": "integer", "description": "Snooze alert for this many hours."},
+                "tracking_mode": {"type": "string", "enum": list(TRACKING_MODES),
+                                  "description": "total, per_client, per_campaign, per_adset or per_ad."},
             },
             "required": ["alert_id"],
         },

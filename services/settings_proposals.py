@@ -26,6 +26,9 @@ PROPOSED_NOTE = ("Proposed; waiting for the owner's approval. Nothing is saved y
                  "below your answer and approves or declines it there. Tell them it is waiting for their "
                  "approval, say what it covers (the preview), and don't call the create tool again for it.")
 
+WAITING_NOTE = ("That is already waiting for the owner's approval on its card, unchanged, so no new card was made. "
+                "Say it is waiting on the card; don't propose it again.")
+
 
 class ProposalRefused(Exception):
     pass
@@ -67,6 +70,36 @@ async def build(db, user_id: str, tool: str, args: dict, *, proposed_by: str, cl
         "proposed_by": proposed_by,
         "client_group_id": client_group_id,
     }
+
+
+async def approved_note(db, user_id: str, proposal: dict, made: dict) -> str:
+    """The hidden [UI_RESPONSE] note for the card's chat once the owner approved it (report flow v2: agents
+    learn card outcomes): what exists now, with its id. An alert that should post to Slack but has no Slack
+    report yet gets the next step the direct create_alert gives (ai/mcp/alert_mcp.NEXT_STEP_AGENT), now that
+    the alert has an id to name."""
+    applied = made.get("applied") or {}
+    title = proposal.get("title")
+    if applied.get("type") != ALERT:
+        return (f"[UI_RESPONSE] Approved the card \"{title}\": custom metric created, id {applied.get('metric_id')}. "
+                "It exists now; don't propose it again.")
+    alert_id = applied.get("alert_id")
+    note = (f"[UI_RESPONSE] Approved the card \"{title}\": alert created, id {alert_id}. It exists now; don't "
+            "propose it again.")
+    channels = ((proposal.get("preview") or {}).get("notifies")
+                or (proposal.get("payload") or {}).get("notification_channels") or [])
+    if "slack" in channels:
+        from ai.mcp import alert_mcp
+        try:
+            slack = await alert_mcp._slack_note(db, user_id, alert_id)
+        except Exception:
+            slack = None
+        if slack and slack != alert_mcp.SLACK_NEEDS_REPORT:
+            note += f" For the owner: {slack}"
+        elif slack:
+            name = ((proposal.get("preview") or {}).get("name") or "Alert")[:70]
+            note += " " + alert_mcp.NEXT_STEP_AGENT.format(name=name, alert_id=alert_id).replace(
+                "in this same turn", "in your next turn")
+    return note
 
 
 async def apply(db, user_id: str, proposal: dict, mongo_client=None) -> dict:
