@@ -65,6 +65,18 @@ TOOL_LABELS = {
     "get_call_trend": "Calls against the period before",
     "get_sales_outcomes": "Booked, closed and speed to lead",
     "recall_conversations": "Earlier chats",
+    "recent_changes": "Recent changes",
+    "funnel": "Funnel",
+    "get_fired_alerts": "Alerts that fired",
+    "explain_alert": "Why an alert fired",
+    "get_budget_pacing": "Budget pacing",
+    "get_suggestions": "Agent suggestions",
+    "refresh_client_data": "Refreshing data",
+    "refresh_status": "Refresh progress",
+    "list_view_columns": "Table columns",
+    "create_saved_view": "Saved a view",
+    "dashboard_propose_widget": "Dashboard widget",
+    "catalog_search": "Metric catalog",
     "propose_sub_agent": "A new sub-agent",
     "use_helper": "Started a helper",
     "get_call_recordings_summary": "Call recordings",
@@ -114,6 +126,19 @@ SLACK = "slack"
 
 _DETAIL_KEYS = ("date_preset", "preset", "period", "window", "days", "level", "since", "until",
                 "start_date", "end_date", "year", "query", "code")
+
+
+def with_true_time(route: dict | None, seconds: float) -> dict | None:
+    """A finished route with the reply's true time, from the request to the answer being sent: the checks
+    before the turn and the saving after it included (QA M16: the map said 4-7s on ~30s answers). The first
+    step, the addressed agent that ran the whole reply, gets the same time."""
+    if not route:
+        return route
+    seconds = round(max(float(seconds), float(route.get("seconds") or 0)), 1)
+    steps = [dict(s) for s in route.get("steps") or []]
+    if steps:
+        steps[0]["seconds"] = max(seconds, float(steps[0].get("seconds") or 0))
+    return {**route, "seconds": seconds, "steps": steps}
 
 
 def tool_kind(name: str) -> Optional[str]:
