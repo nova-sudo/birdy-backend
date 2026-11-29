@@ -435,6 +435,26 @@ MESSAGE_MAX = 480
 DRAFTS_MAX = 25
 
 
+PREVIEW_MAX = 160
+
+
+def _leads_phrase(n: int) -> str:
+    """'1 new lead has' / '3 new leads have'."""
+    return f"{n} new lead has" if n == 1 else f"{n} new leads have"
+
+
+def _clip(text: str, limit: int) -> str:
+    """The text whole when it fits, else cut at the last word boundary before `limit` with '…' (never mid-word:
+    "call you b")."""
+    text = str(text or "")
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - 1]
+    if " " in cut and not text[limit - 1].isspace():
+        cut = cut[:cut.rfind(" ")]
+    return cut.rstrip(" ,;:.-") + "…"
+
+
 def _fill(template: str, lead: dict) -> str:
     first = lead.get("first_name") or (lead.get("name") or "").split(" ")[0] or "there"
     return re.sub(r"\{\{?\s*first_name\s*\}?\}", first, template)
@@ -470,9 +490,9 @@ async def draft_follow_ups(db, user_id, group_id, message, contact_ids=None, sin
         agent=FOLLOW_UP_AGENT, client_group_id=client["client_group_id"], client_name=client["name"] or "",
         severity=SEVERITY_MEDIUM, icon="phone", platform="Calls",
         title=f"Follow up {len(drafts)} uncalled lead{'s' if len(drafts) != 1 else ''} for {client['name']}",
-        description=(f"{len(drafts)} new leads have had no call. Sales Coach drafted a {channel.replace('_', ' ')} "
-                     f"for each; nothing was sent. First: {drafts[0]['name']} ({drafts[0]['added'][:10]}): "
-                     f"“{drafts[0]['message'][:160]}”"),
+        description=(f"{_leads_phrase(len(drafts))} had no call. Sales Coach drafted a "
+                     f"{channel.replace('_', ' ')} for each; nothing was sent. First: {drafts[0]['name']} "
+                     f"({drafts[0]['added'][:10]}): “{_clip(drafts[0]['message'], PREVIEW_MAX)}”"),
         evidence=Evidence(window=str(found["window"].get("since") if isinstance(found["window"], dict) else "all"),
                           stats=[Stat("Not called", str(client["not_called"]), bad=True),
                                  Stat("Reach", f"{client['reach_pct']}%" if client["reach_pct"] is not None else "n/a"),

@@ -149,3 +149,32 @@ async def test_slow_speed_finding_counts_called_of_all_leads(mock_db):
     f = await cf.speed_finding(mock_db, U, {"id": "a", "name": "Aura", "ghl_location_id": "la"}, 60, today=TODAY)
     assert f is not None and "3h" in f.title
     assert f.evidence.raw["n"] == 5 and f.evidence.raw["leads"] == 7 and f.evidence.raw["within_target"] == 0
+
+
+# ── Follow-up drafts: plural and a preview cut at a word ──────────────────────
+
+def test_follow_up_text_pluralises_and_cuts_at_a_word():
+    from ai.tools.coach_tools import _clip, _leads_phrase
+    assert _leads_phrase(1) == "1 new lead has" and _leads_phrase(3) == "3 new leads have"
+    msg = "Hi Mary, it's Cloud Nine about your body sculpting voucher. We tried to reach you today and would love to " \
+          "call you back at a time that suits you, just reply with a day."
+    out = _clip(msg, 160)
+    assert len(out) <= 160 and out.endswith("…") and msg.startswith(out[:-1]) and msg[len(out) - 1] == " "
+    assert _clip("short one", 160) == "short one"
+
+
+async def test_follow_up_suggestion_for_one_lead_reads_right(mock_db):
+    from ai.tools import coach_tools as ct
+    await mock_db["client_groups"].insert_one({"user_id": U, "id": "a", "name": "Aura", "ghl_location_id": "la",
+                                               "call_log_provider": "hotprospector"})
+    await mock_db["ghl_contacts"].insert_one({"user_id": U, "client_group_id": "a", "match_keys": ["phone:1"],
+                                              "contact_data": {"id": "c1", "firstName": "Mary",
+                                                               "dateAdded": _d(1) + "T10:00:00Z"}})
+    long = "Hi {first_name}, " + "we would love to call you back about the voucher you grabbed " * 4
+    out = await ct.draft_follow_ups(mock_db, U, "a", long)
+    assert out["proposed"] and out["drafts_total"] == 1
+    sug = await mock_db["ai_suggestions"].find_one({"user_id": U})
+    assert sug["description"].startswith("1 new lead has had no call") and "1 new leads" not in sug["description"]
+    quoted = sug["description"].split("“", 1)[1].rstrip("”")
+    assert quoted.endswith("…") and len(quoted) <= ct.PREVIEW_MAX
+    assert out["drafts"][0]["message"].startswith("Hi Mary,") and not out["drafts"][0]["message"].endswith("…")
