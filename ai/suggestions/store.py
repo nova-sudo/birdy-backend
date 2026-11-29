@@ -223,11 +223,35 @@ async def upsert_finding(db, user_id: str, finding: Finding, *, composer: str = 
     return doc, True, True
 
 
+async def orphaned_agent_ids(db, user_id: str) -> list:
+    """Agent ids on the user's open suggestions whose agent no longer exists. A deleted agent never runs
+    again, so nothing re-checks its items: Fake it's "CPL up 112% week on week" from 9 Nov was still open on
+    29 Nov, contradicting the data (QA2 D4)."""
+    ids = [a for a in await db[SUGGESTIONS].distinct("agent_id", {"user_id": user_id, "status": STATUS_OPEN})
+           if a]
+    if not ids:
+        return []
+    from ai.agents.store import AGENTS
+    alive = set(await db[AGENTS].distinct("_id", {"_id": {"$in": ids}}))
+    return [a for a in ids if a not in alive]
+
+
 async def list_open_suggestions(db, user_id: str, limit: int = 50) -> list[dict]:
-    cursor = db[SUGGESTIONS].find(
-        {"user_id": user_id, "status": STATUS_OPEN}
-    ).sort("created_at", -1).limit(limit)
+    q = {"user_id": user_id, "status": STATUS_OPEN}
+    dead = await orphaned_agent_ids(db, user_id)
+    if dead:
+        q["agent_id"] = {"$nin": dead}
+    cursor = db[SUGGESTIONS].find(q).sort("created_at", -1).limit(limit)
     return await cursor.to_list(length=limit)
+
+
+async def close_agent_items(db, user_id: str, agent_id: str) -> int:
+    """Resolve the open suggestions of an agent that is being deleted: no run will ever re-check them."""
+    res = await db[SUGGESTIONS].update_many(
+        {"user_id": user_id, "agent_id": agent_id, "status": STATUS_OPEN},
+        {"$set": {"status": STATUS_RESOLVED, "resolved_at": _now(), "resolved_reason": "agent_deleted",
+                  "updated_at": _now()}})
+    return res.modified_count
 
 
 async def list_recent_applied(db, user_id: str, *, within_hours: int = 24,

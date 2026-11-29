@@ -162,6 +162,8 @@ async def delete_draft_agent(db, user_id: str, agent_id: str) -> bool:
     for coll in (RULES, RULE_VERSIONS, MEMORY, PRACTICE, PROPOSALS, JOBS, RUNS, CARDS, OUTCOMES, SLACK_ACTIONS):
         await db[coll].delete_many({"agent_id": agent_id})
     await claims.release_clients(db, user_id, agent_id)
+    from ai.suggestions.store import close_agent_items
+    await close_agent_items(db, user_id, agent_id)   # its open items would otherwise stay open forever (D4)
     return True
 
 
