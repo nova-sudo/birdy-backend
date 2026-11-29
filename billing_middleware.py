@@ -24,6 +24,21 @@ PLAN_LIMITS = {
 # Only Scale plan users can purchase extra client slots
 EXTRA_CLIENTS_ALLOWED_PLANS = {"scale"}
 
+# Whop membership statuses that grant access: the one list every check uses
+# (billing.py, credits.py and the admin console import it from here).
+#   - "canceling": cancelled at period end; paid until then, so it keeps working.
+#   - "past_due": Whop is retrying the payment; access stays during the retries,
+#     and Whop moves the membership to an ended status if they all fail.
+# These used to disagree: billing and credits counted all four, while every gate
+# below allowed only active/trialing, so a cancelling customer was shown as
+# subscribed, with credits, yet locked out and sent to pick a plan.
+ACTIVE_STATUSES = frozenset({"active", "trialing", "past_due", "canceling"})
+
+
+def is_active(sub: dict | None) -> bool:
+    """Whether this subscription grants access."""
+    return bool(sub) and sub.get("status") in ACTIVE_STATUSES
+
 # The most clients an admin override may grant. A typo of 1000 for 100 is
 # the failure this guards against, not anyone's real need.
 MAX_CLIENT_LIMIT_OVERRIDE = 1000
@@ -31,8 +46,8 @@ MAX_CLIENT_LIMIT_OVERRIDE = 1000
 
 def plan_client_limit(sub: dict | None) -> int:
     """What the subscription alone allows: the plan's base, plus paid extra
-    slots on plans that sell them. 0 with no active/trialing subscription."""
-    if not sub or sub.get("status") not in ("active", "trialing"):
+    slots on plans that sell them. 0 with no active subscription (ACTIVE_STATUSES)."""
+    if not is_active(sub):
         return 0
     plan_id = sub.get("plan_id", "starter")
     extra = sub.get("extra_clients_paid", 0) if plan_id in EXTRA_CLIENTS_ALLOWED_PLANS else 0
@@ -67,12 +82,12 @@ async def _get_subscription_and_count(current_user: str, mongo_client):
 
 async def require_active_subscription(current_user: str, mongo_client) -> dict:
     """
-    Raise 402 if the user has no active/trialing subscription.
+    Raise 402 if the user has no active subscription (ACTIVE_STATUSES).
     Returns the subscription dict if valid.
     """
     sub, _, _user = await _get_subscription_and_count(current_user, mongo_client)
 
-    if not sub or sub.get("status") not in ("active", "trialing"):
+    if not is_active(sub):
         raise HTTPException(
             status_code=402,
             detail={
@@ -89,8 +104,7 @@ def needs_plan(user: dict | None) -> bool:
     document (or just its `subscription` and `client_limit_override` fields)."""
     if override_limit(user) is not None:
         return False
-    sub = (user or {}).get("subscription")
-    return not sub or sub.get("status") not in ("active", "trialing")
+    return not is_active((user or {}).get("subscription"))
 
 
 async def check_client_limit(current_user: str, mongo_client):
@@ -128,7 +142,7 @@ async def check_client_limit(current_user: str, mongo_client):
     # There is no free tier: every client needs an active plan, the first one
     # included. Setup has a required plan step before the first client, and a
     # sandbox account gets its plan there without paying (billing.sandbox_plan).
-    if not sub or sub.get("status") not in ("active", "trialing"):
+    if not is_active(sub):
         raise HTTPException(
             status_code=402,
             detail={
