@@ -97,6 +97,44 @@ def _symbol(currency: str | None) -> str:
     return _CURRENCY_SYMBOLS.get(currency.upper(), f"{currency.upper()} ")
 
 
+_INSIGHT_COLLECTIONS = ("facebook_ad_insights", "facebook_adset_insights", "facebook_campaign_insights")
+
+
+async def resolve_currency(db, user_id: str | None, group: dict) -> str | None:
+    """The currency a client's suggestions are written in. A group with no `ad_account_currency` used to get
+    "$" (one client's cards in dollars beside everyone else's pounds), so fall back, in order, to: the
+    account's own currency as the last Meta fetch stored it (facebook_cache.original_currency), the latest
+    insights row's account_currency, then the owner's default currency. None when nothing says."""
+    cur = group.get("ad_account_currency") or (group.get("facebook_cache") or {}).get("original_currency")
+    if cur:
+        return str(cur).upper()
+    gid = group.get("id")
+    try:
+        if gid is not None and db is not None:
+            if not (group.get("facebook_cache") or {}) and "facebook_cache" not in group:
+                row = await db["client_groups"].find_one({"id": gid, "user_id": user_id},
+                                                         {"facebook_cache.original_currency": 1, "_id": 0}) or {}
+                cur = (row.get("facebook_cache") or {}).get("original_currency")
+                if cur:
+                    return str(cur).upper()
+            for coll in _INSIGHT_COLLECTIONS:
+                row = await db[coll].find_one({"client_group_id": gid, "insight_data.account_currency": {"$nin": [None, ""]}},
+                                              {"insight_data.account_currency": 1, "_id": 0}, sort=[("date_start", -1)])
+                if row:
+                    return str(row["insight_data"]["account_currency"]).upper()
+        if user_id and db is not None:
+            u = await db["users"].find_one({"user_id": user_id}, {"default_currency": 1, "_id": 0}) or {}
+            if u.get("default_currency"):
+                return str(u["default_currency"]).upper()
+    except Exception as e:
+        logger.warning("currency fallback failed for %s: %s", gid, e)
+    return None
+
+
+async def currency_symbol(db, user_id: str | None, group: dict) -> str:
+    return _symbol(await resolve_currency(db, user_id, group))
+
+
 def _is_active(status) -> bool:
     return str(status or "").strip().upper() == "ACTIVE"
 
@@ -159,7 +197,8 @@ class UselessAdPurger:
 
         client_group_id = client_group.get("id")
         client_name = client_group.get("name") or "Client"
-        symbol = _symbol(client_group.get("ad_account_currency"))
+        symbol = await currency_symbol(getattr(ctx, "db", None), getattr(ctx, "user_id", None) or client_group.get("user_id"),
+                                       client_group)
         profile = _profile((ctx.config or {}).get("strictness") if ctx else None)
         min_spend = profile["min_spend"].get(window, 30.0)
         zero_floor = profile["zero_lead_floor"].get(window, 50.0)

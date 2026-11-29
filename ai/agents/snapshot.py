@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from ai.agents.store import AD_DAYS, RULES
-from ai.suggestions.agents.useless_ad_purger import _symbol
+from ai.suggestions.agents.useless_ad_purger import currency_symbol
 from core.utils import get_result_value
 
 
@@ -141,7 +141,7 @@ async def load_client_ctx(db, user_id: str, client_group_id: str, agent: dict) -
     return ClientCtx(
         client_group_id=client_group_id,
         name=group.get("name") or "",
-        currency_symbol=_symbol(group.get("ad_account_currency")),
+        currency_symbol=await currency_symbol(db, user_id, group),
         target_cpl=target,
         overrides=overrides,
         tz=tz,

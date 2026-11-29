@@ -521,3 +521,26 @@ def test_tools_registered_for_marketing_guru_and_pinned():
     assert not set(bt.READ_TOOLS) & set(defs.SALES_COACH_READ)
     nested = defs.tool_names("media_buyer", nested=True)
     assert "get_budgets" in nested and "apply_meta_change" not in nested
+
+
+# ── suggestion currency: never "$" by default (coordinator add-on to M4 / M19) ──
+
+async def test_suggestion_currency_falls_back_to_the_real_currency(mock_db):
+    from ai.suggestions.agents.useless_ad_purger import currency_symbol, resolve_currency
+    assert await currency_symbol(mock_db, U, {"id": "g", "ad_account_currency": "gbp"}) == "£"
+    assert await resolve_currency(mock_db, U, {"id": "g", "facebook_cache": {"original_currency": "EUR"}}) == "EUR"
+    await mock_db["facebook_ad_insights"].insert_many([
+        {"client_group_id": "g2", "date_start": "2026-11-01", "insight_data": {"account_currency": "USD"}},
+        {"client_group_id": "g2", "date_start": "2026-11-20", "insight_data": {"account_currency": "GBP"}}])
+    assert await resolve_currency(mock_db, U, {"id": "g2", "facebook_cache": {}}) == "GBP"   # latest row
+    await mock_db["users"].insert_one({"user_id": U, "default_currency": "GBP"})
+    assert await currency_symbol(mock_db, U, {"id": "g3", "facebook_cache": {}}) == "£"      # owner's default
+    assert await currency_symbol(mock_db, "nobody", {"id": "g4", "facebook_cache": {}}) == "$"   # nothing says
+
+
+async def test_agent_context_uses_the_currency_fallback(mock_db):
+    from ai.agents.snapshot import load_client_ctx
+    await mock_db["users"].insert_one({"user_id": U, "default_currency": "GBP"})
+    await mock_db["client_groups"].insert_one({"user_id": U, "id": "lj", "name": "Lizzie Jayne", "targets": {"cpl": 9}})
+    ctx = await load_client_ctx(mock_db, U, "lj", {"_id": "a1"})
+    assert ctx.currency_symbol == "£"
