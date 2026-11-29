@@ -132,11 +132,8 @@ def _parse_gfm_table(paragraph: str) -> dict | None:
         row = (row + [""] * n_cols)[:n_cols]
         rows.append([cell(v) for v in row])
 
-    numeric_cols = [
-        all(r[c]["type"] == "raw_number" for r in rows[1:]) if rows[1:] else False
-        for c in range(n_cols)
-    ]
-    column_settings = [{"align": "right" if numeric_cols[c] else "left"} for c in range(n_cols)]
+    # Every column is left aligned, figures included (the owner's rule for all tables).
+    column_settings = [{"align": "left"} for _ in range(n_cols)]
     return {"type": "table", "rows": rows, "column_settings": column_settings}
 
 

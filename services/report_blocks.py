@@ -532,7 +532,10 @@ def _check_block(b, i, errs, clients, counters):
             if b.get("page_size") is not None:
                 out["page_size"] = max(1, min(100, int(b["page_size"])))
         if isinstance(b.get("column_settings"), list):
-            out["column_settings"] = b["column_settings"][:20]
+            # Every column is left aligned (the owner's rule for all tables), whatever the template asks.
+            out["column_settings"] = [
+                {**s, "align": "left"} if isinstance(s, dict) else s for s in b["column_settings"][:20]
+            ]
         if b.get("birdy_data") is not None:
             bd = _check_birdy_data(kind, b["birdy_data"], where, errs, clients)
             if bd is None:
