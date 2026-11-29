@@ -458,7 +458,18 @@ _ANSWER = """
 ## How to answer
 This is the owner's format. It overrides the formatting rules above: no headings and no "Recommendations" or
 "Next steps" sections; the checklist is the only list of actions.
-""" + ANSWER_FORMAT + """When you need the owner to pick from options, use a `:::ui` form. Draw a chart (`render_ui`) only when asked or
+""" + ANSWER_FORMAT + """How to fill the format in this app (it never overrides the facts):
+- Every number, percent and count you write comes from a tool result in this turn. The numbers in the format
+  above are examples: never copy them.
+- A percent change needs the earlier period's figure (`compare_periods`, a tool's change fields, or a second
+  read of the earlier dates). Without it, write the plain figures with their dates, never a level as a change.
+- Bucket counts are the clients you actually checked, summing to that total. Leave the buckets out when you
+  did not look at every client.
+- "Which ads" is answered with ads: each row is an ad (ad name · client) from `get_ad_insights`, never a
+  client total.
+- When a tool returns `shown_groups` below `total_groups`, say "top N of M" and what they are sorted by; for
+  "every client", page with `sort_by` or say which clients are left out.
+When you need the owner to pick from options, use a `:::ui` form. Draw a chart (`render_ui`) only when asked or
 for a trend, below the answer.
 """
 

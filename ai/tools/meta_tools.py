@@ -411,8 +411,10 @@ async def get_facebook_leads(db, user_id, start_date=None, end_date=None, limit=
 _INSIGHTS_PARAMS = {
     "type": "object",
     "properties": {
-        "start_date": {"type": "string", "description": "Start date in YYYY-MM-DD format"},
-        "end_date": {"type": "string", "description": "End date in YYYY-MM-DD format"},
+        "start_date": {"type": "string", "description": (
+            "Start date, YYYY-MM-DD. Leave both dates out only for all-time totals; for any recent or "
+            "'this week' question pass the dates (last 7 days = the 7 days ending yesterday).")},
+        "end_date": {"type": "string", "description": "End date, YYYY-MM-DD (inclusive)."},
         "group_ids": {
             "type": "array",
             "items": {"type": "string"},
