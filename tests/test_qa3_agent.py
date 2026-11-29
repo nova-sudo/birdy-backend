@@ -279,3 +279,53 @@ def test_ready_lines_survive_truncation_and_groups_go_before_a_bulleted_checklis
     reply = g.polish("**2 clients need action.**\n\n### Checklist\n- ☐ Today · fix A",
                      results=[json.dumps(out)], agency_chat=True)
     assert reply.index("Fine · 9") < reply.index("- ☐ Today")
+
+
+def test_no_step_is_called_a_leak_when_none_got_worse():
+    leak = {"from": "Leads matched in Birdy", "to": "Booked", "kept_pct": 5.5, "kept_pct_before": 5.1,
+            "change_pts": 0.4, "basis": "no step rate fell against the previous period: this is the lowest"}
+    reply = ("**No step got worse.**\n\nThe biggest leak is from Leads matched in Birdy to Booked, with 5.5% kept, "
+             "slightly better than 5.1%. Bookings held.")
+    out, dropped = g.strip_wrong_leaks(reply, leak)
+    assert dropped and "biggest leak" not in out and "Bookings held." in out
+
+
+def test_the_live_g5_ask_is_rewritten():
+    results = [json.dumps({"groups": [{"group_id": "g1", "changes": {"results": {"pct_change": 17.39}}}]})]
+    q = ("Explain the drop in leads for Aura from the calls side over the last 7 days. Leads increased by 17.39% "
+         "from 23 to 27, but we need to understand the calls.")
+    new, note = premise.neutral_ask(q, results, "g1", "Aura", None)
+    assert note and new.startswith("What changed in the leads for Aura") and "drop in leads" not in new
+
+
+def test_a_paid_offer_in_words_gets_the_confirm_form():
+    reply = ("Nothing cached shows why. I can proceed with a paid analysis of the call recordings. Let me know how "
+             "many calls you'd like to analyze.")
+    out = forms.ensure_confirm_form(reply, "sales_coach")
+    assert out.endswith(":::") and '"confirm": true' in out and "Let me know" not in out
+    passed_on = forms.ensure_confirm_form(reply, "media_buyer", "g1")
+    fwd = forms.forwarded('[UI_RESPONSE] {"call_count": "5"}', passed_on, "media_buyer")
+    assert fwd["agent"] == "sales_coach" and fwd["client_group_id"] == "g1"
+    text, lifted = forms.lift(out, owner="sales_coach", client_group_id="g1", about="q")
+    assert lifted and ":::ui" not in text
+
+
+def test_a_reply_that_says_the_same_gets_no_birdy_found():
+    steps = [{"asked_by": "media_buyer", "status": "done", "kind": "main", "name": "Birdy", "agent": "birdy",
+              "answer": "That's outside what I can see. I don't have access to call content or transcripts."}]
+    reply = ("That's outside what I can see. I don't have access to call content or transcripts. Check with "
+             "Sales Coach.")
+    assert g.fallback(reply, results=[], steps=steps, agent="media_buyer") == reply
+
+
+def test_their_clients_is_still_one_client_and_birdy_passes_complaints_on():
+    assert orch.one_client_question("why in calls do Aura's clients keep complaining?")
+    assert "ask_sales_coach" in delegation.complaint_text("why do Aura's clients complain?", "birdy")
+
+
+def test_the_same_confirm_lifted_twice_shows_once():
+    _, a = forms.lift(FORM, owner="sales_coach", client_group_id="g1", about="q\n(defs)")
+    _, b = forms.lift(FORM, owner="sales_coach", client_group_id=None, about="other")
+    out = forms.attach("Sales Coach can analyse calls.", a + b)
+    assert out.count(":::ui") == 1 and "(defs)" not in out
+    assert forms.ensure_confirm_form("I can run a paid analysis.", "birdy", "g1", lifted=a) == "I can run a paid analysis."

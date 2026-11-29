@@ -57,7 +57,7 @@ def lift(answer: str, *, owner: str, client_group_id: str | None, about: str) ->
                 f.setdefault(OWNER_KEY, owner)
                 if client_group_id:
                     f.setdefault(CLIENT_KEY, client_group_id)
-                f.setdefault(ABOUT_KEY, (about or "")[:300])
+                f.setdefault(ABOUT_KEY, (about or "").split("\n")[0][:300])
         forms.append(":::ui\n" + json.dumps(parsed, ensure_ascii=False) + "\n:::")
         return ""
 
@@ -71,7 +71,15 @@ def attach(reply: str, forms: list[str]) -> str:
         return reply
     text = _TYPED_CHOICE.sub("", reply or "")
     text = re.sub(r"[ \t]+\n", "\n", re.sub(r"\n{3,}", "\n\n", text)).strip()
-    new = [f for f in dict.fromkeys(forms) if f not in text]
+    new, seen = [], set()
+    for f in dict.fromkeys(forms):
+        parsed = _fields(UI_BLOCK.search(f).group(1)) if UI_BLOCK.search(f) else None
+        items = parsed if isinstance(parsed, list) else [parsed]
+        key = tuple(sorted(str(x.get("id")) for x in items if isinstance(x, dict))) or (f,)
+        if key in seen or f in text:
+            continue     # one form per question: the same confirm lifted from two agents is shown once
+        seen.add(key)
+        new.append(f)
     return (text + ("\n\n" + "\n\n".join(new) if new else "")).strip()
 
 
@@ -92,3 +100,30 @@ def forwarded(message: str, previous_reply: str | None, me: str) -> dict | None:
                 return {"agent": f[OWNER_KEY], "client_group_id": f.get(CLIENT_KEY), "about": f.get(ABOUT_KEY) or "",
                         "values": values, "form": m.group(0)}
     return None
+
+
+# A paid call analysis offered in words with no form ("Let me know how many calls you'd like to analyze") is a
+# dead end: a typed number never starts it (QA2 A4). The offer gets the confirm form the tool asks for.
+_PAID_OFFER = re.compile(r"\b(paid analysis|analy[sz]e (?:the |some |more )?(?:call|recording)|analysis of the call|"
+                         r"transcrib\w+ and analy[sz]\w*|how many calls you'?d like)", re.I)
+CONFIRM_FORM = (':::ui\n[{"id": "call_count", "type": "radio", "label": "How many calls should Sales Coach analyse? '
+                'It costs credits.", "options": [{"value": "5", "label": "5 calls"}, {"value": "10", "label": "10 calls"}, '
+                '{"value": "15", "label": "15 calls"}], "confirm": true}]\n:::')
+
+
+def ensure_confirm_form(reply: str, agent: str, client_group_id: str | None = None, lifted=None) -> str:
+    """A reply offering a paid call analysis without its confirm form: the form goes in, the "let me know how
+    many" sentence goes (QA3 G11). In another agent's reply (Marketing Guru passing Sales Coach's offer on) the
+    form is tagged for Sales Coach, so pressing it runs Sales Coach's analysis."""
+    if ":::ui" in (reply or "") or not _PAID_OFFER.search(reply or ""):
+        return reply
+    if lifted:
+        return reply      # an asked agent's own form is already going under the reply
+    form = CONFIRM_FORM
+    if agent != "sales_coach":
+        _, lifted = lift(CONFIRM_FORM, owner="sales_coach", client_group_id=client_group_id,
+                         about="the paid call analysis offered in this reply")
+        form = lifted[0]
+    text = _TYPED_CHOICE.sub("", reply)
+    text = re.sub(r"[ \t]+\n", "\n", re.sub(r"\n{3,}", "\n\n", text)).strip()
+    return f"{text}\n\n{form}"

@@ -266,6 +266,7 @@ def strip_wrong_leaks(reply: str, leak: dict | None) -> tuple[str, bool]:
     if not leak:
         return reply, False
     want = (_label_stage(leak.get("from")), _label_stage(leak.get("to")))
+    fell = str(leak.get("basis") or "the biggest fall").startswith("the biggest fall")
     dropped = False
 
     def keep(m: re.Match) -> str:
@@ -276,8 +277,11 @@ def strip_wrong_leaks(reply: str, leak: dict | None) -> tuple[str, bool]:
         stages = [_stage_of(w) for w in _STAGE_RE.findall(_MATCHED.sub("matched", sent))]
         if len(stages) < 2:
             return sent
+        if re.search(r"\b(no|not a|isn't a|wasn't a)\s+(?:\w+\s+)?leak", sent, re.I):
+            return sent
         pair = tuple(stages[-2:])
-        if pair == want or want[1] in stages and want[0] in stages:
+        # When no step got worse, no step is a leak at all, the lowest one included.
+        if fell and (pair == want or want[1] in stages and want[0] in stages):
             return sent
         dropped = True
         return ""
@@ -486,9 +490,12 @@ def uses_findings(reply: str, answer: str) -> bool:
                 if not re.fullmatch(r"(?:19|20)\d\d", f.strip(",")) and len(f.strip(",%£$€")) >= 1}
     mine, theirs = figures(reply), figures(answer)
     theirs = {f for f in theirs if f.strip("%£$€") not in {"0", "1", "2"}}
-    if not theirs:
-        return False
-    return len(mine & theirs) >= min(2, len(theirs))
+    if theirs:
+        return len(mine & theirs) >= min(2, len(theirs))
+    # No figures to match on: the same words (most of the finding's words are already in the reply).
+    words = lambda t: set(re.findall(r"[a-z']{4,}", (t or "").lower()))  # noqa: E731
+    found = words(finding_text(answer))
+    return len(found) >= 4 and len(found & words(reply)) >= 0.6 * len(found)
 
 
 def finding_text(answer: str, summary: str = "", limit: int = 400) -> str:

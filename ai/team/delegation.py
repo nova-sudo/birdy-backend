@@ -389,7 +389,7 @@ async def handle(name: str, args: dict, frame: rt.Frame, ctx: dict) -> str:
         args["question"] = question      # the route shows the question as sent
         scope_note = f"{scope_note} {premise_note}".strip()
     extra = (window_text(window) + change_text(window, question) + await booked_text(db, user_id, key, question)
-             + complaint_text(question))
+             + complaint_text(question, key))
     if sub and sub.client_group_ids and gid not in sub.client_group_ids:
         return _result(False, error=f"{sub.name} only covers some clients; this question is outside them.")
 
@@ -656,8 +656,15 @@ def is_complaint_question(question: str) -> bool:
     return bool(_COMPLAINT.search(question or ""))
 
 
-def complaint_text(question: str) -> str:
-    return COMPLAINT_TEXT if is_complaint_question(question) else ""
+COMPLAINT_TO_BIRDY = ("\n\nThis is about what people say on the calls, which Sales Coach reads: ask it now "
+                      "(ask_sales_coach) with this question, the client and the period, and answer from what it "
+                      "finds. Don't answer it as outside what you can see.")
+
+
+def complaint_text(question: str, target: str | None = None) -> str:
+    if not is_complaint_question(question):
+        return ""
+    return COMPLAINT_TO_BIRDY if target == defs.BIRDY else COMPLAINT_TEXT
 
 
 def window_text(window: dict | None) -> str:

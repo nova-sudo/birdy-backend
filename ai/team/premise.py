@@ -43,6 +43,25 @@ def metric_of(question: str) -> str | None:
     return None
 
 
+def claims(question: str) -> list[tuple[str, str]]:
+    """[(direction, metric)] for each direction word in the question, with the metric named nearest to it
+    ("explain the drop in leads from the calls side" -> down, leads)."""
+    q = (question or "").lower()
+    spots = []
+    for name, (words, _) in METRICS.items():
+        for w in words:
+            spots.extend((m.start(), name) for m in re.finditer(re.escape(w), q))
+    if not spots:
+        return []
+    out = []
+    for direction, pat in (("down", _DOWN), ("up", _UP)):
+        for m in pat.finditer(q):
+            pos = m.start()
+            metric = min(spots, key=lambda sp: (abs(sp[0] - pos), sp[0] < pos))[1]
+            out.append((direction, metric))
+    return list(dict.fromkeys(out))
+
+
 def direction_of(question: str) -> str | None:
     down, up = bool(_DOWN.search(question or "")), bool(_UP.search(question or ""))
     if down == up:
@@ -116,16 +135,22 @@ def neutral_ask(question: str, results: list[str] | None, client_group_id: str |
                 window: dict | None) -> tuple[str, str | None]:
     """(the question to send, a note for the asking agent or None). The question comes back unchanged unless
     its direction contradicts the asker's own figures for that metric and client."""
-    direction, metric = direction_of(question), metric_of(question)
-    if not direction or not metric or not results:
+    if not results:
         return question, None
-    values = changes_for(results, metric, client_group_id)
-    if not values:
+    # A down word the figures contradict counts even when the question also quotes the rise ("explain the drop
+    # in leads. Leads increased by 17%"): the asker's own words then carry the wrong premise on.
+    hit = None
+    for direction, metric in claims(question):
+        values = changes_for(results, metric, client_group_id)
+        if not values:
+            continue
+        rose, fell = any(v > 0 for v in values), any(v < 0 for v in values)
+        if (direction == "down" and rose and not fell) or (direction == "up" and fell and not rose):
+            hit = (direction, metric, values)
+            break
+    if hit is None:
         return question, None
-    rose, fell = any(v > 0 for v in values), any(v < 0 for v in values)
-    contradicts = (direction == "down" and rose and not fell) or (direction == "up" and fell and not rose)
-    if not contradicts:
-        return question, None
+    direction, metric, values = hit
     who = client_name or ("the agency" if not client_group_id else "this client")
     shown = max(values, key=abs)
     word = "drop" if direction == "down" else "rise"

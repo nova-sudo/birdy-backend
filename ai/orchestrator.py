@@ -660,7 +660,10 @@ _AGENCY_WORDS = re.compile(
 def one_client_question(message: str) -> bool:
     """Whether a question is clearly about one client only (no agency words): only such a first question
     scopes a new chat to the client it names."""
-    return not _AGENCY_WORDS.search(message or "")
+    # "Aura's clients" / "their customers" are that client's own customers, not the agency's clients.
+    text = re.sub(r"(?:'s|s'|\b(?:their|its|her|his))\s+(?:own\s+)?(?:clients|customers|patients)\b", " ",
+                  message or "", flags=re.I)
+    return not _AGENCY_WORDS.search(text)
 
 
 async def _first_question(db, user_id: str, session_id: str) -> bool:
@@ -1136,7 +1139,9 @@ async def run_chat(
             ([", ".join(p[0].lower() + p[1:] for p in proposed)] if proposed else [])
         own = "; ".join(parts)
         own = team_route.clip(own[0].upper() + own[1:], team_route.SUMMARY_MAX) if own else ""
-        step.update(status="done", answer=reply, summary=own or team_route.summarize(reply) or "Answered",
+        # The route panel never shows a form as raw :::ui text (QA3 G11); the reply below it renders it.
+        step.update(status="done", answer=team_forms.UI_BLOCK.sub("", reply).strip(),
+                    summary=own or team_route.summarize(reply) or "Answered",
                     seconds=round(turn.elapsed(), 1), credits=turn.credits_for(frame.usage))
         turn.status = "done"
         if charge is not None:
@@ -1373,6 +1378,8 @@ async def run_chat(
                                                     agent=frame.agent)
                     reply = team_grounding.polish(reply, results=tool_results,
                                                   agency_chat=not nested and not client_group_id)
+                    reply = team_forms.ensure_confirm_form(reply, frame.agent, frame.client_group_id,
+                                                         frame.turn.lifted_forms)
                     if not nested:
                         reply = team_forms.attach(reply, frame.turn.lifted_forms)
                 reply = materialize_ui(reply, ui_blocks)
