@@ -33,13 +33,18 @@ _GET_ACCOUNT_SUMMARY_DESCRIPTION = (
     "leads (= results) is Meta's lead count and cpl is spend / leads, computed by the tool: the same CPL every "
     "other tool gives. Spend and CPL are totalled per currency (totals_by_currency), never across currencies. "
     "window gives the exact dates. "
-    "Use this for overview questions like 'how am I doing overall' or 'total spend this month'."
+    "Use this for overview questions like 'how am I doing overall' or 'total spend this month'. "
+    "Without vs_previous these are one window's levels, not changes. With vs_previous=true each client also "
+    "gets `change` (leads_pct, cpl_pct, spend_pct, spend_stopped) against the same-length window just before "
+    "(the previous month for a month), an act/watch/fine `bucket`, and bucket counts over every client: use it "
+    "for 'biggest mover', 'what changed', 'week on week' and health checks."
 )
 
 
 @mcp.tool(description=_GET_ACCOUNT_SUMMARY_DESCRIPTION, **READ, meta=card("summary"))
 async def get_account_summary(preset: str = "last_7d", group_ids: list[str] | None = None,
-                              sort_by: str = "spend", min_spend: float | None = None) -> dict:
+                              sort_by: str | None = None, min_spend: float | None = None,
+                              vs_previous: bool = False) -> dict:
     """
     High-level dashboard summary across all or selected client groups.
     Reads pre-aggregated metrics from facebook_cache and gohighlevel_cache.
@@ -53,8 +58,10 @@ async def get_account_summary(preset: str = "last_7d", group_ids: list[str] | No
         sort_by: spend (default), leads, ctr, cpm (highest first) or cpl (lowest first, among clients
             with spend >= min_spend). Use cpl for "top performers".
         min_spend: Leave out clients below this spend (default 20 when sort_by is cpl).
+        vs_previous: Add per-client % changes against the same-length window just before, and
+            act/watch/fine buckets. Ranks by the size of the change in leads unless sort_by is given.
     """
     user_id = _current_user_id()
     db = get_db(get_shared_mongo_client())
     return await summary_tools.get_account_summary(db, user_id, preset=preset, group_ids=group_ids,
-                                                   sort_by=sort_by, min_spend=min_spend)
+                                                   sort_by=sort_by, min_spend=min_spend, vs_previous=vs_previous)

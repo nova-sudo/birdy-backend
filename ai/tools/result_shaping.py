@@ -43,6 +43,7 @@ def _compact_compare(payload: dict) -> dict:
     return {
         "overall": payload.get("overall"),
         "preset_a": payload.get("preset_a"), "preset_b": payload.get("preset_b"),
+        **{k: payload[k] for k in ("window_a", "window_b", "warning", "errors") if payload.get(k)},
         "total_groups": payload.get("total_groups"),
         "groups": [row(g) for g in groups],
         "_note": (
@@ -61,9 +62,21 @@ _SUMMARY_ROW_KEYS = ("rank", "group_id", "group_name", "currency", "spend", "lea
 _SUMMARY_TOTAL_KEYS = ("currency", "spend", "leads", "cpl", "ctr", "cpm", "clients", "ghl_contacts", "note")
 
 
+# With vs_previous each row carries its change; ctr, cpm and contacts make room for it.
+_SUMMARY_CHANGE_ROW_KEYS = ("rank", "group_id", "group_name", "currency", "spend", "leads", "cpl", "before",
+                            "change", "bucket")
+
+
 def _compact_summary(payload: dict) -> dict:
     def pick(d: dict, keys) -> dict:
         return {k: d.get(k) for k in keys if d.get(k) is not None}
+
+    if payload.get("previous_window"):
+        out = {k: v for k, v in payload.items() if k not in ("groups", "overall", "totals_by_currency")}
+        out["totals_by_currency"] = {c: pick(t, ("spend", "leads", "cpl", "clients"))
+                                     for c, t in (payload.get("totals_by_currency") or {}).items()}
+        out["groups"] = [pick(g, _SUMMARY_CHANGE_ROW_KEYS) for g in payload.get("groups") or []]
+        return out
 
     out = {k: v for k, v in payload.items() if k not in ("groups", "overall", "totals_by_currency")}
     out["overall"] = pick(payload.get("overall") or {}, _SUMMARY_TOTAL_KEYS)

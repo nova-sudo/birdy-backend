@@ -76,7 +76,81 @@ async def _month_rows(db, user_id, month: str, group_ids):
     return rows, errors
 
 
-async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sort_by="spend", min_spend=None):
+# vs_previous buckets (O3): a rule the answer can quote, so "Act · n / Watch · n / Fine · n" are real counts.
+ACT_PCT, WATCH_PCT, MIN_LEADS_TO_ACT = 30, 15, 5
+MAX_CHANGE_ROWS = 12
+BUCKET_RULE = (f"act: spend stopped, or leads down {ACT_PCT}%+ or CPL up {ACT_PCT}%+ with at least "
+               f"{MIN_LEADS_TO_ACT} leads in one of the two windows; watch: leads down or CPL up {WATCH_PCT}%+ "
+               "(or an act-sized move on fewer leads); fine: the rest that spent; idle: no spend in either window.")
+
+
+def _bucket(row: dict) -> str:
+    ch, before = row.get("change"), row.get("before")
+    if ch is None:
+        return "unknown"
+    if not row["spend"] and not (before or {}).get("spend"):
+        return "idle"
+    if ch.get("spend_stopped"):
+        return "act"
+    leads_down = -(ch.get("leads_pct") or 0)
+    cpl_up = ch.get("cpl_pct") or 0
+    if not row["leads"] and (before or {}).get("leads"):
+        leads_down = 100
+    move = max(leads_down, cpl_up)
+    enough = max(row["leads"] or 0, (before or {}).get("leads") or 0) >= MIN_LEADS_TO_ACT
+    if move >= ACT_PCT and enough:
+        return "act"
+    if move >= WATCH_PCT:
+        return "watch"
+    return "fine"
+
+
+def _move(r: dict) -> float:
+    ch = r.get("change") or {}
+    return max(-(ch.get("leads_pct") or 0), ch.get("cpl_pct") or 0)
+
+
+def _bucket_summary(rows: list) -> dict:
+    """{bucket: {count, clients}}: every act and watch client, worst first; fine lists its two best (the
+    biggest improvement); idle and unknown are counts."""
+    out = {}
+    for name in ("act", "watch", "fine", "idle", "unknown"):
+        members = sorted((r for r in rows if r.get("bucket") == name), key=_move, reverse=name != "fine")
+        if not members:
+            continue
+        entry = {"count": len(members)}
+        if name in ("act", "watch"):
+            entry["clients"] = [r["group_name"] for r in members]
+        elif name == "fine":
+            entry["best"] = [r["group_name"] for r in members[:2]]
+        out[name] = entry
+    return out
+
+
+def _previous_month(month: str) -> str:
+    y, m = int(month[:4]), int(month[5:7])
+    return f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
+
+
+async def _previous_rows(db, user_id, window: dict, month: str | None, group_ids):
+    """({group_id: totals or None}, previous window, errors) for the window before `window`."""
+    from ai.tools import period_windows as pw
+    if month:
+        prev = _previous_month(month)
+        rows, errors = await _month_rows(db, user_id, prev, group_ids)
+        if rows is None:
+            return {}, None, [errors] if isinstance(errors, str) else errors
+        from core.constants import month_window
+        s, e = month_window(prev)
+        return ({gid: pw.totals(r) for gid, r in rows.items()},
+                {"start": s, "end": e, "source": "meta_monthly"}, errors)
+    start, end = pw.previous_window(window["start"], window["end"])
+    by_gid, _, served, errors = await pw.client_totals(db, user_id, start, end, group_ids)
+    return by_gid, served, errors
+
+
+async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sort_by=None, min_spend=None,
+                              vs_previous=False):
     """
     High-level dashboard summary across all or selected client groups.
     Reads pre-aggregated metrics from facebook_cache and gohighlevel_cache, or Meta's monthly
@@ -93,8 +167,10 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         if err:
             return {"error": err}
         window = preset_window(canonical)
-    sort_by = (sort_by or "spend").strip().lower()
-    if sort_by not in SORTS:
+    sort_by = (sort_by or ("change" if vs_previous else "spend")).strip().lower()
+    if vs_previous and not window.get("start"):
+        return {"error": "vs_previous needs a window with a start: all time (maximum) has no previous period."}
+    if sort_by not in SORTS and not (vs_previous and sort_by == "change"):
         return {"error": f"Unknown sort_by {sort_by!r}. Valid: {', '.join(SORTS)}."}
     if min_spend is not None:
         try:
@@ -179,8 +255,48 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
     else:
         overall["currency"] = currencies[0] if currencies else None
 
-    ranked, rank_note = _rank(per_group, sort_by, min_spend)
-    shown = ranked[:MAX_RESULT_ITEMS]
+    previous = None
+    if vs_previous:
+        from ai.tools import period_windows as pw
+        # A calendar month is compared with the month before it; any other window with the same number of
+        # days just before it.
+        whole_month = preset if month else (window["start"][:7] if canonical == "last_month" else None)
+        before_rows, previous, prev_errors = await _previous_rows(db, user_id, window, whole_month, group_ids)
+        errors = [*errors, *(prev_errors or [])]
+        for r in per_group:
+            now = pw.totals(r)
+            before = before_rows.get(r["group_id"])
+            r["before"] = {k: before[k] for k in ("spend", "leads", "cpl")} if before else None
+            r["change"] = pw.change(now, before)
+            r["bucket"] = _bucket(r)
+        buckets = _bucket_summary(per_group)
+
+    if vs_previous and sort_by == "change":
+        ranked = sorted(per_group, key=lambda r: (r.get("change") is None,
+                                                  -abs((r.get("change") or {}).get("leads_delta") or 0),
+                                                  -(r["spend"] or 0)))
+        for i, r in enumerate(ranked, 1):
+            r["rank"] = i
+        rank_note = "Ranked by the size of the change in leads, biggest first."
+    else:
+        ranked, rank_note = _rank(per_group, sort_by, min_spend)
+    # A row with its change is twice the size: fewer rows, while `buckets` still covers every client.
+    shown = ranked[:MAX_CHANGE_ROWS if vs_previous else MAX_RESULT_ITEMS]
+    extra = {}
+    if vs_previous:
+        extra = {
+            "previous_window": previous,
+            "buckets": buckets,
+            "bucket_rule": BUCKET_RULE,
+            "note": ("change compares each client's window with previous_window (the same number of days just "
+                     "before; the previous month for a month). Quote only these change fields as percents; "
+                     "pct is null when the earlier figure was 0. Bucket counts cover every client."),
+        }
+        if window.get("includes_today"):
+            extra["note"] += " The current window includes today, which is still filling in."
+    else:
+        extra = {"note": ("These are one window's levels, not changes: never write them as a % change. For "
+                          "changes against the previous period call get_account_summary with vs_previous=true.")}
     return {
         "overall": overall,
         "totals_by_currency": by_currency,
@@ -192,6 +308,7 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         "ranking": rank_note,
         "total_groups": len(per_group),
         "shown_groups": len(shown),
+        **extra,
         **({"errors": errors} if errors else {}),
     }
 
@@ -203,7 +320,11 @@ def register_summary_tools():
             "Get a high-level dashboard summary across all or selected client groups. "
             "Returns spend, leads and CPL per client and per currency (never summed across currencies), the "
             "window's exact dates, and GHL contact counts. leads = Meta's results; cpl is computed by the tool. "
-            "Use this for overview questions like 'how am I doing overall' or 'total spend this month'."
+            "Use this for overview questions like 'how am I doing overall' or 'total spend this month'. "
+            "Without vs_previous these are one window's levels, not changes. With vs_previous=true each client "
+            "also gets `change` (leads_pct, cpl_pct, spend_pct, spend_stopped) against the same-length window "
+            "just before (the previous month for a month), an act/watch/fine `bucket`, and bucket counts over "
+            "every client: use it for 'biggest mover', 'what changed', 'week on week' and health checks."
         ),
         parameters={
             "type": "object",
@@ -215,10 +336,17 @@ def register_summary_tools():
                                     "reads Meta's monthly figures. Anything else is an error."),
                 },
                 "sort_by": {
-                    "type": "string", "enum": list(SORTS),
+                    "type": "string", "enum": [*SORTS, "change"],
                     "description": ("Rank clients by spend (default), leads, ctr, cpm (highest first) or cpl "
                                     "(lowest first, only clients with spend >= min_spend). Use cpl for "
-                                    "'top performers' / 'best clients'."),
+                                    "'top performers' / 'best clients'. change (with vs_previous): the "
+                                    "biggest move in leads first."),
+                },
+                "vs_previous": {
+                    "type": "boolean",
+                    "description": ("Add per-client % changes against the same-length window just before, and "
+                                    "act/watch/fine buckets. Ranks by the size of the change in leads unless "
+                                    "sort_by is given."),
                 },
                 "min_spend": {
                     "type": "number",
