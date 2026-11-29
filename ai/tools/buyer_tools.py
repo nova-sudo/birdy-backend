@@ -387,6 +387,31 @@ def ad_signal(now: dict, target, change: dict | None) -> str:
     return "scale_candidate" if now["cpl"] <= target and not rising else "hold"
 
 
+_BUCKET_LABELS = (("kill_candidate", "Kill"), ("scale_candidate", "Scale"), ("hold", "Hold"),
+                  ("too_early", "Too early"), ("no_target", "No target"))
+
+
+def _pct_text(ch: dict | None, key: str) -> str:
+    if ch is None:
+        return "n/a"
+    if key == "spend_pct" and ch.get("spend_stopped"):
+        return "stopped"
+    v = ch.get(key)
+    if v is None:
+        return "new" if ch.get("new") else "n/a"
+    return f"{v:+.0f}%"
+
+
+def _ad_table(rows: list, per_side: int = 3) -> list:
+    """Up to three kill and three scale candidates, biggest spend first, as table rows."""
+    picked = ([r for r in rows if r["signal"] == "kill_candidate"][:per_side]
+              + [r for r in rows if r["signal"] == "scale_candidate"][:per_side])
+    return [{"ad": f"{r['ad']} · {r['client']}", "call": "kill" if r["signal"] == "kill_candidate" else "scale",
+             "leads": _pct_text(r["change"], "leads_pct"), "cpl": _pct_text(r["change"], "cpl_pct"),
+             "spend": _pct_text(r["change"], "spend_pct"), "cpl_now": r["now"]["cpl"], "target_cpl": r["target_cpl"]}
+            for r in picked]
+
+
 async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_date=None, end_date=None,
                          limit=10, **_):
     from ai.tools import period_windows as pw
@@ -406,7 +431,8 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
     now_rows, now_window, errors = await pw.ad_rows(db, user_id, start, end, group_ids)
     if now_rows is None:
         return _fail("; ".join(errors) or "Could not read the ads.")
-    before_rows, before_window, before_errors = await pw.ad_rows(db, user_id, prev_start, prev_end, group_ids)
+    reuse = list(now_rows.values()) if (now_window or {}).get("source") == "cache:last_7d" else None
+    before_rows, before_window, before_errors = await pw.ad_rows(db, user_id, prev_start, prev_end, group_ids, reuse)
     before_rows = before_rows or {}
     unread = {e.split(":", 1)[0] for e in before_errors}  # clients whose previous window failed
     targets = {t["client_group_id"]: t.get("target") for t in await cpl_targets.targets_for(db, user_id, group_ids)}
@@ -440,6 +466,9 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
             x.pop("client_group_id", None)
     out = {
         "ok": True, "window": now_window, "previous_window": before_window,
+        # The answer's table and buckets, ready to copy: ad rows (never client totals), real counts.
+        "table": _ad_table(rows),
+        "buckets": {label: counts[s] for s, label in _BUCKET_LABELS if counts[s]},
         "ads": shown, "ads_with_spend": len(rows), "shown": len(shown), "sorted_by": "spend",
         "counts": {k: v for k, v in counts.items() if v}, "stopped_since_previous": stopped,
         "kill_candidates": [f"{x['ad']} · {x['client']}" for x in rows if x["signal"] == "kill_candidate"][:8],
@@ -451,7 +480,8 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
                   "target; scale_candidate = CPL at or under target and not rising more than "
                   f"{SCALE_CPL_RISE_PCT}%; hold = in between; no_target = no CPL target or band to judge against. "
                   "target_cpl is the client's own target, else the top of its derived band (get_cpl_targets). "
-                  "Counts cover every ad with spend in the window. Quote only these figures and changes."),
+                  "Counts cover every ad with spend in the window. `table` is the answer's table (one row per ad, "
+                  "kill then scale) and `buckets` its bucket line, under these names; quote only these figures."),
     }
     if errors or before_errors:
         out["errors"] = [*errors, *before_errors][:5]

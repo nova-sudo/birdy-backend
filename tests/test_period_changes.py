@@ -208,6 +208,10 @@ async def test_ad_changes_rows_signals_and_counts(mock_db, no_live):
     assert by["new"]["change"].get("new") is True
     assert out["counts"] == {"kill_candidate": 1, "scale_candidate": 2, "too_early": 1}
     assert out["stopped_since_previous"] == 1
+    assert out["buckets"] == {"Kill": 1, "Scale": 2, "Too early": 1}
+    assert out["table"][0] == {"ad": "Ad kill · Acme", "call": "kill", "leads": "-50%", "cpl": "+200%",
+                               "spend": "+50%", "cpl_now": 30.0, "target_cpl": 5.0}
+    assert {r["call"] for r in out["table"]} == {"kill", "scale"}
     assert [a["ad_id"] for a in out["ads"]] == ["kill", "scale", "new", "early"]  # biggest spend first
 
 

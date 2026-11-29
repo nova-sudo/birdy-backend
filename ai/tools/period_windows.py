@@ -183,13 +183,16 @@ def _ad_key(r):
     return (r.get("client_group_id"), r.get("id"))
 
 
-async def ad_rows(db, user_id, start: str, end: str, group_ids=None):
+async def ad_rows(db, user_id, start: str, end: str, group_ids=None, last_7d_rows=None):
     """({(group_id, ad_id): row}, window {start, end, source}, errors) for one window. A row has the ad's
-    identity (name, client, adset_id, campaign_id, status) and its summed figures."""
+    identity (name, client, adset_id, campaign_id, status) and its summed figures. `last_7d_rows` (the
+    last_7d ads, already read) saves reading that bucket twice for the previous 7 days."""
     from ai.tools.meta_tools import _cached_levels, _pick_preset, window_rows
     if (start, end) == _prev7():
         a = (await _cached_levels(db, user_id, "last_14d", ("ads",), group_ids))["ads"]
-        b = {_ad_key(r): r for r in (await _cached_levels(db, user_id, "last_7d", ("ads",), group_ids))["ads"]}
+        if last_7d_rows is None:
+            last_7d_rows = (await _cached_levels(db, user_id, "last_7d", ("ads",), group_ids))["ads"]
+        b = {_ad_key(r): r for r in last_7d_rows}
         out, bad_groups = {}, set()
         for r in a:
             diff = _diff(r, b.get(_ad_key(r)) or {})

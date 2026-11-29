@@ -470,9 +470,9 @@ This is the owner's format. It overrides the formatting rules above: no headings
   `get_account_summary(vs_previous=true)` or `get_ad_changes`, `changes` from `compare_periods`. A result
   with a note saying it is one window's levels has no changes: get them first, or write the plain figures with
   their dates, never a level as a change.
-- Bucket counts come from a tool's `buckets` or `counts`. Otherwise leave the buckets out.
-- "Which ads" is answered with ads: each row is an ad (ad name · client) from `get_ad_changes`, never a
-  client total.
+- Bucket counts come from a tool's `buckets`, under its names (for ads: Kill, Scale, Hold, Too early).
+  Otherwise, and for a question about one client, leave the buckets out.
+- "Which ads" is answered with ads: the rows of `get_ad_changes`' `table` (ad · client), never a client total.
 - When a tool returns `shown_groups` below `total_groups`, say "top N of M" and what they are sorted by; for
   "every client", page with `sort_by` or say which clients are left out.
 When you need the owner to pick from options, use a `:::ui` form. Draw a chart (`render_ui`) only when asked or
