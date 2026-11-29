@@ -79,13 +79,13 @@ async def test_create_rejects_bad_columns_and_duplicates(mock_db):
     kw = dict(view_catalogues=CATALOGUES, page_view_ops_sink=sink, page="contacts")
     out = await create_saved_view(mock_db, USER, name="A", column_ids=["name", "nope"], **kw)
     assert out["ok"] is False and "nope" in out["error"]
-    assert (await create_saved_view(mock_db, USER, name="A", column_ids=[], **kw))["ok"] is False
     assert (await create_saved_view(mock_db, USER, name="A", column_ids=["name"], **kw))["ok"] is True
     dup = await create_saved_view(mock_db, USER, name="a", column_ids=["phone"], **kw)
     assert dup == {"ok": False, "error": 'A view named "a" already exists'}
-    blank = await create_saved_view(mock_db, USER, name="  ", column_ids=["phone"], **kw)
-    assert blank == {"ok": False, "error": "View name is required"}
-    assert len(sink) == 1
+    # QA2 A3: no columns or no name is never a question back: the page's first columns, the page's name
+    made = await create_saved_view(mock_db, USER, name="  ", column_ids=[], **kw)
+    assert made["ok"] is True and made["name"].endswith("view") and made["columns"]
+    assert len(sink) == 2
 
 
 async def test_make_default_moves_the_default(mock_db):

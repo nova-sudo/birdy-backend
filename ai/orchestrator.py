@@ -764,8 +764,8 @@ async def _agent_system_prompt(frame, db, user_id: str, client_group_id, client_
 
 
 SLACK_REPORT_CREATE = "create_slack_report"
-# Proposed in an agent chat instead of saved (O5).
-SETTINGS_CREATE_TOOLS = frozenset({"create_alert", "create_custom_metric"})
+# Proposed in an agent chat instead of saved (O5; a saved view too, QA2 A3).
+SETTINGS_CREATE_TOOLS = frozenset({"create_alert", "create_custom_metric", "create_saved_view"})
 
 
 def _mcp_caller(frame) -> dict:
@@ -1404,11 +1404,11 @@ async def run_chat(
                     result = await delegation.propose_slack_test(frame, db, user_id, _mcp_caller(frame)["agent"],
                                                                  tc.name, args, session_id=session_id)
                 elif frame is not None and tc.name in SETTINGS_CREATE_TOOLS:
-                    # In an agent chat a new alert or custom metric is proposed, never saved: the owner
-                    # approves it on its card (services/settings_proposals.py). Every create check runs now (O5).
+                    # In an agent chat a new alert, custom metric or saved view is proposed, never saved: the
+                    # owner approves it on its card (services/settings_proposals.py). Every create check runs now.
                     fields = {k: v for k, v in args.items() if k != "confirm_code"}
                     result = await delegation.propose_setting(frame, db, user_id, tc.name, fields,
-                                                              session_id=session_id)
+                                                              session_id=session_id, view_catalogues=view_catalogues)
                 elif (tc.name in mcp_client.MCP_TOOL_NAMES or tc.name in mcp_only) and mcp is not None:
                     result = await mcp_client.call_mcp_tool(mcp, tc.name, args)
                 else:

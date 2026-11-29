@@ -75,7 +75,7 @@ TOOL_LABELS = {
     "refresh_client_data": "Refreshing data",
     "refresh_status": "Refresh progress",
     "list_view_columns": "Table columns",
-    "create_saved_view": "Saved a view",
+    "create_saved_view": "Proposed a view",
     "dashboard_propose_widget": "Dashboard widget",
     "catalog_search": "Metric catalog",
     "propose_sub_agent": "A new sub-agent",

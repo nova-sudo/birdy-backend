@@ -114,3 +114,29 @@ async def test_check_targets_judges_every_target(mock_db, monkeypatch):
     assert "off track on 2 of 3" in out["verdict_line"] and "monthly wins 4 vs target 13" in out["verdict_line"]
     await mock_db["client_groups"].insert_one({"user_id": "u1", "id": "g2", "name": "Bare", "targets": {}})
     assert (await tc.check_targets(mock_db, "u1", client="g2"))["overall"] == "no_targets"
+
+
+# ── A3: a saved view made in an agent chat is a proposal ─────────────────────
+
+async def test_saved_view_is_proposed_then_saved_on_approval(mock_db):
+    from ai.orchestrator import SETTINGS_CREATE_TOOLS
+    from services import settings_proposals as sp
+    from services.page_views_service import get_page_bucket
+    assert "create_saved_view" in SETTINGS_CREATE_TOOLS
+    cats = {"clients": {"label": "Clients Hub", "path": "/clients",
+                        "columns": [{"id": c, "label": c.title()} for c in ("name", "spend", "leads", "cpl")]}}
+    prop = await sp.build(mock_db, "u1", "create_saved_view", {"page": "clients hub", "name": "Agency view"},
+                          proposed_by="birdy", view_catalogues=cats)
+    assert prop["kind"] == "saved_view" and prop["status"] == "pending"
+    assert prop["payload"]["page"] == "clients" and prop["payload"]["column_ids"] == ["name", "spend", "leads", "cpl"]
+    assert "Clients Hub" in prop["detail"]
+    assert (await get_page_bucket(mock_db, "u1", "clients"))["views"] == []      # nothing saved yet
+    made = await sp.apply(mock_db, "u1", prop)
+    assert made["applied"]["type"] == "saved_view"
+    views = (await get_page_bucket(mock_db, "u1", "clients"))["views"]
+    assert [v["name"] for v in views] == ["Agency view"]
+    note = await sp.approved_note(mock_db, "u1", prop, made)
+    assert note.startswith("[UI_RESPONSE]") and made["applied"]["view_id"] in note
+    with __import__("pytest").raises(sp.ProposalRefused):
+        await sp.build(mock_db, "u1", "create_saved_view", {"page": "clients", "name": "X", "column_ids": ["nope"]},
+                       proposed_by="birdy", view_catalogues=cats)

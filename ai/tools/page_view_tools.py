@@ -82,53 +82,82 @@ async def list_view_columns(db, user_id, view_catalogues=None, page=None, search
     return {"ok": True, "page": page, "label": pages[page].get("label", page), "columns": columns}
 
 
-async def create_saved_view(db, user_id, view_catalogues=None, page_view_ops_sink=None,
-                            page=None, name=None, column_ids=None, make_default=False, **_):
+DEFAULT_COLUMNS = 8   # a view asked for with no columns gets the page's first ones (QA2 A3: propose, never ask)
+
+
+async def prepare_saved_view(db, user_id, view_catalogues=None, page=None, name=None, column_ids=None,
+                             make_default=False, **_) -> dict:
+    """Every check create_saved_view runs, writing nothing: {"ok": True, "fields", "preview"} or {"ok": False,
+    "error"}. With no column_ids, the page's first DEFAULT_COLUMNS columns (a sensible default to approve or
+    change, never a question back)."""
+    from services.page_views_service import clean_view_name
     pages = await _pages(db, user_id, view_catalogues)
     key, ambiguous = _resolve(page, pages)
     if ambiguous:
         return ambiguous
     if key is None:
         return _no_page(page, pages)
-    page = key
-    entry = pages[page]
-    known = {c.get("id") for c in entry.get("columns") or []}
-
+    entry = pages[key]
+    columns = entry.get("columns") or []
+    known = {c.get("id") for c in columns}
     ids = []
     for cid in column_ids or []:
         if cid not in ids:
             ids.append(cid)
     unknown = [cid for cid in ids if cid not in known]
     if unknown:
-        return {"ok": False, "error": f"Unknown column ids for {page}: {unknown}. "
-                                      f"Use {LIST_TOOL} to get exact ids."}
+        return {"ok": False, "error": f"Unknown column ids for {key}: {unknown}. Use {LIST_TOOL} to get exact ids."}
+    if not ids:
+        ids = [c.get("id") for c in columns[:DEFAULT_COLUMNS] if c.get("id")]
     if not ids:
         return {"ok": False, "error": "A view needs at least one column."}
-
+    label = entry.get("label", key)
+    name = str(name or "").strip() or f"{label} view"
     try:
-        view = await create_page_view(db, user_id, page, name, {"visibleColumns": ids, "source": "all"})
-        if make_default:
-            await set_default_page_view(db, user_id, page, view["id"])
+        name = clean_view_name(name)
     except HTTPException as e:
         return {"ok": False, "error": e.detail}
+    by_id = {c.get("id"): c.get("label") for c in columns}
+    fields = {"page": key, "name": name, "column_ids": ids, "make_default": bool(make_default)}
+    preview = {"page": key, "page_label": label, "path": entry.get("path"), "name": name,
+               "columns": [by_id.get(cid, cid) for cid in ids], "made_default": bool(make_default)}
+    return {"ok": True, "fields": fields, "preview": preview}
 
-    label = entry.get("label", page)
+
+async def save_view(db, user_id, fields: dict) -> dict:
+    """Store a prepared view (and make it the page's default when asked). HTTPException when the store refuses."""
+    view = await create_page_view(db, user_id, fields["page"], fields["name"],
+                                  {"visibleColumns": list(fields["column_ids"]), "source": "all"})
+    if fields.get("make_default"):
+        await set_default_page_view(db, user_id, fields["page"], view["id"])
+    return view
+
+
+async def create_saved_view(db, user_id, view_catalogues=None, page_view_ops_sink=None,
+                            page=None, name=None, column_ids=None, make_default=False, **_):
+    prepared = await prepare_saved_view(db, user_id, view_catalogues, page, name, column_ids, make_default)
+    if not prepared.get("ok"):
+        return prepared
+    fields, preview = prepared["fields"], prepared["preview"]
+    try:
+        view = await save_view(db, user_id, fields)
+    except HTTPException as e:
+        return {"ok": False, "error": e.detail}
     if isinstance(page_view_ops_sink, list):
         page_view_ops_sink.append({
             "type": "view_created",
-            "page": page,
-            "page_label": label,
-            "path": entry.get("path"),
+            "page": fields["page"],
+            "page_label": preview["page_label"],
+            "path": preview["path"],
             "view": view,
             "made_default": bool(make_default),
         })
-    by_id = {c.get("id"): c.get("label") for c in entry.get("columns") or []}
     return {
         "ok": True,
         "view_id": view["id"],
         "name": view["name"],
-        "page_label": label,
-        "columns": [by_id.get(cid, cid) for cid in ids],
+        "page_label": preview["page_label"],
+        "columns": preview["columns"],
         "made_default": bool(make_default),
     }
 
@@ -152,8 +181,9 @@ def register_page_view_tools(reg=registry):
     reg.register(
         CREATE_TOOL,
         "Save a named table view (a column set, in order) on a hub page, as the user would from "
-        "the page's Views menu. Use column ids exactly as list_view_columns returns them. If the "
-        "user is on that page the view is applied straight away. Set make_default only when the "
+        "the page's Views menu. Use column ids exactly as list_view_columns returns them; leave column_ids "
+        "out for the page's main columns. Never ask which columns: pick sensible ones (in an agent chat the "
+        "view is proposed on a card the owner approves or changes). Set make_default only when the "
         "user asks for the page to open on it.",
         {
             "type": "object",
@@ -164,7 +194,7 @@ def register_page_view_tools(reg=registry):
                                "description": "Columns to show, in display order"},
                 "make_default": {"type": "boolean", "description": "Open the page on this view"},
             },
-            "required": ["page", "name", "column_ids"],
+            "required": ["page", "name"],
         },
         create_saved_view,
     )

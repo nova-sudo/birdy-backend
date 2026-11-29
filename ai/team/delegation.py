@@ -777,14 +777,15 @@ async def propose_slack_test(frame: rt.Frame, db, user_id: str, caller: str, too
 
 
 async def propose_setting(frame: rt.Frame, db, user_id: str, tool: str, fields: dict,
-                          session_id: str | None = None) -> str:
+                          session_id: str | None = None, view_catalogues=None) -> str:
     """A new alert or custom metric as a proposal with every create check passed (services/settings_proposals.py),
     for the owner to approve on its card. Used by Birdy's own create_alert / create_custom_metric in its chat
     (ai/orchestrator.py) and by a delegated propose_action of those kinds. Nothing is saved (O5)."""
     from services import settings_proposals
     try:
         proposal = await settings_proposals.build(db, user_id, tool, fields, proposed_by=frame.agent,
-                                                  client_group_id=frame.client_group_id)
+                                                  client_group_id=frame.client_group_id,
+                                                  view_catalogues=view_catalogues)
     except settings_proposals.ProposalRefused as e:
         return _result(False, error=str(e))
     # Like a Slack report (report flow v2): the same alert or metric already waiting in this chat is not
@@ -818,7 +819,7 @@ async def _propose(args: dict, frame: rt.Frame, ctx: dict) -> str:
         # created without an agent run.
         return await propose_slack_report(frame, ctx["db"], ctx["user_id"], owner, payload,
                                           session_id=ctx.get("session_id"))
-    if kind in ("create_alert", "create_custom_metric") and owner == defs.BIRDY:
+    if kind in ("create_alert", "create_custom_metric", "create_saved_view") and owner == defs.BIRDY:
         # A complete alert or metric becomes the same card Birdy's own create makes, created on approval
         # with no agent run. An incomplete one stays a plain proposal for Birdy to finish.
         from services import settings_proposals
