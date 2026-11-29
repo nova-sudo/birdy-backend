@@ -218,3 +218,21 @@ async def test_a_refused_ask_makes_the_next_call_answer(mock_db):
     birdy_calls = [tools for role, tools, _ in p.calls if role == "birdy"]
     assert len(birdy_calls) == 3 and birdy_calls[-1] == []          # no tools offered after the refusal
     assert out["reply"] == "Marketing Guru: first answer."
+
+
+# ── A10: a duplicate formula is flagged; a ratio is a ratio of totals ────────
+
+async def test_custom_metric_duplicate_and_ratio(mock_db):
+    from ai.tools import custom_metrics_tools as cm
+    await mock_db["users"].insert_one({"user_id": "u1", "custom_metrics": [{
+        "id": "custom_1", "name": "CPA", "formula_display": "meta_spend / ghl_won_opps",
+        "formula_parts": [{"type": "metric", "value": "meta_spend"}, {"type": "operator", "value": "/"},
+                          {"type": "metric", "value": "ghl_won_opps"}]}]})
+    dup = await cm.prepare_custom_metric(mock_db, "u1", name="Cost per won deal",
+                                         formula_text="meta_spend / ghl_won_opps", aggregation="average")
+    assert "CPA" in dup["error"] and dup["duplicate_of"]["id"] == "custom_1"
+    ok = await cm.prepare_custom_metric(mock_db, "u1", name="Cost per won deal", formula_text="meta_spend / ghl_won_opps",
+                                        allow_duplicate=True)
+    assert ok["fields"]["aggregation"] == "average" and ok["preview"]["aggregation"] == cm.RATIO_LABEL
+    total = await cm.prepare_custom_metric(mock_db, "u1", name="Spend plus", formula_text="meta_spend + ghl_revenue")
+    assert total["fields"]["aggregation"] == "total"

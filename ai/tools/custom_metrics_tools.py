@@ -228,10 +228,15 @@ async def prepare_custom_metric(
     format_type="integer",
     dashboards=None,
     aggregation="total",
+    allow_duplicate=False,
     **_,
 ):
     """
     Check and normalise a new custom metric without saving it: {"error"} or {"fields", "preview"}.
+
+    QA2 A10: a formula the owner already has as a custom metric is refused (naming it) unless allow_duplicate,
+    and a ratio (a formula with a division) always aggregates as a ratio of totals ("average", which
+    compute_custom_metric recomputes from summed parts), never a sum or mean of per-client ratios.
 
     Either `formula_text` (friendly string) OR `formula_parts` (structured) must be provided.
     Dashboards must be in: clients, campaigns, adsets, ads, leads, marketing_leads.
@@ -281,6 +286,17 @@ async def prepare_custom_metric(
         format_type = "integer"
     if aggregation not in {"total", "average"}:
         aggregation = "total"
+    is_ratio = any(p.get("type") == "operator" and p.get("value") == "/" for p in formula_parts)
+    if is_ratio:
+        aggregation = "average"     # recomputed from totals: sum(top) / sum(bottom)
+
+    if not allow_duplicate:
+        same = await _same_formula(db, user_id, formula_parts)
+        if same:
+            return {"error": (f"That is the same formula as your existing custom metric '{same.get('name')}' "
+                              f"({same.get('formula_display')}). Use that one (or rename it with "
+                              "update_custom_metric); propose a second copy only if the owner asks for one, with "
+                              "allow_duplicate=true."), "duplicate_of": {"id": same.get("id"), "name": same.get("name")}}
 
     fields = {
         "name": name.strip(),
@@ -292,8 +308,23 @@ async def prepare_custom_metric(
         "aggregation": aggregation,
     }
     preview = {"name": fields["name"], "formula": formula_display, "format": format_type,
-               "aggregation": aggregation, "shows_on": dashboards}
+               "aggregation": RATIO_LABEL if is_ratio else aggregation, "shows_on": dashboards}
     return {"fields": fields, "preview": preview}
+
+
+RATIO_LABEL = "ratio of totals (summed top / summed bottom across clients)"
+
+
+def _formula_key(parts) -> tuple:
+    return tuple((str(p.get("type")), str(p.get("value")).strip().lower()) for p in parts or [])
+
+
+async def _same_formula(db, user_id, formula_parts) -> dict | None:
+    """The owner's existing custom metric with exactly this formula, if any."""
+    user = await db["users"].find_one({"user_id": user_id}, {"custom_metrics": 1})
+    key = _formula_key(formula_parts)
+    return next((m for m in (user or {}).get("custom_metrics") or [] if _formula_key(m.get("formula_parts")) == key),
+                None)
 
 
 def describe_metric(preview: dict) -> str:
@@ -323,7 +354,8 @@ async def insert_custom_metric(db, user_id, fields: dict) -> dict:
     return {"success": True, "metric": metric_doc}
 
 
-_CREATE_FIELDS = ("name", "formula_text", "formula_parts", "description", "format_type", "dashboards", "aggregation")
+_CREATE_FIELDS = ("name", "formula_text", "formula_parts", "description", "format_type", "dashboards", "aggregation",
+                  "allow_duplicate")
 
 
 async def create_custom_metric(db, user_id, confirm_code=None, **args):
@@ -552,7 +584,11 @@ def register_custom_metrics_tools():
                 "aggregation": {
                     "type": "string",
                     "enum": ["total", "average"],
-                    "description": "How to aggregate across groups. 'average' triggers ratio recomputation (recommended for percentage/ratio metrics).",
+                    "description": "How to aggregate across groups. 'average' triggers ratio recomputation (recommended for percentage/ratio metrics). A formula with a division is always a ratio of totals.",
+                },
+                "allow_duplicate": {
+                    "type": "boolean",
+                    "description": "Only when the owner asks for a second metric with the same formula as an existing one.",
                 },
             },
             "required": ["name"],

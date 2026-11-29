@@ -254,6 +254,7 @@ async def create_custom_metric(
     dashboards: list[str] | None = None,
     aggregation: str = "total",
     confirm_code: str | None = None,
+    allow_duplicate: bool = False,
 ) -> dict:
     """
     Two steps. Called without confirm_code it saves nothing and returns a preview (name, formula, format,
@@ -271,14 +272,18 @@ async def create_custom_metric(
         dashboards: Where the metric appears. Valid: clients, campaigns, adsets, ads, leads, marketing_leads.
             Omit to auto-detect based on formula.
         aggregation: How to aggregate across groups. Valid: total, average. 'average' triggers ratio
-            recomputation (recommended for percentage/ratio metrics).
+            recomputation (recommended for percentage/ratio metrics). A formula with a division is always a ratio
+            of totals.
         confirm_code: The code from the preview, once the user has agreed.
+        allow_duplicate: Only when the owner asks for a second metric with the same formula as an existing one.
+            Without it, a formula an existing custom metric already has is refused, naming that metric.
     """
     user_id = _current_user_id()
     db = get_db(get_shared_mongo_client())
     return await custom_metrics_tools.create_custom_metric(
         db, user_id, confirm_code=confirm_code, name=name, formula_text=formula_text, formula_parts=formula_parts,
-        description=description, format_type=format_type, dashboards=dashboards, aggregation=aggregation)
+        description=description, format_type=format_type, dashboards=dashboards, aggregation=aggregation,
+        allow_duplicate=allow_duplicate)
 
 
 _UPDATE_CUSTOM_METRIC_DESCRIPTION = (
