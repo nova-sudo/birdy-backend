@@ -233,8 +233,21 @@ async def budget_pacing(db, user_id, mongo_client=None, group_ids=None, read_met
                    "currency": fb.get("currency") or g.get("ad_account_currency"),
                    "spend": row["spend"], "budget": budget, "budget_source": source, "used_pct": row["used_pct"],
                    "projected": row["projected"], "status": row["status"], "runs_out_on": row["runs_out_on"]}
+        # The daily budget in money on every row with a budget (QA3 W7): Meta's active daily budgets, or the
+        # monthly target spread over the month's days.
+        if daily is None and budget:
+            daily = round(budget / days, 2)
         if daily is not None:
             compact["daily_budget"] = daily
+        cur_code = fb.get("currency") or g.get("ad_account_currency")
+        if budget:
+            compact["budget_text"] = _money_text(budget, cur_code)
+            compact["daily_budget_text"] = _money_text(daily, cur_code)
+        if row["status"] == "over" and budget:
+            # Over pace: how far ahead of the month's share of the budget, in money (W7).
+            ahead = round(row["spend"] - budget * ((today.day - 0.5) / days), 2)
+            compact["ahead_of_pace"] = ahead
+            compact["ahead_of_pace_text"] = _money_text(ahead, cur_code)
         if b.get("error"):
             compact["meta_error"] = b["error"][:80]
         clients.append(compact)
@@ -259,8 +272,18 @@ async def budget_pacing(db, user_id, mongo_client=None, group_ids=None, read_met
                   "plus ABO ad set budgets; budget_source says which). no_budget: neither exists. summary counts "
                   "every client; clients lists the first clients_shown."),
     }
+    # The bucket counts against the rows listed (W7: 1 + 18 + 9 = 28 counted, 20 rows listed).
+    listed = {st: sum(1 for c in clients[:PACING_ROWS] if c["status"] == st) for st in ("over", "on_pace", "under", "no_budget")}
+    out["listed"] = listed
+    line = (f"Over · {out['summary']['over']} / On pace · {out['summary']['on_pace']} / "
+            f"Under · {out['summary']['under']} / No budget · {out['summary']['no_budget']}")
     if len(clients) > len(shown):
+        hidden = {st: out["summary"][st] - listed[st] for st in listed if out["summary"][st] - listed[st]}
+        line += (f" ({len(clients)} clients; {len(shown)} listed, {len(clients) - len(shown)} not listed: "
+                 + ", ".join(f"{n} {st.replace('_', ' ')}" for st, n in hidden.items()) + ")")
         out["more"] = f"{len(clients) - len(shown)} more clients are counted in summary; pass group_ids to list them."
+        out["not_listed"] = hidden
+    out["summary_line"] = line
     if meta_error:
         out["meta_note"] = f"Meta budgets were not read ({meta_error}); only monthly targets count."
     return out
@@ -845,11 +868,19 @@ def _review(feedback) -> list[str]:
     return out[:5]
 
 
+PAYMENT_BALANCE_THRESHOLD = 250.0   # account currency; an unsettled balance past this is a payment problem
+
+
 def account_flags(acc: dict, cur) -> tuple[dict, list[dict]]:
     flags = []
     status = mb.ACCOUNT_STATUS.get(acc.get("account_status"), str(acc.get("account_status")))
     reason = mb.DISABLE_REASON.get(acc.get("disable_reason"), str(acc.get("disable_reason")))
-    if status not in ("ACTIVE", "ANY_ACTIVE"):
+    balance = mb.to_major(acc.get("balance"), cur)
+    # An unsettled balance under the threshold is the ordinary balance due that Meta bills at its threshold
+    # (QA3 W8: Aura's £55.40 was a "payment problem"); only a failed payment (grace period), a disabled account or
+    # an unsettled balance past the threshold is one.
+    ordinary_balance = status in ("UNSETTLED", "PENDING_SETTLEMENT") and (balance or 0) < PAYMENT_BALANCE_THRESHOLD
+    if status not in ("ACTIVE", "ANY_ACTIVE") and not ordinary_balance:
         flags.append({"severity": "critical", "issue": f"Account is {status}"
                       + (f" ({reason})" if acc.get("disable_reason") not in (None, 0) else "")})
     cap, spent = mb.to_major(acc.get("spend_cap"), cur), mb.to_major(acc.get("amount_spent"), cur)
@@ -864,10 +895,19 @@ def account_flags(acc: dict, cur) -> tuple[dict, list[dict]]:
     ftype = mb.FUNDING_TYPE.get(funding.get("type"), funding.get("type")) if funding else None
     if not funding or ftype in ("UNSET", "FS_NULL"):
         flags.append({"severity": "warning", "issue": "No payment method readable on the account"})
-    balance = mb.to_major(acc.get("balance"), cur)
-    if status in ("UNSETTLED", "PENDING_SETTLEMENT", "IN_GRACE_PERIOD"):
-        flags.append({"severity": "critical", "issue": f"Payment problem: account {status}, balance due {balance or 0:g}"})
-    summary = {"status": status, "disable_reason": reason, "spend_cap": cap, "amount_spent_vs_cap": spent if cap else None,
+    if status == "IN_GRACE_PERIOD":
+        flags.append({"severity": "critical", "issue": f"Payment failed: account in its grace period, balance due "
+                                                       f"{balance or 0:g}"})
+    elif status == "DISABLED" and acc.get("disable_reason") == 3:
+        flags.append({"severity": "critical", "issue": "Payment problem: account disabled for a payment risk"})
+    elif status in ("UNSETTLED", "PENDING_SETTLEMENT") and not ordinary_balance:
+        flags.append({"severity": "critical", "issue": f"Payment problem: unsettled balance {balance or 0:g}, past the "
+                                                       f"{PAYMENT_BALANCE_THRESHOLD:g} threshold"})
+    if ordinary_balance and status != "ACTIVE":
+        status_note = f"balance due {balance or 0:g}, billed at the account's threshold: not a payment problem"
+    else:
+        status_note = None
+    summary = {"status": status, **({"status_note": status_note} if status_note else {}), "disable_reason": reason, "spend_cap": cap, "amount_spent_vs_cap": spent if cap else None,
                "spend_cap_used_pct": cap_used, "balance_due": balance, "prepaid": acc.get("is_prepay_account"),
                "funding": funding.get("display_string") if funding else None, "funding_type": ftype,
                "timezone": acc.get("timezone_name")}

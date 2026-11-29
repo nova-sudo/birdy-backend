@@ -278,3 +278,32 @@ def test_speed_summary_covers_every_active_client_with_a_call_centre():
     out, totals = speed_summary(rows, groups)
     assert [r["client"] for r in out] == ["A"]
     assert totals == {"clients": 1, "leads": 10, "called": 4, "within_target": 2, "within_target_pct": 20.0}
+
+
+# ── W7: pacing rows carry the daily budget; the counts say what isn't listed ──
+
+async def test_pacing_rows_have_daily_budget_and_counts_match_rows(mock_db, monkeypatch):
+    monkeypatch.setattr(buyer_tools, "PACING_ROWS", 2)
+    for i, (spend, budget) in enumerate([(900, 1000), (10, 1000), (500, 1000)]):
+        await mock_db["client_groups"].insert_one({
+            "id": f"g{i}", "user_id": U, "name": f"C{i}", "targets": {"monthly_spend": budget},
+            "facebook_cache": {"currency": "GBP", "presets": {"this_month": {"metrics": {"insights": {"spend": spend}}}}}})
+    out = await buyer_tools.budget_pacing(mock_db, U, read_meta=False)
+    assert all(c["daily_budget"] > 0 and c["budget_text"].startswith("£") for c in out["clients"])
+    assert sum(out["listed"].values()) == 2 and sum(out["not_listed"].values()) == 1
+    assert "3 clients; 2 listed, 1 not listed" in out["summary_line"]
+
+
+# ── W8: an ordinary balance due is not a payment problem ─────────────────────
+
+def test_an_ordinary_balance_due_is_not_a_payment_problem():
+    base = {"spend_cap": None, "amount_spent": "0", "currency": "GBP",
+            "funding_source_details": {"type": 1, "display_string": "Visa *1234"}}
+    summary, flags = buyer_tools.account_flags({**base, "account_status": 3, "balance": "5540"}, "GBP")
+    assert not flags and "not a payment problem" in summary["status_note"]      # Aura's £55.40
+    _, flags = buyer_tools.account_flags({**base, "account_status": 3, "balance": "90000"}, "GBP")
+    assert any("past the" in f["issue"] for f in flags)
+    _, flags = buyer_tools.account_flags({**base, "account_status": 9, "balance": "1000"}, "GBP")
+    assert any(f["issue"].startswith("Payment failed") for f in flags)
+    _, flags = buyer_tools.account_flags({**base, "account_status": 2, "disable_reason": 3, "balance": "0"}, "GBP")
+    assert any("payment risk" in f["issue"] for f in flags)
