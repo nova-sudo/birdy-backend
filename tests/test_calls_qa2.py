@@ -356,3 +356,26 @@ async def test_nothing_to_grade_says_why_with_counts(mock_db):
     assert out["error"] == "nothing_to_grade" and out["counts"]["calls_in_window"] == 5
     assert out["skipped"] == {"shorter than 2 minutes": 4, "no recording to transcribe": 1}
     assert "5 calls in this scope" in out["note"] and "no recording" in out["note"]
+
+
+# ── C9: spend per booked appointment from the owner's booked definition ───────
+
+async def test_sales_outcomes_give_spend_per_booked(mock_db):
+    from ai.team import sales_coach as sc
+    from ai.team.setup import TEAM_AGENTS
+    await mock_db["client_groups"].insert_one({
+        "user_id": U, "id": "lz", "name": "Lizzie", "ghl_location_id": "ll", "call_log_provider": "hotprospector",
+        "meta_daily_spend": [{"date": _d(n), "spend": 30.0, "currency": "GBP"} for n in range(1, 11)]})
+    await mock_db[TEAM_AGENTS].insert_one({"_id": f"sales_coach:{U}", "user_id": U, "key": "sales_coach", "settings": {
+        "client_group_ids": ["lz"], "outcomes": {"booked": {"kind": "tag", "value": "booked telephone consultation",
+                                                           "label": "booked telephone consultation"}}}})
+    await mock_db["ghl_contacts"].insert_many(
+        [{"user_id": U, "client_group_id": "lz", "contact_data": {
+            "dateAdded": _d(2) + "T10:00:00Z", "tags": ["booked telephone consultation"],
+            "opportunities": [{"status": "won"}]}} for _ in range(3)])
+    out = await sc.get_sales_outcomes(mock_db, U, start_date=_d(7), end_date=_d(1))
+    row = out["clients"][0]
+    assert row["booked"]["count"] == 3 and row["spend"] == 210.0 and row["currency"] == "GBP"
+    assert row["spend_per_booked"] == 70.0 and out["totals"]["spend_per_booked"] == 70.0
+    assert "never with won" in out["basis"]
+    assert "spend_per_booked" in await sc.prompt_block(mock_db, U) and "yourself" in sc.TOOL_DESCRIPTION

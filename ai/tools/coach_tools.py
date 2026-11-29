@@ -369,8 +369,9 @@ async def get_bookings_by_rep_and_ad(db, user_id, group_ids=None, preset="last_3
         "by_rep": reps[:15], "by_ad": ads[:15], "ads_total": len(ads),
         "basis": ("Contacts added in the window that carry the booked (or closed) tag or sit in that stage now. "
                   "Each is credited to the last rep who called them (Birdy has no time for the tag itself) and to "
-                  "the ad GoHighLevel recorded for them (attributionSource; 'no ad recorded' otherwise). Cost per "
-                  "booked call = that ad's spend (Marketing Guru, via ask_birdy) / booked."),
+                  "the ad GoHighLevel recorded for them (attributionSource; 'no ad recorded' otherwise). Spend per "
+                  "booked appointment per client: get_sales_outcomes (spend_per_booked), answered yourself; never "
+                  "with won opportunities."),
     }
 
 
