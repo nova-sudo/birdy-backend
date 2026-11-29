@@ -1,6 +1,6 @@
 """Attribution MCP tools (ai/mcp/attribution_mcp.py): status, leads_by_ad, funnel, attribution_overview."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from fastmcp.exceptions import ToolError
@@ -98,22 +98,24 @@ async def test_funnel_happy_path(mock_db, alice):
     await _seed_tracking(mock_db)
     out = await t.funnel.fn(client="g1", start_date="2026-11-01", end_date="2026-11-30")
     assert out["applicable"] is True
-    assert out["totals"]["opt_ins"] == 2 and out["totals"]["form_starts"] == 4
+    page = out["landing_page"]
+    assert page["totals"]["opt_ins"] == 2 and page["totals"]["form_starts"] == 4
     assert out["start"] == "2026-11-01" and out["end"] == "2026-11-30"
 
 
 async def test_funnel_not_applicable_for_instant_form(mock_db, alice):
     await _group(mock_db, method="instant_form")
     out = await t.funnel.fn(client="g1", start_date="2026-11-01", end_date="2026-11-30")
-    assert out["applicable"] is False and out["reason"]
+    # QA2 D7: no landing page is no reason to have no funnel; the page part says why it is missing.
+    assert out["applicable"] is True and "landing_page" not in out and out["landing_page_note"]
 
 
-async def test_funnel_defaults_to_last_30_days(mock_db, alice):
+async def test_funnel_defaults_to_the_last_7_full_days(mock_db, alice):
     await _group(mock_db)
     out = await t.funnel.fn(client="g1")
     assert out["applicable"] is True
     s, e = datetime.fromisoformat(out["start"]), datetime.fromisoformat(out["end"])
-    assert (e - s).days == 30
+    assert (e - s).days == 6 and e.date() == (datetime.now() - timedelta(days=1)).date()
 
 
 async def test_attribution_overview_only_callers_groups(mock_db, alice):

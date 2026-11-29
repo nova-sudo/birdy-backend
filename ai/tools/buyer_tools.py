@@ -581,14 +581,36 @@ def _pct_text(ch: dict | None, key: str) -> str:
     return f"{v:+.0f}%"
 
 
+def _money_text(v, currency) -> str | None:
+    from ai.suggestions.agents.useless_ad_purger import _symbol
+    return None if v is None else f"{_symbol(currency)}{v:,.2f}"
+
+
 def _ad_table(rows: list, per_side: int = 3) -> list:
-    """Up to three kill and three scale candidates, biggest spend first, as table rows."""
+    """Up to three kill and three scale candidates, biggest spend first, as table rows. spend is the window's
+    money and impressions its count (QA2 D8: the Spend column used to hold the spend % change, and
+    impressions were not in the table, so rows cut from `ads` had none); the changes sit in *_change."""
     picked = ([r for r in rows if r["signal"] == "kill_candidate"][:per_side]
               + [r for r in rows if r["signal"] == "scale_candidate"][:per_side])
     return [{"ad": f"{r['ad']} · {r['client']}", "call": "kill" if r["signal"] == "kill_candidate" else "scale",
-             "leads": _pct_text(r["change"], "leads_pct"), "cpl": _pct_text(r["change"], "cpl_pct"),
-             "spend": _pct_text(r["change"], "spend_pct"), "cpl_now": r["now"]["cpl"], "target_cpl": r["target_cpl"]}
+             "spend": _money_text(r["now"]["spend"], r.get("currency")), "impressions": int(r["now"]["impressions"]),
+             "leads": int(r["now"]["leads"]), "cpl": _money_text(r["now"]["cpl"], r.get("currency")),
+             "target_cpl": _money_text(r["target_cpl"], r.get("currency")),
+             "spend_change": _pct_text(r["change"], "spend_pct"), "leads_change": _pct_text(r["change"], "leads_pct"),
+             "cpl_change": _pct_text(r["change"], "cpl_pct")}
             for r in picked]
+
+
+async def _display_currencies(db, user_id, group_ids) -> dict:
+    """{group_id: the currency its cached Meta money is in} (the owner's, after the refresh converts)."""
+    q = {"user_id": user_id}
+    if group_ids:
+        q["id"] = {"$in": list(group_ids)}
+    owner = (await db["users"].find_one({"user_id": user_id}, {"default_currency": 1, "_id": 0}) or {}).get("default_currency")
+    out = {}
+    async for g in db["client_groups"].find(q, {"_id": 0, "id": 1, "facebook_cache.currency": 1, "ad_account_currency": 1}):
+        out[g["id"]] = (g.get("facebook_cache") or {}).get("currency") or owner or g.get("ad_account_currency")
+    return out
 
 
 async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_date=None, end_date=None,
@@ -615,6 +637,7 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
     before_rows = before_rows or {}
     unread = {e.split(":", 1)[0] for e in before_errors}  # clients whose previous window failed
     targets = {t["client_group_id"]: t.get("target") for t in await cpl_targets.targets_for(db, user_id, group_ids)}
+    currencies = await _display_currencies(db, user_id, group_ids)
 
     zero = pw.totals({})
     rows, stopped = [], 0
@@ -629,7 +652,7 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
             ch.pop("leads_delta", None)
         target = targets.get(gid)
         rows.append({"ad": r.get("name"), "ad_id": r.get("id"), "client": name, "client_group_id": gid,
-                     "status": r.get("status"),
+                     "status": r.get("status"), "currency": currencies.get(gid),
                      "now": {k: now[k] for k in ("spend", "leads", "cpl", "impressions")},
                      "before": {k: before[k] for k in ("spend", "leads", "cpl")} if before else None,
                      "change": ch, "target_cpl": target, "signal": ad_signal(now, target, ch)})
@@ -661,7 +684,9 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
                   f"{SCALE_CPL_RISE_PCT}%; hold = in between; no_target = no CPL target or band to judge against. "
                   "target_cpl is the client's own target, else the top of its derived band (get_cpl_targets). "
                   "Counts cover every ad with spend in the window. `table` is the answer's table (one row per ad, "
-                  "kill then scale) and `bucket_line` its bucket line, word for word; quote only these figures."),
+                  "kill then scale: spend, impressions, leads and cpl are the window's own figures in the client's "
+                  "currency, *_change the % changes) and `bucket_line` its bucket line, word for word; quote only "
+                  "these figures."),
     }
     if errors or before_errors:
         out["errors"] = [*errors, *before_errors][:5]
@@ -1014,9 +1039,46 @@ async def _spend_by(db, user_id, mongo_client, groups, level, start, end) -> tup
     return spend, errors
 
 
+async def lead_states(db, user_id, leads: list[dict]) -> tuple[list[dict], dict | None, dict | None]:
+    """Each lead's CRM and call state now, in the order given: {in_crm, called, connected, booked, showed, won,
+    closed, revenue}, plus the booked and closed definitions from Sales Coach's setup. Shared by
+    get_lead_quality_by_ad and the full funnel (services/full_funnel.py)."""
+    from ai.team import setup as team_setup
+    settings = await team_setup.sales_coach_settings(db, user_id)
+    defs = settings.get("outcomes") or {}
+    booked_def, closed_def = defs.get("booked"), defs.get("closed")
+    contacts = await _contacts(db, user_id, [l["ghl_contact_id"] for l in leads if l.get("ghl_contact_id")])
+    stages = await _stage_names(db, user_id)
+    calls = await _calls_by_key(db, user_id, {k for l in leads for k in l.get("match_keys") or []})
+    out = []
+    for l in leads:
+        c = contacts.get(l.get("ghl_contact_id")) or {}
+        tags = c.get("tags") or l.get("ghl_tags") or []
+        opps = [o for o in c.get("opportunities") or [] if isinstance(o, dict)]
+        stage_ids = [o.get("pipelineStageId") or o.get("pipeline_stage_id") for o in opps]
+        n_calls = n_conn = 0
+        for k in l.get("match_keys") or []:
+            if k in calls:
+                n_calls, n_conn = calls[k]
+                break
+        booked = _matches(booked_def, tags, stage_ids)
+        if booked is None:   # no definition: an appointment-like stage or tag
+            booked = any("book" in _norm(stages.get(s)) or "appoint" in _norm(stages.get(s)) for s in stage_ids) \
+                or any("book" in _norm(t) or "appoint" in _norm(t) for t in tags)
+        status = l.get("ghl_opportunity_status") or ""
+        closed = _matches(closed_def, tags, stage_ids)
+        out.append({
+            "in_crm": bool(l.get("ghl_matched")), "called": bool(n_calls), "connected": bool(n_conn),
+            "booked": bool(booked),
+            "showed": any(_is_showed(stages.get(s)) for s in stage_ids) or any(_is_showed(t) for t in tags),
+            "won": status == "won", "closed": bool(closed if closed is not None else status == "won"),
+            "revenue": mb.num(l.get("ghl_opportunity_value")) if status == "won" else 0.0,
+        })
+    return out, booked_def, closed_def
+
+
 async def get_lead_quality_by_ad(db, user_id, mongo_client=None, level="ad", group_ids=None, start_date=None,
                                  end_date=None, limit=15, **_):
-    from ai.team import setup as team_setup
     from services.ad_leads import fetch_ad_leads
     if level not in _LQ_LEVELS:
         return _fail(f"level must be one of {sorted(_LQ_LEVELS)}")
@@ -1032,15 +1094,10 @@ async def get_lead_quality_by_ad(db, user_id, mongo_client=None, level="ad", gro
         leads = await fetch_ad_leads(user_id, group_ids or None, start, end, mongo_client)
     except ValueError as e:
         return _fail(str(e))
-    settings = await team_setup.sales_coach_settings(db, user_id)
-    defs = settings.get("outcomes") or {}
-    booked_def, closed_def = defs.get("booked"), defs.get("closed")
-    contacts = await _contacts(db, user_id, [l["ghl_contact_id"] for l in leads if l.get("ghl_contact_id")])
-    stages = await _stage_names(db, user_id)
-    calls = await _calls_by_key(db, user_id, {k for l in leads for k in l.get("match_keys") or []})
+    states, booked_def, closed_def = await lead_states(db, user_id, leads)
     id_field, name_field = _LQ_LEVELS[level]
     buckets: dict[str, dict] = {}
-    for l in leads:
+    for l, st in zip(leads, states):
         key = l.get(id_field)
         if not key:
             continue
@@ -1048,32 +1105,9 @@ async def get_lead_quality_by_ad(db, user_id, mongo_client=None, level="ad", gro
                                      "leads": 0, "in_crm": 0, "called": 0, "connected": 0, "booked": 0,
                                      "showed": 0, "won": 0, "closed": 0, "revenue": 0.0})
         b["leads"] += 1
-        c = contacts.get(l.get("ghl_contact_id")) or {}
-        tags = c.get("tags") or l.get("ghl_tags") or []
-        opps = [o for o in c.get("opportunities") or [] if isinstance(o, dict)]
-        stage_ids = [o.get("pipelineStageId") or o.get("pipeline_stage_id") for o in opps]
-        if l.get("ghl_matched"):
-            b["in_crm"] += 1
-        n_calls = n_conn = 0
-        for k in l.get("match_keys") or []:
-            if k in calls:
-                n_calls, n_conn = calls[k]
-                break
-        b["called"] += 1 if n_calls else 0
-        b["connected"] += 1 if n_conn else 0
-        booked = _matches(booked_def, tags, stage_ids)
-        if booked is None:   # no definition: an appointment-like stage or tag
-            booked = any("book" in _norm(stages.get(s)) or "appoint" in _norm(stages.get(s)) for s in stage_ids) \
-                or any("book" in _norm(t) or "appoint" in _norm(t) for t in tags)
-        b["booked"] += 1 if booked else 0
-        if any(_is_showed(stages.get(s)) for s in stage_ids) or any(_is_showed(t) for t in tags):
-            b["showed"] += 1
-        status = l.get("ghl_opportunity_status") or ""
-        if status == "won":
-            b["won"] += 1
-            b["revenue"] += mb.num(l.get("ghl_opportunity_value"))
-        closed = _matches(closed_def, tags, stage_ids)
-        b["closed"] += 1 if (closed if closed is not None else status == "won") else 0
+        for k in ("in_crm", "called", "connected", "booked", "showed", "won", "closed"):
+            b[k] += 1 if st[k] else 0
+        b["revenue"] += st["revenue"]
     groups = await mb.client_accounts(db, user_id, group_ids)
     spend, errors = await _spend_by(db, user_id, mongo_client, groups[:MAX_LIVE_CLIENTS], level, start, end) \
         if buckets else ({}, [])
