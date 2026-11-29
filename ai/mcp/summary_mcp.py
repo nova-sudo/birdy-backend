@@ -53,7 +53,8 @@ async def get_account_summary(preset: str = "last_7d", group_ids: list[str] | No
         preset: Date range preset. Valid values: maximum, today, yesterday, this_week_mon_today,
             last_7d, last_14d, last_30d, this_month, last_month, this_quarter, last_quarter,
             this_year, last_year, or a calendar month as YYYY-MM (e.g. 2026-10). Default: last_7d
-            (the 7 complete days ending yesterday). An unknown preset is an error.
+            (the 7 complete days ending yesterday). last_week is the Monday to Sunday before this week, a
+            different window from last_7d. An unknown preset is an error.
         group_ids: Filter to specific group IDs. Omit for all groups.
         sort_by: spend (default), leads, ctr, cpm (highest first) or cpl (lowest first, among clients
             with spend >= min_spend). Use cpl for "top performers".

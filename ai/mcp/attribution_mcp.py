@@ -141,11 +141,11 @@ async def _funnel(db, mongo_client, user_id, client, start_date, end_date) -> di
         return {"window": out["window"], "start": start, "end": end, "group_name": "All clients",
                 "agency": full_funnel.agency_totals(rows),
                 "clients": [full_funnel.compact(r) for r in rows[:full_funnel.MAX_CLIENT_ROWS]],
-                "clients_total": len(rows), "definitions": out["definitions"], "basis": out["basis"],
+                "clients_total": len(rows), "definitions": out["definitions"], "wins_definition": out["wins_definition"], "basis": out["basis"],
                 **({"errors": out["errors"]} if out.get("errors") else {})}
     row = (out["clients"] or [{"group_id": group["id"], "group_name": group.get("name"), "stages": []}])[0]
     result = {**row, "applicable": True, "start": start, "end": end, "window": out["window"],
-              "definitions": out["definitions"], "basis": out["basis"], **({"errors": out["errors"]} if out.get("errors") else {})}
+              "definitions": out["definitions"], "wins_definition": out["wins_definition"], "basis": out["basis"], **({"errors": out["errors"]} if out.get("errors") else {})}
     try:
         page = await attribution_reports.funnel_report(group, start, end, mongo_client)
     except AttributionInputError as e:

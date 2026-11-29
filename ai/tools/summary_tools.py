@@ -137,6 +137,17 @@ def _bucket_summary(rows: list) -> dict:
     return out
 
 
+LAST_WEEK_NAMES = ("last_week", "last_week_mon_sun")
+
+
+def last_week_window(today=None) -> tuple[str, str]:
+    """(Monday, Sunday) of the calendar week before this one."""
+    from datetime import date, timedelta
+    today = today or date.today()
+    monday = today - timedelta(days=today.weekday())
+    return (monday - timedelta(days=7)).isoformat(), (monday - timedelta(days=1)).isoformat()
+
+
 def _previous_month(month: str) -> str:
     y, m = int(month[:4]), int(month[5:7])
     return f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
@@ -169,7 +180,13 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
     from core.constants import check_preset, month_window, preset_window
 
     month = month_window(preset)
-    if month:
+    week = last_week_window() if str(preset or "").strip().lower() in LAST_WEEK_NAMES else None
+    if week:
+        # "Last week" is the Monday to Sunday before this week, never last_7d (QA3 W2: Thee Vision Studio got
+        # the same -90.3% for both, because there was no last-week window and last_7d was read for it).
+        canonical = None
+        window = {"preset": "last_week", "start": week[0], "end": week[1], "includes_today": False}
+    elif month:
         canonical = None
         window = {"preset": preset, "start": month[0], "end": month[1], "includes_today": False}
     else:
@@ -220,7 +237,13 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
 
     errors = list(rebuild_errors)
     month_rows = {}
-    if month:
+    if week:
+        from ai.tools import period_windows as pw
+        by_gid, _, served, errors = await pw.client_totals(db, user_id, week[0], week[1], group_ids)
+        month_rows = {gid: t or {} for gid, t in by_gid.items()}
+        window["source"] = (served or {}).get("source")
+        tags_by_group = {}
+    elif month:
         month_rows, errors = await _month_rows(db, user_id, preset, group_ids)
         if month_rows is None:
             return {"error": errors}
@@ -235,7 +258,7 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
     stale_windows = {}
     for g in groups:
         fb = g.get("facebook_cache", {})
-        if month:
+        if month or week:
             insights = month_rows.get(g.get("id")) or {}
         else:
             # Split shape first, legacy bucket second.
@@ -261,7 +284,7 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
             "cpm": _safe_float(insights.get("cpm")),
             "cpc": _safe_float(insights.get("cpc")),
             "ctr": _safe_float(insights.get("ctr")),
-            "ghl_contacts": None if month else ghl.get("total_contacts", 0),
+            "ghl_contacts": None if (month or week) else ghl.get("total_contacts", 0),
             "ghl_top_tags": dict(
                 sorted((tags_by_group.get(g.get("id")) or {}).items(), key=lambda x: x[1], reverse=True)[:5]),
         }
@@ -372,7 +395,8 @@ def register_summary_tools():
                 "preset": {
                     "type": "string",
                     "description": (f"Date range preset. Valid values: {_PRESET_LIST}. Default: last_7d (the 7 "
-                                    "complete days ending yesterday). A calendar month as YYYY-MM (e.g. 2026-10) "
+                                    "complete days ending yesterday). last_week = the Monday to Sunday before this week (a different "
+                                    "window from last_7d: use it for 'last week'). A calendar month as YYYY-MM (e.g. 2026-10) "
                                     "reads Meta's monthly figures. Anything else is an error."),
                 },
                 "sort_by": {

@@ -274,8 +274,11 @@ async def client_totals(db, user_id, start: str, end: str, group_ids=None):
             raw.update(exact)
             window.update(_rebuilt_counts(sources))
     else:
-        raw, served, errors = await _live_client_totals(db, user_id, start, end, ids, docs)
-        window = served or {"start": start, "end": end, "source": "meta_live"}
+        # Any other window: each client's daily rows when they cover it, else live (W1/W2).
+        raw, errors, sources = await exact_totals(db, user_id, start, end, ids, docs)
+        window = {"start": start, "end": end,
+                  "source": DAILY_SOURCE if sources and all(v == DAILY_SOURCE for v in sources.values()) else "meta_live",
+                  **_rebuilt_counts(sources)}
     return {gid: totals(raw.get(gid)) if gid in raw else None for gid in ids}, meta, window, errors
 
 

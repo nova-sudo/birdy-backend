@@ -205,3 +205,30 @@ async def test_call_caches_written_before_the_answered_rule_are_rebuilt_from_the
         "hp_daily_calls": [{"date": day, "calls": 10, "answered": 4, "inbound": 0, "outbound": 10, "transfers": 0}]}})
     out = await hp_tools.get_call_center_stats(mock_db, U, start_date=day, end_date=day)
     assert out["totals"]["answered_calls"] == 4
+
+
+# ── W2: one wins figure; last week is Monday to Sunday ───────────────────────
+
+async def test_wins_are_opportunities_won_in_the_window_in_every_tool(mock_db, monkeypatch):
+    from ai.tools import ghl_tools
+    s, e = ghl_date_bounds("this_month")
+    group = {"id": "lj", "ghl_location_id": "loc", "ghl_opp_cache": {
+        "updated_at": datetime.now().isoformat(), "this_month": {"won": 4, "won_revenue": 1396.0}}}
+    assert (await ghl_tools.wins_in_window(mock_db, U, group, s, e))["wins"] == 4
+
+    async def live(db, user_id, gid, start, end):
+        return {"ok": True, "stats": {"won": 2, "won_revenue": 10.0}}
+    monkeypatch.setattr(ghl_tools, "get_ghl_opp_stats_windowed", live)
+    assert (await ghl_tools.wins_in_window(mock_db, U, group, "2026-10-01", "2026-10-31"))["source"] == "ghl_live"
+    assert (await ghl_tools.wins_in_window(mock_db, U, group, "2026-10-01", "2026-10-31", live=False))["wins"] is None
+
+
+async def test_last_week_is_monday_to_sunday_not_last_7d(mock_db, live):
+    await mock_db["client_groups"].insert_one(_group("tv", 99.0, refreshed=_now_utc()))
+    out = await summary_tools.get_account_summary(mock_db, U, preset="last_week")
+    mon, sun = summary_tools.last_week_window()
+    assert (out["window"]["start"], out["window"]["end"]) == (mon, sun)
+    assert date.fromisoformat(mon).weekday() == 0 and date.fromisoformat(sun).weekday() == 6
+    # On a Monday last week is last_7d (and the fresh bucket is right); any other day it is read for Mon-Sun.
+    assert out["groups"][0]["spend"] == (99.0 if date.today().weekday() == 0 else 49.0)
+    assert summary_tools.last_week_window(date(2026, 11, 29)) == ("2026-11-16", "2026-11-22")
