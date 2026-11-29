@@ -236,3 +236,17 @@ async def test_custom_metric_duplicate_and_ratio(mock_db):
     assert ok["fields"]["aggregation"] == "average" and ok["preview"]["aggregation"] == cm.RATIO_LABEL
     total = await cm.prepare_custom_metric(mock_db, "u1", name="Spend plus", formula_text="meta_spend + ghl_revenue")
     assert total["fields"]["aggregation"] == "total"
+
+
+# ── A11: the report card's preview label matches the report's window ─────────
+
+def test_report_preview_note_matches_the_window():
+    from datetime import date
+    from services.report_proposals import figures_window
+    today = date(2026, 11, 29)
+    what, note = figures_window({"frequency": "daily"}, {"type": "schedule"}, today)
+    assert what == "yesterday's figures (Sat 28 Nov)" and "Today" not in note
+    what, _ = figures_window({"frequency": "weekly"}, None, today)
+    assert what == "the last 7 days' figures (Sun 22 Nov to Sat 28 Nov)"
+    _, note = figures_window({"frequency": "daily"}, {"type": "event", "event": "alert_fired"}, today)
+    assert "event details are a sample" in note

@@ -179,6 +179,8 @@ async def build(db, user_id: str, owner: str, fields: dict, *, proposed_by: str 
         "payload": payload,
         "sends_to": await ops.sends_to(db, user_id, payload["channel_id"], payload["channel_name"]),
         "schedule_label": ops.schedule_label(report["trigger"]),
+        # the line the card shows over its live preview (QA2 A11), for the window the report covers
+        "preview_note": figures_window(report["template"], report["trigger"])[1],
         "status": "pending",
         "proposed_by": proposed_by or owner,
         "client_group_id": client_group_id,
@@ -212,6 +214,32 @@ async def _slack_connected(db, user_id: str) -> bool:
     return bool(((user.get("integrations") or {}).get("slack_bot") or {}).get("bot_token_encrypted"))
 
 
+def _day(d) -> str:
+    return f"{d.strftime('%a')} {d.day} {d.strftime('%b')}"
+
+
+def figures_window(template: dict | None, trigger: dict | None = None, today=None) -> tuple[str, str]:
+    """(what the figures cover, e.g. "yesterday's figures (Sat 28 Nov)", the card's preview note) for a report.
+    QA2 A11: the card said "Today's real numbers" over a report that covers yesterday. A daily report covers
+    yesterday, a weekly one the 7 complete days ending yesterday (services/report_template.PERIODS)."""
+    from datetime import date, timedelta
+    from services.report_template import PERIODS
+    today = today or date.today()
+    frequency = (template or {}).get("frequency")
+    if frequency not in PERIODS:
+        frequency = "weekly" if (trigger or {}).get("frequency") == "weekly" else "daily"
+    end = today - timedelta(days=1)
+    if PERIODS[frequency]["days"] == 1:
+        what = f"yesterday's figures ({_day(end)})"
+    else:
+        start = end - timedelta(days=PERIODS[frequency]["days"] - 1)
+        what = f"the last {PERIODS[frequency]['days']} days' figures ({_day(start)} to {_day(end)})"
+    event = (trigger or {}).get("type") == "event"
+    note = f"Real numbers: {what}" + ("; the event details are a sample" if event else "") + \
+        ". Your Slack shows it like this."
+    return what, note
+
+
 def _proposal(owner: str, title: str, detail: str, kind: str, payload: dict, sends_to: dict, *,
               proposed_by: str | None, client_group_id: str | None, **extra) -> dict:
     return {"id": "p_" + uuid.uuid4().hex[:12], "agent": owner, "title": title[:120], "detail": detail[:1000],
@@ -236,11 +264,12 @@ async def build_test(db, user_id: str, caller: str, report_id: str, *, proposed_
         raise ops.ReportError(409, NO_CHANNEL)
     where = f"#{sends['channel_name']}" if sends.get("channel_name") else "its Slack channel"
     sample = " (event details are a sample)" if (report.get("trigger") or {}).get("type") == "event" else ""
+    what, note = figures_window(report.get("template"), report.get("trigger"))
     return _proposal(owner, f"Send a test: {report['name']}",
-                     f"Posts it to {where} now with today's figures{sample}. Not recorded as a send.",
+                     f"Posts it to {where} now with {what}{sample}. Not recorded as a send.",
                      TEST_KIND, {"report_id": report["id"], "template": report.get("template"), "owner": owner},
                      sends, proposed_by=proposed_by or caller, client_group_id=client_group_id,
-                     schedule_label=ops.schedule_label(report.get("trigger")))
+                     schedule_label=ops.schedule_label(report.get("trigger")), preview_note=note)
 
 
 async def _stock_agent(db, user_id: str, agent_id=None) -> dict:
