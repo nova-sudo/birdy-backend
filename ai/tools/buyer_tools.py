@@ -10,6 +10,8 @@ Reads (every one takes group_ids, pinned server-side in a one-client run):
                           bid strategy; ad sets also learning phase and delivery issues
   get_ad_daily_series     live: per-ad daily spend/leads/CPL/CTR, lifetime frequency, creative age and a
                           fatigue score
+  get_ad_changes          per ad, this window vs the same-length window before, with % changes, the client's
+                          target CPL and a kill / scale / too-early signal (last 7 days from the cache, else live)
   get_breakdowns          live: insights split by age, gender, placement, region, device or hour
   get_account_health      live: account status/disable reason, spend cap used, funding source, token expiry,
                           rejected or limited ads, ad set delivery issues
@@ -359,6 +361,107 @@ async def get_ad_daily_series(db, user_id, mongo_client=None, group_ids=None, st
                       "per person since the ad started. fatigue.score 0-100 (60+ fatigued, 35-59 watch) compares the "
                       "window's first half with its second: CTR falling, CPL rising, frequency and creative age. "
                       "too_little_data = not enough delivery to judge.")}
+
+
+# ── M5: per-ad changes for kill / scale ──────────────────────────────────────
+
+MIN_IMPRESSIONS_TO_JUDGE = 1000
+MIN_TARGET_MULTIPLE = 1.5     # spend of 1.5x the target CPL is enough to judge (the shared "too early" rule)
+KILL_CPL_MULTIPLE = 1.25      # CPL this far over target: a kill candidate
+SCALE_CPL_RISE_PCT = 20       # CPL at or under target and not rising faster than this: a scale candidate
+AD_CHANGE_SIGNALS = ("kill_candidate", "scale_candidate", "hold", "too_early", "no_target")
+
+
+def ad_signal(now: dict, target, change: dict | None) -> str:
+    """The minimum-data verdict first, then kill / scale / hold against the client's CPL target."""
+    enough_spend = target is not None and now["spend"] >= MIN_TARGET_MULTIPLE * target
+    if not enough_spend and now["impressions"] < MIN_IMPRESSIONS_TO_JUDGE:
+        return "too_early"
+    if not now["leads"]:
+        return "kill_candidate"
+    if target is None:
+        return "no_target"
+    if now["cpl"] > KILL_CPL_MULTIPLE * target:
+        return "kill_candidate"
+    rising = ((change or {}).get("cpl_pct") or 0) > SCALE_CPL_RISE_PCT
+    return "scale_candidate" if now["cpl"] <= target and not rising else "hold"
+
+
+async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_date=None, end_date=None,
+                         limit=10, **_):
+    from ai.tools import period_windows as pw
+    from core.constants import ghl_date_bounds
+    from services import cpl_targets
+    if not start_date and not end_date:
+        start, end = ghl_date_bounds("last_7d")
+    else:
+        start, end, err = window(start_date, end_date, default_days=7)
+        if err:
+            return _fail(err)
+    try:
+        limit = max(1, min(int(limit or 10), 15))
+    except (TypeError, ValueError):
+        limit = 10
+    prev_start, prev_end = pw.previous_window(start, end)
+    now_rows, now_window, errors = await pw.ad_rows(db, user_id, start, end, group_ids)
+    if now_rows is None:
+        return _fail("; ".join(errors) or "Could not read the ads.")
+    before_rows, before_window, before_errors = await pw.ad_rows(db, user_id, prev_start, prev_end, group_ids)
+    before_rows = before_rows or {}
+    unread = {e.split(":", 1)[0] for e in before_errors}  # clients whose previous window failed
+    targets = {t["client_group_id"]: t.get("target") for t in await cpl_targets.targets_for(db, user_id, group_ids)}
+
+    zero = pw.totals({})
+    rows, stopped = [], 0
+    for key, r in now_rows.items():
+        now = pw.totals(r)
+        if now["spend"] <= 0:
+            continue
+        gid, name = r.get("client_group_id"), r.get("client_group_name")
+        before = None if name in unread else (pw.totals(before_rows[key]) if key in before_rows else zero)
+        ch = pw.change(now, before)
+        if ch:
+            ch.pop("leads_delta", None)
+        target = targets.get(gid)
+        rows.append({"ad": r.get("name"), "ad_id": r.get("id"), "client": name, "client_group_id": gid,
+                     "status": r.get("status"),
+                     "now": {k: now[k] for k in ("spend", "leads", "cpl", "impressions")},
+                     "before": {k: before[k] for k in ("spend", "leads", "cpl")} if before else None,
+                     "change": ch, "target_cpl": target, "signal": ad_signal(now, target, ch)})
+    for key, r in before_rows.items():
+        if pw.totals(r)["spend"] > 0 and pw.totals(now_rows.get(key) or {})["spend"] <= 0:
+            stopped += 1
+    rows.sort(key=lambda x: -x["now"]["spend"])
+    counts = {s: sum(1 for x in rows if x["signal"] == s) for s in AD_CHANGE_SIGNALS}
+    shown = rows[:limit]
+    single = len({x["client_group_id"] for x in rows}) == 1
+    for x in shown:
+        if single:
+            x.pop("client_group_id", None)
+    out = {
+        "ok": True, "window": now_window, "previous_window": before_window,
+        "ads": shown, "ads_with_spend": len(rows), "shown": len(shown), "sorted_by": "spend",
+        "counts": {k: v for k, v in counts.items() if v}, "stopped_since_previous": stopped,
+        "kill_candidates": [f"{x['ad']} · {x['client']}" for x in rows if x["signal"] == "kill_candidate"][:8],
+        "scale_candidates": [f"{x['ad']} · {x['client']}" for x in rows if x["signal"] == "scale_candidate"][:8],
+        "basis": (f"Each ad's window against the same number of days just before (previous_window). change pcts "
+                  "are null when the earlier figure was 0; new = no spend before. signal: too_early = spend under "
+                  f"{MIN_TARGET_MULTIPLE:g}x the client's target CPL and under {MIN_IMPRESSIONS_TO_JUDGE:,} "
+                  f"impressions (no verdict yet); kill_candidate = no leads, or CPL over {KILL_CPL_MULTIPLE:g}x "
+                  "target; scale_candidate = CPL at or under target and not rising more than "
+                  f"{SCALE_CPL_RISE_PCT}%; hold = in between; no_target = no CPL target or band to judge against. "
+                  "target_cpl is the client's own target, else the top of its derived band (get_cpl_targets). "
+                  "Counts cover every ad with spend in the window. Quote only these figures and changes."),
+    }
+    if errors or before_errors:
+        out["errors"] = [*errors, *before_errors][:5]
+    # Stay inside the chat's result budget: fewer rows, never a truncated result (counts cover every ad).
+    import json
+    from ai.config import MAX_RESULT_CHARS
+    while len(out["ads"]) > 3 and len(json.dumps(out, default=str)) > MAX_RESULT_CHARS - 500:
+        out["ads"].pop()
+        out["shown"] = len(out["ads"])
+    return out
 
 
 # ── M12: breakdowns ──────────────────────────────────────────────────────────
@@ -744,7 +847,8 @@ async def get_cpl_targets(db, user_id, mongo_client=None, group_ids=None, **_):
 
 # ── registration ─────────────────────────────────────────────────────────────
 
-READ_TOOLS = ("get_budget_pacing", "get_budgets", "get_ad_daily_series", "get_breakdowns", "get_account_health",
+READ_TOOLS = ("get_budget_pacing", "get_budgets", "get_ad_daily_series", "get_ad_changes", "get_breakdowns",
+              "get_account_health",
               "get_lead_quality_by_ad", "get_cpl_targets")
 APPLY_TOOL = "apply_meta_change"
 
@@ -776,6 +880,17 @@ def register_buyer_tools(reg=registry):
                      "ad_ids": {"type": "array", "items": {"type": "string"}, "description": "Only these ads."},
                      "limit": {"type": "integer", "description": "Ads per client, max 15. Default 10."}}},
                  get_ad_daily_series)
+    reg.register("get_ad_changes",
+                 "Per-ad change for kill / scale decisions: each ad's spend, leads, CPL and impressions this window "
+                 "next to the same number of days just before, with % changes (leads_pct, cpl_pct, spend_pct, "
+                 "spend_stopped), the client's target CPL and a signal (too_early under 1.5x target CPL spend and "
+                 "1,000 impressions; kill_candidate; scale_candidate; hold), plus counts over every ad. Use for "
+                 "'which ads should I kill / scale', 'which ads got worse this week'. Default the last 7 full days "
+                 "vs the 7 before (cached, no Meta call); other dates are read live.",
+                 {"type": "object", "properties": {
+                     "group_ids": GROUP_IDS, **DATES,
+                     "limit": {"type": "integer", "description": "Ads to list, biggest spend first, max 15. Default 10."}}},
+                 get_ad_changes)
     reg.register("get_breakdowns",
                  "Meta insights split by audience or placement: age, gender, age_gender, country, region, "
                  "publisher_platform, placement (platform + position), device, device_platform or hourly. Spend, "
