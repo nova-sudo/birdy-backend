@@ -1082,8 +1082,15 @@ async def run_chat(
         step = frame.step
         # The first agent's answer is the reply itself, shown right below the map, so its box says
         # what it looked at instead of repeating the reply's opening words.
-        looked = list(dict.fromkeys(t["label"] for t in step.get("tools") or [] if t.get("name") not in delegation.TOOL_NAMES))
-        own = team_route.clip("Looked at " + ", ".join(lbl[0].lower() + lbl[1:] for lbl in looked), team_route.SUMMARY_MAX) if looked else ""
+        labels = list(dict.fromkeys(t["label"] for t in step.get("tools") or []
+                                    if t.get("name") not in delegation.TOOL_NAMES or t["label"].startswith("Proposed")))
+        # A proposal tool only put a card up: "proposed an alert", never "looked at proposed an alert" (QA2 A12).
+        looked = [lbl for lbl in labels if not lbl.startswith("Proposed")]
+        proposed = [lbl for lbl in labels if lbl.startswith("Proposed")]
+        parts = (["Looked at " + ", ".join(lbl[0].lower() + lbl[1:] for lbl in looked)] if looked else []) + \
+            ([", ".join(p[0].lower() + p[1:] for p in proposed)] if proposed else [])
+        own = "; ".join(parts)
+        own = team_route.clip(own[0].upper() + own[1:], team_route.SUMMARY_MAX) if own else ""
         step.update(status="done", answer=reply, summary=own or team_route.summarize(reply) or "Answered",
                     seconds=round(turn.elapsed(), 1), credits=turn.credits_for(frame.usage))
         turn.status = "done"

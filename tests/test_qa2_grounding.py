@@ -140,3 +140,12 @@ async def test_saved_view_is_proposed_then_saved_on_approval(mock_db):
     with __import__("pytest").raises(sp.ProposalRefused):
         await sp.build(mock_db, "u1", "create_saved_view", {"page": "clients", "name": "X", "column_ids": ["nope"]},
                        proposed_by="birdy", view_catalogues=cats)
+
+
+# ── A12: proposal tools read "Proposed …" on the route ───────────────────────
+
+def test_proposal_tools_are_labelled_proposed():
+    from ai.team import route as rt
+    for name in ("create_slack_report", "create_alert", "create_custom_metric", "create_saved_view",
+                 "send_test_slack_report", "propose_budget_change", "propose_duplicate_adset", "propose_sub_agent"):
+        assert rt.tool_label(name).startswith("Proposed"), name

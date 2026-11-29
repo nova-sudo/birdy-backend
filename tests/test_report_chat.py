@@ -57,10 +57,10 @@ async def test_an_agents_create_in_its_chat_is_a_proposal_not_a_report(mock_db, 
     assert archived["proposals"][0]["id"] == prop["id"]
     # 2A: the Slack tool is a Slack stop, live and done
     live = [s for r in routes for s in r["steps"] if s["doing_kind"] == "slack"]
-    assert live and live[0]["doing"] == "Creating the report"
+    assert live and live[0]["doing"] == "Proposed a report"
     done = out["route"]["steps"][0]
     assert done["doing"] is None and done["doing_kind"] is None
-    assert done["tools"] == [{"name": "create_slack_report", "label": "Creating the report", "detail": None,
+    assert done["tools"] == [{"name": "create_slack_report", "label": "Proposed a report", "detail": None,
                               "kind": "slack"}]
 
 
@@ -247,7 +247,7 @@ def test_every_slack_tool_has_a_plain_label_and_the_slack_kind():
         assert name in rt.TOOL_LABELS and rt.tool_kind(name) == "slack"
         assert rt.tool_entry(name, None)["kind"] == "slack"
     assert rt.TOOL_LABELS["preview_report"] == "Building the preview"
-    assert rt.TOOL_LABELS["send_test_slack_report"] == "Sending a test to Slack"
+    assert rt.TOOL_LABELS["send_test_slack_report"] == "Proposed a test send"
     assert rt.tool_kind("get_alerts") is None and "kind" not in rt.tool_entry("get_alerts", None)
 
 
