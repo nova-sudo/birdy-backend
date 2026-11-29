@@ -434,8 +434,11 @@ async def test_grading_scores_with_quotes_and_is_stored(mock_db, monkeypatch):
     grades = await ct.get_call_grades(mock_db, U, group_id=G1)
     assert grades["graded"] == 1 and grades["lowest_calls"][0]["evidence"]["opening"].startswith("Hi Sarah")
     patterns = await ct.get_objection_patterns(mock_db, U, group_id=G1)
-    assert patterns["patterns"][0]["objection"] == "price" and patterns["patterns"][0]["booking_rate_pct"] == 100.0
-    assert patterns["patterns"][0]["quotes"] == ["it's too expensive for me"]
+    # The graded call booked; the other transcribed calls raise the same objection in their own words (QA2 C6):
+    # one analysed (not booked), one only transcribed (outcome unknown, so not in the booking rate).
+    price = patterns["patterns"][0]
+    assert price["objection"] == "price" and price["calls"] == 3 and price["outcome_known"] == 2
+    assert price["booking_rate_pct"] == 50.0 and any("too expensive for me" in q for q in price["quotes"])
 
 
 async def test_the_rubric_is_the_owners(mock_db):

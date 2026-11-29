@@ -244,3 +244,30 @@ async def test_recordings_summary_says_what_each_count_is(mock_db):
                                   "in all (every length).")
     every = await cat.get_call_recordings_summary(mock_db, U, preset="last_7d")
     assert "12 of them have a recording" in every["counts_line"]
+
+
+# ── C6: objection patterns read cached transcripts, with real quotes ──────────
+
+async def test_objection_patterns_read_transcripts_and_quote_them(mock_db):
+    from ai.tools import coach_tools as ct
+    await mock_db["client_groups"].insert_one({"user_id": U, "id": "a", "name": "Aura", "ghl_location_id": "la",
+                                               "call_log_provider": "hotprospector"})
+    at = datetime.utcnow() - timedelta(days=3)
+    await mock_db["call_logs"].insert_many([
+        # analysed, but the model's quote is not in the transcript: the real sentence is used instead
+        {"user_id": U, "location_id": "la", "started_at": at, "duration_seconds": 39, "transcript": KARLA,
+         "batch_analysis": {"summary": "x", "outcome": "not_interested",
+                            "objections": [{"label": "timing", "quote": "words nobody said"}]}},
+        # only transcribed: never analysed or graded
+        {"user_id": U, "location_id": "la", "started_at": at, "duration_seconds": 300,
+         "transcript": "It sounds lovely. Honestly it's a bit expensive for me right now. I'll have to ask my "
+                       "husband first. Okay, thank you."},
+    ])
+    out = await ct.get_objection_patterns(mock_db, U, group_id="a")
+    assert out["calls_read"] == 2 and out["calls_by_source"] == {"analysis": 1, "grade": 0, "transcript": 1}
+    p = {r["objection"]: r for r in out["patterns"]}
+    assert p["price"]["quotes"] == ["Honestly it's a bit expensive for me right now."]
+    assert p["needs ask partner"]["quotes"] == ["I'll have to ask my husband first."]
+    assert p["price"]["booking_rate_pct"] is None and p["price"]["outcome_known"] == 0   # a transcript has no outcome
+    assert "words nobody said" not in str(out)
+    assert any("no longer interested" in q for r in out["patterns"] for q in r["quotes"])

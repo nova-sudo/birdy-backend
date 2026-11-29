@@ -516,14 +516,54 @@ def _norm_label(label: str) -> str:
     return " ".join(w for w in words if w not in stop)[:40] or "other"
 
 
+# Objections said in so many words, for transcripts nobody analysed or graded (QA round 2, C6). Free and
+# deterministic: each hit's quote is the sentence of the transcript that holds it, so every quote is real.
+OBJECTION_PHRASES = {
+    "price": ("too expensive", "quite expensive", "bit expensive", "too much money", "can't afford",
+              "cannot afford", "out of my budget", "bit pricey", "too pricey", "cheaper"),
+    "not interested": ("not interested", "no longer interested", "changed my mind", "don't want it",
+                       "not for me"),
+    "timing": ("not right now", "not at the moment", "after christmas", "in the new year", "bad time",
+               "can't talk", "cannot talk", "won't be able to talk", "too close to the", "next year"),
+    "needs to ask partner": ("ask my husband", "ask my partner", "speak to my husband", "talk to my husband",
+                             "speak to my partner", "talk to my partner", "check with my"),
+    "too far away": ("too far", "far away", "can't get there", "how far is"),
+    "did not sign up": ("don't remember", "didn't fill", "never filled", "didn't sign up", "didn't apply",
+                        "don't recall"),
+    "think about it": ("think about it", "have a think", "let me think"),
+    "booked elsewhere": ("already booked", "somewhere else", "another clinic", "already had it"),
+    "wants details in writing": ("send me over", "send me the price", "send me some information",
+                                 "send me the details", "email me the"),
+}
+
+
+def transcript_objections(text: str) -> list[tuple[str, str]]:
+    """[(label, quote)] for each objection said in the transcript, the quote being the sentence it is in."""
+    sentences = [x.strip() for x in re.split(r"(?<=[.?!])\s+", " ".join(str(text or "").split())) if x.strip()]
+    out = []
+    for label, phrases in OBJECTION_PHRASES.items():
+        hit = next((x for x in sentences if any(p in x.lower().replace("’", "'") for p in phrases)), None)
+        if hit:
+            out.append((label, hit[:160]))
+    return out
+
+
+def _quote_is_real(quote, transcript) -> bool:
+    from services.call_grading import _norm
+    return bool(quote) and bool(transcript) and len(_norm(quote)) >= 4 and _norm(quote) in _norm(transcript)
+
+
 async def get_objection_patterns(db, user_id, group_id=None, preset="last_30d", start_date=None, end_date=None, **_):
-    """The objections leads raised on calls Birdy has already analysed or graded, grouped, with how often each
-    came up, how often those calls still booked, and 2-3 quotes. Free: reads stored analyses only."""
+    """The objections leads raised, grouped, with how often each came up, how often those calls still booked, and
+    2-3 quotes. From calls Birdy analysed or graded and, since QA round 2 (C6), every other call with a cached
+    transcript (objections said in so many words). Every quote is checked against the call's transcript. Free:
+    reads stored analyses and transcripts only."""
     try:
         start, end = resolve_window(preset, start_date, end_date, default="last_30d")
     except DateArgError as e:
         return {"error": str(e)}
     from services.call_grading import GRADES
+    from ai.tools.call_analysis_tools import checked_analysis
     groups = await call_centre_groups(db, user_id, [group_id] if group_id else None)
     if not groups:
         return {"error": "That client has no call centre linked." if group_id else "No client has a call centre."}
@@ -532,53 +572,71 @@ async def get_objection_patterns(db, user_id, group_id=None, preset="last_30d", 
         rng["$gte"] = datetime.combine(start, datetime.min.time())
     if end:
         rng["$lt"] = datetime.combine(end + timedelta(days=1), datetime.min.time())
-    calls: dict = {}   # call id -> {booked, objections: [(label, quote)]}
+    calls: dict = {}   # call id -> {booked: bool|None, source, objections: [(label, quote)]}
     q = {"user_id": user_id, "location_id": {"$in": [g["ghl_location_id"] for g in groups]},
-         "batch_analysis": {"$exists": True}}
+         "$or": [{"batch_analysis": {"$exists": True}}, {"transcript": {"$exists": True, "$nin": [None, ""]}}]}
     if rng:
         q["started_at"] = rng
-    async for d in db["call_logs"].find(q, {"batch_analysis": 1}):
-        a = d.get("batch_analysis") or {}
-        calls[str(d["_id"])] = {"booked": a.get("outcome") == "appointment_set",
-                                "objections": [(o.get("label"), o.get("quote")) for o in a.get("objections") or []
-                                               if isinstance(o, dict) and o.get("label")]}
+    transcripts: dict = {}
+    async for d in db["call_logs"].find(q, {"batch_analysis": 1, "transcript": 1, "duration_seconds": 1}):
+        cid, text = str(d["_id"]), d.get("transcript") or ""
+        transcripts[cid] = text
+        if d.get("batch_analysis"):
+            a = checked_analysis(d)
+            objs = [(o.get("label"), o.get("quote") if (not text or _quote_is_real(o.get("quote"), text)) else None)
+                    for o in a.get("objections") or [] if isinstance(o, dict) and o.get("label")]
+            if text and not any(qt for _, qt in objs):
+                objs += [(l, qt) for l, qt in transcript_objections(text)
+                         if _norm_label(l) not in {_norm_label(x) for x, _ in objs}]
+            calls[cid] = {"booked": a.get("outcome") == "appointment_set", "source": "analysis", "objections": objs}
+        else:
+            calls[cid] = {"booked": None, "source": "transcript", "objections": transcript_objections(text)}
     gq = {"user_id": user_id, "client_group_id": {"$in": [g["id"] for g in groups]}}
     if rng:
         gq["started_at"] = rng
     async for gdoc in db[GRADES].find(gq, {"call_id": 1, "booked": 1, "objections": 1}):
-        c = calls.setdefault(gdoc["call_id"], {"booked": False, "objections": []})
-        c["booked"] = c["booked"] or bool(gdoc.get("booked"))
+        c = calls.setdefault(gdoc["call_id"], {"booked": False, "source": "grade", "objections": []})
+        c["booked"] = bool(c["booked"]) or bool(gdoc.get("booked"))
+        c["source"] = "grade" if c["source"] == "transcript" else c["source"]
         have = {_norm_label(l) for l, _ in c["objections"]}
         c["objections"] += [(o.get("label"), o.get("quote")) for o in gdoc.get("objections") or []
                             if isinstance(o, dict) and _norm_label(o.get("label")) not in have]
     if not calls:
         return {"window": _label(start, end), "patterns": [],
-                "note": "No call in this window has been analysed or graded yet, so there are no objections to "
-                        "group. get_call_transcripts shows what is transcribed (free); grade_calls or "
-                        "analyze_call_recordings extracts objections (both cost credits and need the owner's yes)."}
+                "note": "No call in this window has a transcript, an analysis or a grade, so there are no objections "
+                        "to group. grade_calls or analyze_call_recordings transcribe calls (both cost credits and "
+                        "need the owner's yes)."}
     patterns: dict = {}
     for cid, c in calls.items():
         for label, quote in c["objections"]:
             key = _norm_label(label)
-            p = patterns.setdefault(key, {"objection": key, "calls": 0, "booked": 0, "quotes": [], "ids": set()})
+            p = patterns.setdefault(key, {"objection": key, "calls": 0, "booked": 0, "outcome_known": 0,
+                                          "quotes": [], "ids": set()})
             if cid in p["ids"]:
                 continue
             p["ids"].add(cid)
             p["calls"] += 1
-            p["booked"] += 1 if c["booked"] else 0
-            if quote and len(p["quotes"]) < 3:
+            if c["booked"] is not None:
+                p["outcome_known"] += 1
+                p["booked"] += 1 if c["booked"] else 0
+            if quote and len(p["quotes"]) < 3 and quote[:160] not in p["quotes"]:
                 p["quotes"].append(quote[:160])
     with_objection = sum(1 for c in calls.values() if c["objections"])
     rows = sorted(patterns.values(), key=lambda p: -p["calls"])
     for p in rows:
         p.pop("ids")
-        p["booking_rate_pct"] = _pct(p["booked"], p["calls"])
+        p["booking_rate_pct"] = _pct(p["booked"], p["outcome_known"])
         p["share_of_calls_pct"] = _pct(p["calls"], len(calls))
-    booked_all = sum(1 for c in calls.values() if c["booked"])
-    return {"window": _label(start, end), "calls_read": len(calls), "calls_with_objection": with_objection,
-            "booking_rate_all_pct": _pct(booked_all, len(calls)), "patterns": rows[:12],
-            "cost": "none: stored analyses and grades",
-            "note": "Only calls already analysed or graded are counted: a sample, not every call. Say how many."}
+    known = [c for c in calls.values() if c["booked"] is not None]
+    sources = {k: sum(1 for c in calls.values() if c["source"] == k) for k in ("analysis", "grade", "transcript")}
+    return {"window": _label(start, end), "calls_read": len(calls), "calls_by_source": sources,
+            "calls_with_objection": with_objection,
+            "booking_rate_all_pct": _pct(sum(1 for c in known if c["booked"]), len(known)), "patterns": rows[:12],
+            "cost": "none: stored analyses, grades and transcripts",
+            "note": ("A sample, not every call: calls analysed or graded, plus every other transcribed call "
+                     "(objections said in so many words). Quotes are the call's own words, checked against its "
+                     "transcript. booking_rate_pct is over the calls whose outcome is known (outcome_known); a "
+                     "transcript alone has no outcome. Say how many calls this read.")}
 
 
 # ── S16 / S13: grading ────────────────────────────────────────────────────────
