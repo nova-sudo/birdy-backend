@@ -262,19 +262,23 @@ async def uncancel_membership(membership_id: str):
         raise _whop_http_error(e, f"reactivate membership {membership_id}") from e
 
 
-def _membership_ids(sub: dict) -> list[str]:
+def _membership_ids(sub: dict, *, include_ending_extra: bool = True) -> list[str]:
     """Every Whop membership backing one Birdy account, base plan first.
 
     The extra-client-slot add-on is its own membership. Anything that ends a
     subscription has to end both, or the add-on keeps billing against a plan
     that no longer exists.
+
+    include_ending_extra=False leaves out an add-on already set to end because
+    the base plan left Scale (extra_cancel_requested): the customer's own
+    cancel need not ask Whop twice, and a reactivate must not revive slots
+    their plan cannot use. Account deletion keeps it, to end it at once.
     """
-    return [
-        mid for mid in (
-            (sub or {}).get("whop_membership_id"),
-            (sub or {}).get("whop_extra_membership_id"),
-        ) if mid
-    ]
+    sub = sub or {}
+    extra = sub.get("whop_extra_membership_id")
+    if extra and not include_ending_extra and sub.get("extra_cancel_requested") == extra:
+        extra = None
+    return [mid for mid in (sub.get("whop_membership_id"), extra) if mid]
 
 
 def _secret_fingerprint() -> str:
@@ -585,7 +589,7 @@ async def cancel_subscription(current_user: str = Depends(get_current_user)):
                 "current_period_end": sub.get("current_period_end"),
             }
 
-        membership_ids = _membership_ids(sub)
+        membership_ids = _membership_ids(sub, include_ending_extra=False)
         if not membership_ids:
             raise HTTPException(
                 status_code=409,
@@ -621,7 +625,7 @@ async def reactivate_subscription(current_user: str = Depends(get_current_user))
                 status_code=400, detail="You don't have a scheduled cancellation to undo."
             )
 
-        membership_ids = _membership_ids(sub)
+        membership_ids = _membership_ids(sub, include_ending_extra=False)
         if not membership_ids:
             raise HTTPException(
                 status_code=409,
@@ -780,7 +784,11 @@ async def _handle_membership(data: dict, mongo_client):
         return
 
     existing = await _get_sub(user_id, mongo_client) or {}
-    extra_paid = existing.get("extra_clients_paid", 0) if meta["id"] in EXTRA_CLIENTS_ALLOWED_PLANS else 0
+    # Kept on every plan: the add-on is its own Whop membership and keeps billing until it
+    # is cancelled, so its link and slot count must survive a move off Scale. Only Scale
+    # counts the slots (billing_status, billing_middleware.check_client_limit).
+    extra_paid = existing.get("extra_clients_paid", 0)
+    extra_membership_id = existing.get("whop_extra_membership_id")
 
     sub_doc = {
         "whop_membership_id":   membership_id,
@@ -796,12 +804,42 @@ async def _handle_membership(data: dict, mongo_client):
         "manage_url":           data.get("manage_url"),
         "updated_at":           datetime.now(timezone.utc),
     }
-    # Preserve the extra-slot add-on membership link across base-plan rewrites.
-    if meta["id"] in EXTRA_CLIENTS_ALLOWED_PLANS and existing.get("whop_extra_membership_id"):
-        sub_doc["whop_extra_membership_id"] = existing["whop_extra_membership_id"]
+    # Preserve the extra-slot add-on membership link across every base-plan rewrite. Dropping it
+    # on a move off Scale left the add-on billing with no way for cancel, reactivate or account
+    # deletion (all of which read _membership_ids) to reach it.
+    if extra_membership_id:
+        sub_doc["whop_extra_membership_id"] = extra_membership_id
+        if existing.get("extra_cancel_requested") == extra_membership_id:
+            sub_doc["extra_cancel_requested"] = extra_membership_id
 
     await _save_sub(user_id, sub_doc, mongo_client)
     logger.info(f"✅ Whop membership {membership_id} → {user_id} ({meta['name']}, {status}, extra={extra_paid})")
+
+    if (extra_membership_id and meta["id"] not in EXTRA_CLIENTS_ALLOWED_PLANS
+            and sub_doc.get("extra_cancel_requested") != extra_membership_id):
+        await _end_extra_slots_off_scale(user_id, extra_membership_id, mongo_client)
+
+
+async def _end_extra_slots_off_scale(user_id: str, extra_membership_id: str, mongo_client):
+    """Stop the extra-slot add-on once the base plan is no longer Scale: only Scale can
+    use the slots, so it would bill for nothing.
+
+    At period end, like a customer's own cancel: the current period is already paid.
+    Asked once per add-on (extra_cancel_requested), so Whop's redeliveries don't repeat
+    the call. A refusal (say, a key without membership:cancel) is logged and the link
+    kept, so the Settings cancel button or account deletion can still end it, and the
+    next membership event tries again."""
+    try:
+        await cancel_membership(extra_membership_id, immediate=False)
+    except Exception as e:
+        logger.error(f"Could not cancel extra-slot membership {extra_membership_id} for {user_id} "
+                     f"after leaving Scale: {getattr(e, 'detail', e)}")
+        return
+    await _db(mongo_client)["users"].update_one(
+        {"user_id": user_id, "subscription.whop_extra_membership_id": extra_membership_id},
+        {"$set": {"subscription.extra_cancel_requested": extra_membership_id}},
+    )
+    logger.info(f"Extra-slot membership {extra_membership_id} for {user_id} set to end: base plan left Scale")
 
 
 async def _handle_extra_slots(user_id: str, membership_id: str, data: dict, status: str, mongo_client):
