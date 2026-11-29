@@ -487,7 +487,9 @@ async def test_an_ask_to_a_locked_agent_is_refused_in_plain_words(mock_db):
     ctx = {"db": mock_db, "user_id": U, "locked": await s.locked_agents(mock_db, U)}
     out = await delegation.handle("ask_sales_coach", {"question": "calls?", "client": "agency"}, frame, ctx)
     assert '"agent_locked"' in out and "Sales Coach isn't set up yet" in out and turn.asks == 0
-    assert delegation.tool_schemas(frame, [], locked=ctx["locked"]) == [delegation._RECALL_SCHEMA]
+    from ai.team import recent_changes
+    assert delegation.tool_schemas(frame, [], locked=ctx["locked"]) == [delegation._RECALL_SCHEMA,
+                                                                        recent_changes.SCHEMA]
 
 
 async def test_sub_agents_are_hidden_while_locked(mock_db):
