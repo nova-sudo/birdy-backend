@@ -389,7 +389,9 @@ async def _gradeable_calls(db):
     return await _calls(db, [
         {"transcript": TRANSCRIPT, "duration": 300, "agent": "Tabby"},
         {"transcript": TRANSCRIPT, "duration": 64, "agent": "Tabby"},                  # the 64s "can't talk" call
-        {"transcript": TRANSCRIPT, "duration": 200, "agent": "El", "analysis": {"outcome": "voicemail"}},
+        {"transcript": "Hi, you've reached Jo, please leave a message after the tone. Hi Jo, it's El from Aura, "
+                       "call us back about your voucher.", "duration": 200, "agent": "El",
+         "analysis": {"outcome": "voicemail"}},
         {"transcript": "Lead: can't talk", "duration": 150, "agent": "El"},
     ])
 
@@ -434,11 +436,11 @@ async def test_grading_scores_with_quotes_and_is_stored(mock_db, monkeypatch):
     grades = await ct.get_call_grades(mock_db, U, group_id=G1)
     assert grades["graded"] == 1 and grades["lowest_calls"][0]["evidence"]["opening"].startswith("Hi Sarah")
     patterns = await ct.get_objection_patterns(mock_db, U, group_id=G1)
-    # The graded call booked; the other transcribed calls raise the same objection in their own words (QA2 C6):
-    # one analysed (not booked), one only transcribed (outcome unknown, so not in the booking rate).
+    # The graded call booked; the 64s call only transcribed raises the same objection in its own words (QA2 C6)
+    # and has no outcome, so it is not in the booking rate.
     price = patterns["patterns"][0]
-    assert price["objection"] == "price" and price["calls"] == 3 and price["outcome_known"] == 2
-    assert price["booking_rate_pct"] == 50.0 and any("too expensive for me" in q for q in price["quotes"])
+    assert price["objection"] == "price" and price["calls"] == 2 and price["outcome_known"] == 1
+    assert price["booking_rate_pct"] == 100.0 and any("too expensive for me" in q for q in price["quotes"])
 
 
 async def test_the_rubric_is_the_owners(mock_db):

@@ -641,36 +641,82 @@ async def get_objection_patterns(db, user_id, group_id=None, preset="last_30d", 
 
 # ── S16 / S13: grading ────────────────────────────────────────────────────────
 
-async def _gradeable(db, user_id, group_id, agent_name, start, end, limit) -> tuple[dict, list, dict, int]:
+async def _gradeable(db, user_id, group_id, agent_name, start, end, limit) -> tuple[dict, list, list, dict, dict]:
+    """(group, eligible, needs_transcript, skipped, counts) for a client's calls of MIN_GRADE_SECONDS or more in
+    the window. eligible: transcribed calls that can be graded now; needs_transcript: recorded calls not
+    transcribed yet, which grading can transcribe first (QA round 2, C7: no call had ever been transcribed, so
+    grading always found nothing, even for Pamela at Aura's 2-minute calls)."""
     from services import call_analysis_service as cas
-    from services.call_grading import skip_reason
+    from services.call_grading import MIN_GRADE_SECONDS, skip_reason
     group = await cas._resolve_group(db, user_id, group_id)
     s_dt = datetime.combine(start, datetime.min.time()) if start else None
     e_dt = datetime.combine(end + timedelta(days=1), datetime.min.time()) if end else None
-    match = cas._build_match(user_id, group["ghl_location_id"], start_dt=s_dt, end_dt=e_dt, agent_name=agent_name,
-                             min_duration_seconds=0)
-    match["transcript"] = {"$exists": True, "$nin": [None, ""]}
-    docs = await db["call_logs"].find(match, {"started_at": 1, "direction": 1, "duration_seconds": 1, "transcript": 1,
-                                             "batch_analysis.outcome": 1, "raw_payload.caller_name": 1,
-                                             "raw_payload.lead_name": 1}).sort("started_at", -1).to_list(500)
-    eligible, skipped = [], {}
+    base = cas._build_match(user_id, group["ghl_location_id"], start_dt=s_dt, end_dt=e_dt, agent_name=agent_name,
+                            min_duration_seconds=0)
+    coll = db["call_logs"]
+    long_q = {**base, "duration_seconds": {"$gte": MIN_GRADE_SECONDS}}
+    docs = await coll.find(long_q, {"started_at": 1, "direction": 1, "duration_seconds": 1, "transcript": 1,
+                                    "recording_url": 1, "batch_analysis.outcome": 1, "raw_payload.caller_name": 1,
+                                    "raw_payload.lead_name": 1}).sort("started_at", -1).to_list(500)
+    eligible, needs, skipped = [], [], {}
     for d in docs:
-        why = skip_reason(d)
+        has_text = isinstance(d.get("transcript"), str) and d["transcript"].strip()
+        if not has_text and d.get("recording_url"):
+            why = skip_reason({**d, "transcript": None})
+            if why in (None, "not transcribed yet"):
+                needs.append(d)
+                continue
+        elif not has_text:
+            why = "no recording to transcribe"
+        else:
+            why = skip_reason(d)
         if why:
             skipped[why] = skipped.get(why, 0) + 1
         else:
             eligible.append(d)
-    not_transcribed = await db["call_logs"].count_documents({
-        **{k: v for k, v in match.items() if k != "transcript"},
-        "recording_url": {"$exists": True, "$nin": [None, ""]}, "transcript": {"$in": [None, ""]},
-        "duration_seconds": {"$gte": 120}})
-    return group, eligible, skipped, not_transcribed
+    in_window = await coll.count_documents(base)
+    if in_window > len(docs):
+        skipped = {f"shorter than {MIN_GRADE_SECONDS // 60} minutes": in_window - len(docs), **skipped}
+    counts = {"calls_in_window": in_window, f"calls_{MIN_GRADE_SECONDS // 60}min_plus": len(docs),
+              "with_recording": sum(1 for d in docs if d.get("recording_url")),
+              "transcribed": sum(1 for d in docs if isinstance(d.get("transcript"), str) and d["transcript"].strip())}
+    return group, eligible, needs, skipped, counts
+
+
+async def _transcribe_for_grading(db, user_id, docs, session_id=None) -> tuple[list, float]:
+    """Transcribe recorded calls before grading (Whisper, Birdy's key, metered as call analysis). Returns the
+    docs that now have a transcript and the audio seconds paid for."""
+    import httpx
+    from openai import AsyncOpenAI
+    from services import call_analysis_service as cas
+    if not docs:
+        return [], 0.0
+    if not cas.OPENAI_API_KEY:
+        raise ValueError("OPENAI_API_KEY is not configured — transcription needs it.")
+    client = AsyncOpenAI(api_key=cas.OPENAI_API_KEY)
+    out, seconds = [], 0.0
+    async with httpx.AsyncClient(timeout=cas.DOWNLOAD_TIMEOUT_SECONDS) as http:
+        for d in docs:
+            t = await cas._transcribe_one(client, http, db["call_logs"], d)
+            seconds += t.get("audio_seconds") or 0.0
+            if t.get("transcript"):
+                out.append({**d, "transcript": t["transcript"]})
+    if seconds > 0:
+        try:
+            from credits import record_audio_usage
+            await record_audio_usage(db, user_id, audio_seconds=seconds, model=cas.WHISPER_MODEL,
+                                     feature="call_grading", session_id=session_id)
+        except Exception:
+            logger.debug("grading transcription metering skipped", exc_info=True)
+    return out, seconds
 
 
 async def grade_calls(db, user_id, group_id, agent_name=None, preset="last_30d", start_date=None, end_date=None,
                       limit=10, confirmed=False, session_id=None, **_):
-    """Grade a client's already-transcribed calls against the agency rubric. Without confirmed=true (or without
-    the owner's choice of a number in their latest message) it only says what it would grade and what it costs."""
+    """Grade a client's calls of 2 minutes or more against the agency rubric, transcribing recorded ones first
+    when they have no transcript yet (within the credit estimate the owner approves). Without confirmed=true (or
+    without the owner's choice of a number in their latest message) it only says what it would grade and what it
+    costs."""
     from services import call_grading as cg
     from ai.team import user_turn
     try:
@@ -679,8 +725,8 @@ async def grade_calls(db, user_id, group_id, agent_name=None, preset="last_30d",
     except (DateArgError, TypeError, ValueError) as e:
         return {"error": str(e)}
     try:
-        group, eligible, skipped, not_transcribed = await _gradeable(db, user_id, group_id, agent_name, start, end,
-                                                                     limit)
+        group, eligible, needs, skipped, counts = await _gradeable(db, user_id, group_id, agent_name, start, end,
+                                                                   limit)
     except ValueError as e:
         return {"error": str(e)}
     rubric = await cg.get_rubric(db, user_id)
@@ -688,56 +734,100 @@ async def grade_calls(db, user_id, group_id, agent_name=None, preset="last_30d",
     for d in eligible:
         if await db[cg.GRADES].find_one({"_id": cg.grade_id(user_id, d["_id"], rubric["version"])}, {"_id": 1}):
             already.add(d["_id"])
-    to_pay = [d for d in eligible if d["_id"] not in already]
+    try:
+        from credits import get_credits_settings
+        markup = float((await get_credits_settings(db)).get("markup") or 1.0)
+    except Exception:
+        markup = 1.0
+
+    def cost_of(batch):
+        new = [d for d in batch if d["_id"] not in already]
+        audio = sum(d.get("duration_seconds") or 0 for d in new if not d.get("transcript"))
+        return cg.estimate_credits(len(new), audio, markup)
+
     scope = {"client": group.get("name"), "window": _label(start, end), "rep": agent_name,
-             "eligible_calls": len(eligible), "already_graded": len(already), "skipped": skipped,
-             "recorded_not_transcribed_2min_plus": not_transcribed,
+             "eligible_calls": len(eligible), "already_graded": len(already),
+             "need_transcribing_first": len(needs), "skipped": skipped, "counts": counts,
              "rubric": [c["label"] for c in rubric["criteria"]],
              "rubric_is_default": rubric["is_default"]}
-    if not eligible:
+    if not eligible and not needs:
+        why = ", ".join(f"{n} {k}" for k, n in skipped.items()) or "none"
         return {**scope, "error": "nothing_to_grade",
-                "note": "No transcribed call of 2 minutes or more that reached the lead is in this scope. "
-                        "Calls under 2 minutes and calls that did not reach the lead are never graded."}
-    batch = sorted(eligible, key=lambda d: d["_id"] in already, reverse=True)[:limit] if already else eligible[:limit]
-    cost = cg.estimate_credits(sum(1 for d in batch if d["_id"] not in already))
+                "note": (f"Nothing to grade: {counts['calls_in_window']} calls in this scope, "
+                         f"{counts['calls_2min_plus']} of 2 minutes or more, none gradeable ({why}), and none of "
+                         "them has a recording left to transcribe. Calls under 2 "
+                         "minutes and calls that did not reach the lead are never graded. Say these counts.")}
+    ordered = sorted(eligible, key=lambda d: d["_id"] in already, reverse=True) + needs
+    batch = ordered[:limit]
+    cost = cost_of(batch)
     budget = user_turn.budget_left()
     if budget is not None:
         # A sub-agent whose per-run credit budget the owner approved on its card (sub_agents/core.credit_budget).
         if cost > budget:
-            n = int(budget // cg.GRADE_CREDITS_PER_CALL) + len(already & {d["_id"] for d in batch})
-            if n < 1:
+            fit = []
+            for d in batch:
+                if cost_of(fit + [d]) > budget:
+                    break
+                fit.append(d)
+            if not fit:
                 return {**scope, "error": "over_budget", "estimated_credits": cost,
                         "note": f"Grading costs about {cost} credits; this run has {budget} left. Say what "
                                 "could not be graded."}
-            batch = batch[:n]
-            cost = cg.estimate_credits(sum(1 for d in batch if d["_id"] not in already))
+            batch = fit
+            cost = cost_of(batch)
         user_turn.spend_budget(cost)
         trigger = "sub_agent_budget"
         user_turn.log_trigger("grade_calls", user_id, trigger, len(batch), accepted=True)
     else:
         if confirmed is not True:
+            to_transcribe = sum(1 for d in batch if not d.get("transcript"))
             return {**scope, "error": "confirmation_required", "calls_to_grade": len(batch),
-                    "estimated_credits": cost,
-                    "message": ("Nothing ran. Tell the owner what would be graded, that it costs about "
-                                f"{cost} credits (already graded calls are free), and ask how many calls with a "
-                                ":::ui form (id \"call_count\", \"confirm\": true). Call again with confirmed=true "
-                                "only after their answer.")}
+                    "calls_to_transcribe_first": to_transcribe, "estimated_credits": cost,
+                    "message": ("Nothing ran. Tell the owner what would be graded"
+                                + (f" ({to_transcribe} of them transcribed first)" if to_transcribe else "")
+                                + f", that it costs about {cost} credits (already graded calls are free), and ask "
+                                "how many calls with a :::ui form (id \"call_count\", \"confirm\": true). Call "
+                                "again with confirmed=true only after their answer.")}
         count, trigger = user_turn.chosen_call_count(cg.MAX_GRADE_CALLS, kinds=("grade_calls",))
         user_turn.log_trigger("grade_calls", user_id, trigger, count, accepted=count is not None)
         if count is None:
             return user_turn.refusal("grade_calls", trigger, f"grading costs about {cost} credits")
         batch = batch[:count]
-    res = await cg.grade_calls(db, user_id, batch, group=group, session_id=session_id)
+    transcribed_now = 0
+    untranscribed = [d for d in batch if not d.get("transcript")]
+    if untranscribed:
+        try:
+            done, _secs = await _transcribe_for_grading(db, user_id, untranscribed, session_id=session_id)
+        except ValueError as e:
+            return {**scope, "error": str(e)}
+        transcribed_now = len(done)
+        by_id = {d["_id"]: d for d in done}
+        rest = []
+        for d in batch:
+            d = by_id.get(d["_id"], d)
+            if not d.get("transcript"):
+                skipped["could not be transcribed"] = skipped.get("could not be transcribed", 0) + 1
+                continue
+            why = cg.skip_reason(d)
+            if why:
+                skipped[why] = skipped.get(why, 0) + 1
+                continue
+            rest.append(d)
+        batch = rest
+    res = await cg.grade_calls(db, user_id, batch, group=group, session_id=session_id) if batch else {
+        "rows": [], "graded_now": 0}
     rows = res["rows"]
     summary = cg.summarize(rows, rubric["criteria"])
     calls = [{"call_id": r.get("call_id"), "rep": r.get("rep"), "lead": r.get("lead_name"),
               "duration_seconds": r.get("duration_seconds"), "overall": r.get("overall"), "booked": r.get("booked"),
               "scores": {k: v for k, v in (r.get("scores") or {}).items()}, "coaching": r.get("coaching"),
               **({"error": r["error"]} if r.get("error") else {})} for r in rows]
-    return {**scope, "graded": len(rows), "graded_now": res["graded_now"],
-            "estimated_credits": cost, "confirmed_by": trigger, "calls": calls, **summary,
+    return {**scope, "skipped": skipped, "graded": len(rows), "graded_now": res["graded_now"],
+            "transcribed_now": transcribed_now, "estimated_credits": cost, "confirmed_by": trigger, "calls": calls,
+            **summary,
             "note": ("Each score cites the call's own words (quote); a score with no quote found in the transcript "
-                     "is null ('no evidence'). Grades are kept: get_call_grades reads them back for free.")}
+                     "is null ('no evidence'). Calls transcribed first and then found not to have reached the lead "
+                     "are in skipped. Grades and transcripts are kept: get_call_grades reads them back for free.")}
 
 
 async def get_call_grades(db, user_id, group_id=None, agent_name=None, preset="last_30d", start_date=None,

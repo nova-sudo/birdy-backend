@@ -271,3 +271,88 @@ async def test_objection_patterns_read_transcripts_and_quote_them(mock_db):
     assert p["price"]["booking_rate_pct"] is None and p["price"]["outcome_known"] == 0   # a transcript has no outcome
     assert "words nobody said" not in str(out)
     assert any("no longer interested" in q for r in out["patterns"] for q in r["quotes"])
+
+
+# ── C7: grading transcribes long recorded calls first, within the estimate ────
+
+LONG_CALL = ("Hi Sarah, it's Pamela from Aura, is now a good time? Yes. What made you enquire about the treatment? "
+             "My wedding is in May and I want to feel good. Honestly it's a bit expensive for me. We have a payment "
+             "plan, so it's spread out. Shall we book you in Thursday at 3pm? Yes please, Thursday works. "
+             "Lovely, you're booked in. ") * 2
+
+
+class _FakeGrader:
+    def __init__(self):
+        self.calls = 0
+        self.chat = self
+        self.completions = self
+
+    async def create(self, **kw):
+        import json
+        from types import SimpleNamespace
+        self.calls += 1
+        body = {"scores": {"booking_attempt": {"score": 9, "quote": "Shall we book you in Thursday at 3pm?"}},
+                "booked": True, "objections": [], "coaching": "Ask for the date earlier."}
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(body)))],
+                               usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5))
+
+
+async def test_grading_transcribes_recorded_calls_on_demand(mock_db, monkeypatch):
+    from ai.tools import coach_tools as ct
+    from services import call_analysis_service as cas
+    from services import call_grading as cg
+    await mock_db["client_groups"].insert_one({"user_id": U, "id": "a", "name": "Aura", "ghl_location_id": "la",
+                                               "call_log_provider": "hotprospector"})
+    at = datetime.utcnow() - timedelta(days=3)
+    await mock_db["call_logs"].insert_many([
+        {"user_id": U, "location_id": "la", "started_at": at, "duration_seconds": 180,
+         "recording_url": "https://rec/1.mp3", "raw_payload": {"caller_name": "Pamela Gwala"}},
+        {"user_id": U, "location_id": "la", "started_at": at, "duration_seconds": 40,
+         "recording_url": "https://rec/2.mp3", "raw_payload": {"caller_name": "Pamela Gwala"}},
+    ])
+    transcribed, audio = [], []
+
+    async def fake_transcribe(client, http, coll, doc):             # no Whisper call, no money
+        transcribed.append(doc["_id"])
+        await coll.update_one({"_id": doc["_id"]}, {"$set": {"transcript": LONG_CALL}})
+        return {"transcript": LONG_CALL, "audio_seconds": 180.0, "transcribed_now": True}
+
+    async def fake_audio(db, user_id, **kw):
+        audio.append(kw)
+    grader = _FakeGrader()
+    monkeypatch.setattr(cas, "_transcribe_one", fake_transcribe)
+    monkeypatch.setattr(cas, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(cg, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr("openai.AsyncOpenAI", lambda **kw: grader)
+    monkeypatch.setattr("credits.record_audio_usage", fake_audio)
+
+    async def no_usage(*a, **kw):
+        return None
+    monkeypatch.setattr("credits.record_usage", no_usage)
+
+    preview = await ct.grade_calls(mock_db, U, "a", agent_name="Pamela")
+    assert preview["error"] == "confirmation_required" and preview["need_transcribing_first"] == 1
+    assert preview["calls_to_transcribe_first"] == 1 and preview["estimated_credits"] > cg.GRADE_CREDITS_PER_CALL
+    assert preview["skipped"] == {"shorter than 2 minutes": 1} and not transcribed
+
+    user_turn.set_message('[UI_RESPONSE] {"call_count": "5"}')
+    out = await ct.grade_calls(mock_db, U, "a", agent_name="Pamela", confirmed=True)
+    assert out["transcribed_now"] == 1 and out["graded_now"] == 1 and len(transcribed) == 1
+    assert out["calls"][0]["scores"]["booking_attempt"]["score"] == 9
+    assert audio and audio[0]["feature"] == "call_grading"
+    # the transcript is kept: the next run grades nothing new and transcribes nothing
+    again = await ct.grade_calls(mock_db, U, "a", agent_name="Pamela", confirmed=True)
+    assert again["graded_now"] == 0 and again["transcribed_now"] == 0 and len(transcribed) == 1
+
+
+async def test_nothing_to_grade_says_why_with_counts(mock_db):
+    from ai.tools import coach_tools as ct
+    await mock_db["client_groups"].insert_one({"user_id": U, "id": "a", "name": "Aura", "ghl_location_id": "la"})
+    at = datetime.utcnow() - timedelta(days=3)
+    await mock_db["call_logs"].insert_many(
+        [{"user_id": U, "location_id": "la", "started_at": at, "duration_seconds": 30} for _ in range(4)]
+        + [{"user_id": U, "location_id": "la", "started_at": at, "duration_seconds": 200}])     # no recording
+    out = await ct.grade_calls(mock_db, U, "a")
+    assert out["error"] == "nothing_to_grade" and out["counts"]["calls_in_window"] == 5
+    assert out["skipped"] == {"shorter than 2 minutes": 4, "no recording to transcribe": 1}
+    assert "5 calls in this scope" in out["note"] and "no recording" in out["note"]

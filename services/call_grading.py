@@ -106,12 +106,18 @@ async def set_rubric(db, user_id: str, criteria) -> dict:
 # ── which calls can be graded ─────────────────────────────────────────────────
 
 def skip_reason(doc: dict) -> str | None:
-    """Why a call is not graded, or None when it can be."""
+    """Why a call is not graded, or None when it can be. Whether it reached the lead is checked against the
+    transcript (call_analysis_service.classify_outcome), not taken from an earlier summary's word alone."""
+    from services.call_analysis_service import classify_outcome
     if (doc.get("duration_seconds") or 0) < MIN_GRADE_SECONDS:
         return f"shorter than {MIN_GRADE_SECONDS // 60} minutes"
-    if ((doc.get("batch_analysis") or {}).get("outcome")) in NOT_REACHED:
-        return "did not reach the lead (" + doc["batch_analysis"]["outcome"].replace("_", " ") + ")"
     text = doc.get("transcript")
+    outcome = ((doc.get("batch_analysis") or {}).get("outcome"))
+    if outcome or isinstance(text, str):
+        outcome = classify_outcome(outcome, text if isinstance(text, str) and text.strip() else None,
+                                   doc.get("duration_seconds"))
+    if outcome in NOT_REACHED:
+        return "did not reach the lead (" + outcome.replace("_", " ") + ")"
     if not isinstance(text, str) or not text.strip():
         return "not transcribed yet"
     if len(text.strip()) < MIN_TRANSCRIPT_CHARS:
@@ -119,8 +125,11 @@ def skip_reason(doc: dict) -> str | None:
     return None
 
 
-def estimate_credits(n_calls: int) -> float:
-    return round(n_calls * GRADE_CREDITS_PER_CALL, 2)
+def estimate_credits(n_calls: int, transcribe_seconds: float = 0.0, markup: float = 1.0) -> float:
+    """Grading n calls, plus transcribing `transcribe_seconds` of audio first (Whisper, per minute, x markup)."""
+    from credits import WHISPER_CENTS_PER_MINUTE
+    whisper = (max(0.0, transcribe_seconds) / 60.0) * WHISPER_CENTS_PER_MINUTE * markup
+    return round(n_calls * GRADE_CREDITS_PER_CALL + whisper, 2)
 
 
 # ── one grade ─────────────────────────────────────────────────────────────────
