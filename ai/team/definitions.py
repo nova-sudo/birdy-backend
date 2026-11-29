@@ -553,6 +553,15 @@ the whole agency, say in one line that this chat is about {name} only and that t
 clients) can answer it. It is not a data problem: never call it one.
 """
 
+# A delegated or sub-agent run about one client (QA2 A9): its answer goes back to another agent, often into an
+# all-clients chat, so it never sends anyone to "the agency chat".
+_SCOPE_CLIENT_ASKED = """
+## Client scope
+This ask is about one client only: "{name}" (group ID: {gid}). Every tool call is pinned to it by the server.
+If the question needs data you have no tool for (spend for a sales agent, calls for an ads agent), say in one
+line which figure you could not read, so the agent that asked can read it; never send anyone to another chat.
+"""
+
 _SCOPE_AGENCY = """
 ## Client scope
 This conversation covers the whole agency, and stays so when you look at one client: it becomes a
@@ -645,7 +654,8 @@ async def instruction_parts(agent: str, db, user_id: str, *, client_group_id: st
         parts.append(("setup", await _sales_setup(db, user_id)))
     parts.append(("context cards", await context_block(db, user_id, client_group_id)))
     if client_group_id:
-        parts.append(("client scope", _SCOPE_CLIENT.format(name=client_name or client_group_id, gid=client_group_id)))
+        scope = _SCOPE_CLIENT_ASKED if nested else _SCOPE_CLIENT
+        parts.append(("client scope", scope.format(name=client_name or client_group_id, gid=client_group_id)))
     else:
         parts.append(("client scope", _SCOPE_AGENCY))
     if nested:
@@ -676,7 +686,7 @@ def sub_agent_instructions(sub, parent_name: str, *, client_group_id: str | None
     parts.append(_data_block("Your lessons (your own memory)", "lessons", list(lessons or [])))
     parts.append(context or "")
     if client_group_id:
-        parts.append(_SCOPE_CLIENT.format(name=client_name or client_group_id, gid=client_group_id))
+        parts.append(_SCOPE_CLIENT_ASKED.format(name=client_name or client_group_id, gid=client_group_id))
     parts.append(_SHARED_RULES)
     parts.append(_DELEGATED.format(asked_by=parent_name))
     return "".join(parts)

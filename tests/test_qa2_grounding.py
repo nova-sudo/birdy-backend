@@ -178,3 +178,43 @@ def test_one_minimum_data_rule_for_ads():
     assert ad_signal({"spend": 3, "leads": 0, "cpl": None, "impressions": 884}, 5, None, 7) == "too_early"
     assert ad_signal({"spend": 40, "leads": 0, "cpl": None, "impressions": 1500}, 5, None, 7) == "kill_candidate"
     assert ad_signal({"spend": 40, "leads": 0, "cpl": None, "impressions": 1500}, 5, None, 2) == "too_early"
+
+
+# ── A13 / A9: bookings for a client with no dialler, with ad names ───────────
+
+async def test_bookings_read_a_client_without_a_call_centre_and_name_the_ads(mock_db):
+    from datetime import date, timedelta
+    from ai.tools import coach_tools as ct
+    from ai.team.setup import TEAM_AGENTS
+    from tests.test_sales_coach_qa import G3, U, _groups
+    await _groups(mock_db)
+    await mock_db[TEAM_AGENTS].insert_one({"_id": f"sales_coach:{U}", "user_id": U, "key": "sales_coach", "settings": {
+        "outcomes": {"booked": {"kind": "tag", "value": "booked call"}}}})
+    day = (date.today() - timedelta(days=2)).isoformat() + "T10:00:00Z"
+    await mock_db["ghl_contacts"].insert_one({"user_id": U, "client_group_id": G3, "match_keys": ["p:9"], "contact_data": {
+        "id": "c9", "dateAdded": day, "tags": ["booked call"],
+        "attributionSource": {"adId": "526", "campaign": "777"}}})
+    await mock_db["meta_ad_state"].insert_one({"user_id": U, "ad_id": "526", "name": "BS - Evergreen", "campaign_id": "777"})
+    await mock_db["client_groups"].update_one({"id": G3}, {"$set": {"facebook_cache.presets.last_30d.campaigns": [
+        {"id": "777", "name": "SOUP - Body Sculpting"}]}})
+    out = await ct.get_bookings_by_rep_and_ad(mock_db, U, group_ids=[G3], preset="last_7d")
+    assert "error" not in out and out["totals"]["booked"] == 1
+    [ad] = out["by_ad"]
+    assert ad["ad_name"] == "BS - Evergreen" and ad["campaign"] == "SOUP - Body Sculpting" and ad["campaign_id"] == "777"
+    assert out["no_call_centre"] == ["No Dialler"]
+
+
+# ── A9: a refused ask ends the tool rounds, it doesn't burn more ─────────────
+
+async def test_a_refused_ask_makes_the_next_call_answer(mock_db):
+    from tests.test_agent_team import TeamProvider, call, chat, say
+    from ai.tools.registry import ToolRegistry
+    p = TeamProvider({
+        "birdy": [call("ask_media_buyer", question="q1", client="agency"),
+                  call("ask_media_buyer", question="q2", client="agency"), say("Marketing Guru: first answer.")],
+        "media_buyer": [say("First answer.")],
+    })
+    out = await chat(p, ToolRegistry(), mock_db, agent="birdy")
+    birdy_calls = [tools for role, tools, _ in p.calls if role == "birdy"]
+    assert len(birdy_calls) == 3 and birdy_calls[-1] == []          # no tools offered after the refusal
+    assert out["reply"] == "Marketing Guru: first answer."

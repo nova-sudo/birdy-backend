@@ -92,7 +92,10 @@ QUESTION_MAX_CHARS = 1500
 
 def _ask_schema(name: str, who: str, what: str, extra_props: dict | None = None, extra_req=()) -> dict:
     props = {
-        "question": {"type": "string", "description": "One clear question, with the period and what you need back."},
+        "question": {"type": "string", "description": (
+            "One clear question, with the period and what you need back. If your own reads showed the owner's "
+            "premise is wrong (nothing fell), ask about what really happened, with your figures, never \"explain the "
+            "drop\".")},
         "start_date": {"type": "string", "description": (
             "First day of the window the question is about, YYYY-MM-DD, from the date line (\"last week\" is the "
             "previous Monday to Sunday). Leave out only when the ask has no window (a setting, a sub-agent).")},
@@ -464,6 +467,17 @@ async def _use_helper(args: dict, frame: rt.Frame, ctx: dict) -> str:
 # says what it holds, next to the answer the model reads.
 ASK_GROUNDING = ("Quote only the figures and % changes in this answer, as written. It has no Act/Watch/Fine "
                  "counts: leave the bucket line out unless a tool in this reply returned `bucket_line`.")
+# QA2 A9: Sales Coach came back with "cost per booked: unable to retrieve spend" and Marketing Guru passed that on,
+# though spend per ad is its own read. What the answer lacks in the asker's own area, the asker reads itself.
+OWN_AREA_GAPS = {
+    defs.MEDIA_BUYER: ("If this answer lacks ad figures (spend, CPL, cost per booked or per close by ad, ad names), "
+                       "they are yours: read them now (get_lead_quality_by_ad, get_ad_insights, get_ad_changes) and "
+                       "combine them with this answer. Never pass on \"unable to retrieve spend\" or a raw ad id."),
+    defs.SALES_COACH: ("If this answer lacks call figures, they are yours: read them now with your call tools and "
+                       "combine them with this answer."),
+    defs.BIRDY: ("If this answer lacks figures one of your own reads has (leads, pipeline, the overview, targets), "
+                 "read them now and combine them with this answer."),
+}
 
 
 async def _run_nested(frame: rt.Frame, ctx: dict, *, key: str, display: str, question: str, gid, gname,
@@ -527,6 +541,8 @@ async def _run_nested(frame: rt.Frame, ctx: dict, *, key: str, display: str, que
     notes = [scope_note] if scope_note else []
     if new_props:
         notes.append(CARDS_HERE_NOTE.format(who=display))
+    if not helper and frame.agent in OWN_AREA_GAPS:
+        notes.append(OWN_AREA_GAPS[frame.agent])
     return _result(True, agent=display, answer=rt.clip(answer, ANSWER_MAX_CHARS), proposals=new_props,
                    grounding=ASK_GROUNDING, **({"note": " ".join(notes)} if notes else {}))
 
@@ -566,7 +582,8 @@ def change_text(window: dict | None, question: str) -> str:
     return (f"\n\nThis asks about a change: compare {s.isoformat()}..{e.isoformat()} with the {days} days before "
             f"({ps.isoformat()}..{pe.isoformat()}) using compare_periods(start_a={ps.isoformat()}, "
             f"end_a={pe.isoformat()}, start_b={s.isoformat()}, end_b={e.isoformat()}), and give the % changes it "
-            "returns. Never write a level as a change.")
+            "returns. Never write a level as a change. If the figures show no such change (nothing fell, or it "
+            "rose), say so first and explain what did change; never explain a change that did not happen.")
 
 
 def window_text(window: dict | None) -> str:

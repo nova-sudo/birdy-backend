@@ -73,6 +73,42 @@ async def call_centre_groups(db, user_id: str, group_ids=None) -> list[dict]:
     return [g for g in rows if str(g.get("call_log_provider") or "").strip().lower() != NO_CALL_CENTRE]
 
 
+async def crm_groups(db, user_id: str, group_ids=None) -> list[dict]:
+    """Active clients with a CRM location, call centre or not: bookings and closes are CRM tags and stages, so
+    a client with no dialler still has them (QA2 A13: Skin Beautiful was "not linked" though it has bookings)."""
+    q = {"user_id": user_id, "client_status": {"$ne": "Inactive"}, "ghl_location_id": {"$nin": [None, ""]}}
+    if group_ids:
+        q["id"] = {"$in": list(group_ids)}
+    return await db["client_groups"].find(q, {"_id": 0, "id": 1, "name": 1, "ghl_location_id": 1,
+                                              "call_log_provider": 1}).to_list(None)
+
+
+async def _ad_names(db, user_id: str, ads: list[dict]) -> None:
+    """Fill a missing ad name, and a campaign given only as its id, from Birdy's Meta cache (QA2 A9: the
+    answer showed "Ad with ID 52614925670197 in the campaign 52614925664397")."""
+    ids = [a["ad_id"] for a in ads if a.get("ad_id") and (not a.get("ad_name") or str(a.get("campaign") or "").isdigit())]
+    if not ids:
+        return
+    states = {d["ad_id"]: d async for d in db["meta_ad_state"].find(
+        {"user_id": user_id, "ad_id": {"$in": ids}}, {"_id": 0, "ad_id": 1, "name": 1, "campaign_id": 1})}
+    camp_ids = {str(a.get("campaign")) for a in ads if str(a.get("campaign") or "").isdigit()}
+    camp_names = {}
+    if camp_ids:
+        async for g in db["client_groups"].find({"user_id": user_id}, {"_id": 0, "facebook_cache.presets": 1}):
+            for bucket in ((g.get("facebook_cache") or {}).get("presets") or {}).values():
+                for c in (bucket or {}).get("campaigns") or []:
+                    if str(c.get("id")) in camp_ids and c.get("name"):
+                        camp_names[str(c["id"])] = c["name"]
+    for a in ads:
+        st = states.get(a.get("ad_id")) or {}
+        if not a.get("ad_name") and st.get("name"):
+            a["ad_name"] = st["name"]
+        camp = str(a.get("campaign") or "")
+        if camp.isdigit():
+            a["campaign_id"] = camp
+            a["campaign"] = camp_names.get(camp)
+
+
 async def _called_keys(db, user_id: str, location: str) -> set:
     """Match keys HotProspector has at least one call against: the cohort funnel's rule for "called"
     (services/ghl_service.cache_ghl_cohort_funnel_all_presets)."""
@@ -352,15 +388,18 @@ async def get_bookings_by_rep_and_ad(db, user_id, group_ids=None, preset="last_3
         start, end = resolve_window(preset, start_date, end_date, default="last_30d")
     except DateArgError as e:
         return {"error": str(e)}
-    groups = await call_centre_groups(db, user_id, group_ids)
+    groups = await crm_groups(db, user_id, group_ids)
     if not groups:
-        return {"error": "None of those clients has a call centre and a CRM linked."}
+        return {"error": "None of those clients has a CRM (GoHighLevel) linked, so there are no bookings to read."}
     res = await _bookings(db, user_id, groups, start, end)
     if not res["defined"]:
         return {"error": "Sales Coach's setup has no booked or closed definition yet. Say so; never use won "
                          "opportunities as bookings."}
     reps = sorted(({"rep": k, **v} for k, v in res["by_rep"].items()), key=lambda r: -r["booked"])
     ads = sorted(res["by_ad"].values(), key=lambda a: (-a["booked"], -a["closed"]))
+    await _ad_names(db, user_id, ads[:15])
+    no_dialler = [g.get("name") for g in groups
+                  if str(g.get("call_log_provider") or "").strip().lower() in ("", NO_CALL_CENTRE)]
     return {
         "window": _label(start, end), "definitions": res["definitions"], "totals": res["totals"],
         "by_rep": reps[:15], "by_ad": ads[:15], "ads_total": len(ads),
@@ -368,6 +407,9 @@ async def get_bookings_by_rep_and_ad(db, user_id, group_ids=None, preset="last_3
                   "Each is credited to the last rep who called them (Birdy has no time for the tag itself) and to "
                   "the ad GoHighLevel recorded for them (attributionSource; 'no ad recorded' otherwise). Cost per "
                   "booked call = that ad's spend (Marketing Guru, via ask_birdy) / booked."),
+        **({"no_call_centre": no_dialler,
+            "note": ("These clients have no call centre linked, so their bookings show under 'no call logged': "
+                     + ", ".join(no_dialler) + ". Their bookings still count.")} if no_dialler else {}),
     }
 
 

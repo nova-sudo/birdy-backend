@@ -975,6 +975,7 @@ async def run_chat(
     tools_used = []
     tool_results: list = []      # every tool result this run, as text: what the grounding checks read
     redo_at = None               # where the one grounding redo's draft sits in history (ai/team/grounding.py)
+    ask_refused = [False]        # an ask hit a limit this run: the next model call answers, with no tools
     grounded_buckets = [False]   # a tool result this turn carried real Act/Watch/Fine counts (bucket_line)
     # (tool name + arguments) -> calls this reply; the third identical call is refused (O3)
     call_counts: dict = {}
@@ -1215,7 +1216,7 @@ async def run_chat(
             # An agent run also stops on time: with too little of the reply's budget
             # left for another tool round, it answers now with what it has.
             out_of_time = frame is not None and frame.turn.must_answer()
-            is_final_iteration = iteration == max_iterations or out_of_time
+            is_final_iteration = iteration == max_iterations or out_of_time or ask_refused[0]
             call_messages = history
             if is_final_iteration:
                 # Forced final turn — no more tool calls allowed (tools=None below).
@@ -1242,6 +1243,15 @@ async def run_chat(
                     "correct; a complete-looking fabricated one is never "
                     "acceptable, even under repeated pushback.]"
                 )
+                if ask_refused[0] and not out_of_time and iteration < max_iterations:
+                    # An ask was refused (already asked, too many asks, chain too long): more tool rounds only
+                    # spent credits on the same refusal (QA2 A9). Answer now.
+                    final_turn_notice = (
+                        "\n\n---\n[RUNTIME NOTICE: An ask in this reply was refused (that agent was already asked, "
+                        "or the reply's asks are used up), so you cannot call more tools now. Answer with what you "
+                        "have, including any earlier answer the refusal gave you; say plainly what you could not "
+                        "check. Do NOT guess any number.]"
+                    )
                 if out_of_time and iteration < max_iterations:
                     final_turn_notice = (
                         "\n\n---\n[RUNTIME NOTICE: This reply is out of time and you cannot call any "
@@ -1380,6 +1390,10 @@ async def run_chat(
                         "here. Use only the tools you were given.")})
                 elif frame is not None and tc.name in delegation.TOOL_NAMES:
                     result = await delegation.handle(tc.name, args, frame, delegation_ctx)
+                    if '"limit_hit"' in result:
+                        with contextlib.suppress(ValueError, TypeError, AttributeError):
+                            # The helpers limit says to carry on with your own tools: not a stop.
+                            ask_refused[0] = json.loads(result).get("limit_hit") != delegation.LIMIT_HELPERS
                 elif frame is not None and tc.name in team_lesson_tools.TOOL_NAMES:
                     result = await team_lesson_tools.handle(tc.name, args, frame, db=db, user_id=user_id)
                 elif tc.name in excluded:

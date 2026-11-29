@@ -94,10 +94,11 @@ async def test_media_buyer_answer_then_trail(mock_db, owner, use, registry):
 async def test_trail_names_who_asked_whom(mock_db, owner, use):
     use(TeamProvider({
         "media_buyer": [call("ask_birdy", question="Are the calls converting for Aura?", client="agency"),
-                        say("Ads are fine; the calls are the problem.")],
+                        say("Ads are fine; Birdy says the calls are the problem.")],
         "birdy": [call("ask_sales_coach", question="Aura call conversion last 7 days?", client="agency"),
-                  say("3 of 40 calls booked.")],
-        "sales_coach": [call("get_call_center_stats"), say("3 of 40 calls booked.\nSUMMARY: 40 calls checked")],
+                  say("Sales Coach: 3 of 212 calls booked.")],
+        # call figures come from the call tool's result (QA2 A14): the stub returns 212 calls
+        "sales_coach": [call("get_call_center_stats"), say("3 of 212 calls booked.\nSUMMARY: 212 calls checked")],
     }))
     text = await t.ask_media_buyer.fn(question="Why are leads not closing?")
     trail = text.split("\n\n")[1].split("\n")
