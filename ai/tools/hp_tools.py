@@ -40,12 +40,17 @@ async def call_groups(db, user_id, group_ids=None, fields=None) -> list[dict]:
     group_ids names them. A client set to "no call centre" keeps whatever call caches an earlier sync left, so it
     is always left out."""
     from services.call_centre import has_call_centre, is_active
+    from services.hp_service import ANSWERED_RULE_FIELDS, apply_answered_rule
     query = {"user_id": user_id}
     if group_ids:
         query["id"] = {"$in": list(group_ids)}
     proj = {"_id": 0, "id": 1, "name": 1, "client_status": 1, "call_log_provider": 1, **(fields or {})}
+    if any(k.startswith(("hp_daily_calls", "hotprospector_call_cache")) for k in proj):
+        proj.update(ANSWERED_RULE_FIELDS)
     rows = await db["client_groups"].find(query, proj).to_list(None)
-    return [g for g in rows if has_call_centre(g) and (group_ids or is_active(g))]
+    rows = [g for g in rows if has_call_centre(g) and (group_ids or is_active(g))]
+    # Caches written before the answered rule are rebuilt from the call log, never served as they are (W13).
+    return await apply_answered_rule(rows, db.client)
 
 
 def _cache_is_today(cache: dict) -> bool:

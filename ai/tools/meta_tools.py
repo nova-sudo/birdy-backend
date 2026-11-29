@@ -273,19 +273,19 @@ async def _cached_levels(db, user_id, preset, levels, group_ids=None):
 
 
 async def stale_cache_groups(db, user_id, preset, want: tuple, group_ids=None) -> set:
-    """Ids of the clients whose cached `preset` bucket was stamped with other dates than `want` (start, end).
-    A bucket with no stamp (written before stamping) is taken as current."""
+    """Ids of the clients whose cached `preset` bucket does not cover exactly `want` (start, end): stamped with
+    other dates, or unstamped and written when the preset meant other dates (core.constants.bucket_window,
+    QA3 W1), or never written. Those are read for the exact window instead, never stated as it."""
+    from core.constants import BUCKET_WINDOW_FIELDS, bucket_is_current
+    if not want or not want[0]:
+        return set()
     query = {"user_id": user_id}
     if group_ids:
         query["id"] = {"$in": list(group_ids)}
-    docs = await db["client_groups"].find(query, {"_id": 0, "id": 1, f"facebook_cache.presets.{preset}.window": 1}
-                                          ).to_list(None)
-    out = set()
-    for d in docs:
-        w = ((((d.get("facebook_cache") or {}).get("presets") or {}).get(preset) or {}).get("window")) or None
-        if isinstance(w, dict) and w.get("end") and (w.get("start"), w.get("end")) != tuple(want) and want[0]:
-            out.add(d.get("id"))
-    return out
+    projection = {"_id": 0, "id": 1, f"facebook_cache.presets.{preset}.window": 1,
+                  **{f: 1 for f in BUCKET_WINDOW_FIELDS}}
+    docs = await db["client_groups"].find(query, projection).to_list(None)
+    return {d.get("id") for d in docs if not bucket_is_current(d, preset, want)}
 
 
 async def _get_cached_data(db, user_id, level, group_ids=None, start_date=None, end_date=None):
@@ -384,7 +384,16 @@ def window_note(level: str, start_date=None, end_date=None) -> str:
     return note
 
 
-async def _insights(db, user_id, level, collection, start_date=None, end_date=None, group_ids=None):
+async def _insights(db, user_id, level, collection, start_date=None, end_date=None, group_ids=None, preset=None):
+    from ai.tools import window_check
+    start_date, end_date, preset, err = window_check.resolve(preset, start_date, end_date)
+    if err:
+        return {"error": err}
+    out = await _insights_for(db, user_id, level, collection, start_date, end_date, group_ids)
+    return window_check.stamp(out, start_date, end_date, preset)
+
+
+async def _insights_for(db, user_id, level, collection, start_date, end_date, group_ids):
     rows, served, errors = await window_rows(db, user_id, level, start_date, end_date, group_ids, with_parent=True)
     if rows is None:
         return {"error": errors[0]}
@@ -411,16 +420,16 @@ async def _insights(db, user_id, level, collection, start_date=None, end_date=No
 # Tool executors
 # ---------------------------------------------------------------------------
 
-async def get_campaign_insights(db, user_id, start_date=None, end_date=None, group_ids=None):
-    return await _insights(db, user_id, "campaigns", "facebook_campaign_insights", start_date, end_date, group_ids)
+async def get_campaign_insights(db, user_id, start_date=None, end_date=None, group_ids=None, preset=None):
+    return await _insights(db, user_id, "campaigns", "facebook_campaign_insights", start_date, end_date, group_ids, preset)
 
 
-async def get_adset_insights(db, user_id, start_date=None, end_date=None, group_ids=None):
-    return await _insights(db, user_id, "adsets", "facebook_adset_insights", start_date, end_date, group_ids)
+async def get_adset_insights(db, user_id, start_date=None, end_date=None, group_ids=None, preset=None):
+    return await _insights(db, user_id, "adsets", "facebook_adset_insights", start_date, end_date, group_ids, preset)
 
 
-async def get_ad_insights(db, user_id, start_date=None, end_date=None, group_ids=None):
-    return await _insights(db, user_id, "ads", "facebook_ad_insights", start_date, end_date, group_ids)
+async def get_ad_insights(db, user_id, start_date=None, end_date=None, group_ids=None, preset=None):
+    return await _insights(db, user_id, "ads", "facebook_ad_insights", start_date, end_date, group_ids, preset)
 
 
 async def get_facebook_leads(db, user_id, start_date=None, end_date=None, limit=100, group_ids=None):
@@ -462,6 +471,8 @@ async def get_facebook_leads(db, user_id, start_date=None, end_date=None, limit=
     return {"leads": leads, "total": len(leads)}
 
 
+from ai.tools.window_check import PRESET_PARAM  # noqa: E402
+
 # ── Schema definitions ──────────────────────────────────────────────────────
 
 _INSIGHTS_PARAMS = {
@@ -471,6 +482,7 @@ _INSIGHTS_PARAMS = {
             "Start date, YYYY-MM-DD. Leave both dates out only for all-time totals; for any recent or "
             "'this week' question pass the dates (last 7 days = the 7 days ending yesterday).")},
         "end_date": {"type": "string", "description": "End date, YYYY-MM-DD (inclusive)."},
+        "preset": PRESET_PARAM,
         "group_ids": {
             "type": "array",
             "items": {"type": "string"},

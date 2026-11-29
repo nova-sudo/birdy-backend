@@ -29,6 +29,7 @@ async def get_campaign_insights(
     start_date: str | None = None,
     end_date: str | None = None,
     group_ids: list[str] | None = None,
+    preset: str | None = None,
 ) -> dict:
     """Get Facebook campaign-level performance metrics (spend, impressions, clicks, CTR, CPC, CPM, results/leads). Uses the cached preset only when its dates are exactly the range asked for, else fetches the range live from Meta; window_served says which dates and source the numbers cover.
 
@@ -36,12 +37,14 @@ async def get_campaign_insights(
         start_date: Start date in YYYY-MM-DD format
         end_date: End date in YYYY-MM-DD format
         group_ids: List of client group IDs to filter by. Omit to query all groups.
+        preset: The window by name instead of dates (last_7d = the 7 complete days ending yesterday; also
+            yesterday, last_14d, last_30d, this_week_mon_today, this_month, last_month). Use it for "last 7 days".
     """
     user_id = _current_user_id()
     db = get_db(get_shared_mongo_client())
 
     # The cached preset only when its dates are exactly the request, else Meta live (M1).
-    return await meta_tools._insights(db, user_id, "campaigns", "facebook_campaign_insights", start_date, end_date, group_ids)
+    return await meta_tools._insights(db, user_id, "campaigns", "facebook_campaign_insights", start_date, end_date, group_ids, preset)
 
 
 @mcp.tool(**READ)
@@ -49,6 +52,7 @@ async def get_adset_insights(
     start_date: str | None = None,
     end_date: str | None = None,
     group_ids: list[str] | None = None,
+    preset: str | None = None,
 ) -> dict:
     """Get Facebook ad set-level performance metrics (spend, impressions, clicks, CTR, CPC, CPM). Uses the cached preset only when its dates are exactly the range asked for, else fetches the range live from Meta; window_served says which dates and source the numbers cover.
 
@@ -56,12 +60,14 @@ async def get_adset_insights(
         start_date: Start date in YYYY-MM-DD format
         end_date: End date in YYYY-MM-DD format
         group_ids: List of client group IDs to filter by. Omit to query all groups.
+        preset: The window by name instead of dates (last_7d = the 7 complete days ending yesterday; also
+            yesterday, last_14d, last_30d, this_week_mon_today, this_month, last_month). Use it for "last 7 days".
     """
     user_id = _current_user_id()
     db = get_db(get_shared_mongo_client())
 
     # The cached preset only when its dates are exactly the request, else Meta live (M1).
-    return await meta_tools._insights(db, user_id, "adsets", "facebook_adset_insights", start_date, end_date, group_ids)
+    return await meta_tools._insights(db, user_id, "adsets", "facebook_adset_insights", start_date, end_date, group_ids, preset)
 
 
 @mcp.tool(**READ, meta=card("ads"))
@@ -69,6 +75,7 @@ async def get_ad_insights(
     start_date: str | None = None,
     end_date: str | None = None,
     group_ids: list[str] | None = None,
+    preset: str | None = None,
 ) -> dict:
     """Get Facebook individual ad-level performance metrics (spend, impressions, clicks, CTR, CPC, CPM, quality rankings). Uses the cached preset only when its dates are exactly the range asked for, else fetches the range live from Meta; window_served says which dates and source the numbers cover.
 
@@ -76,11 +83,14 @@ async def get_ad_insights(
         start_date: Start date in YYYY-MM-DD format
         end_date: End date in YYYY-MM-DD format
         group_ids: List of client group IDs to filter by. Omit to query all groups.
+        preset: The window by name instead of dates (last_7d = the 7 complete days ending yesterday; also
+            yesterday, last_14d, last_30d, this_week_mon_today, this_month, last_month). Use it for "last 7 days".
     """
     user_id = _current_user_id()
     db = get_db(get_shared_mongo_client())
 
-    shaped = await meta_tools._insights(db, user_id, "ads", "facebook_ad_insights", start_date, end_date, group_ids)
+    shaped = await meta_tools._insights(db, user_id, "ads", "facebook_ad_insights", start_date, end_date, group_ids,
+                                        preset)
     if shaped.get("client_group"):  # one client: its money is in one currency (for the ad leaderboard card)
         g = await db["client_groups"].find_one({"id": shaped["client_group"]["id"], "user_id": user_id},
                                                {"ad_account_currency": 1, "facebook_cache.currency": 1, "_id": 0}) or {}

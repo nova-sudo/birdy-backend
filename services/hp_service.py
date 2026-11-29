@@ -17,7 +17,7 @@ from pymongo import UpdateOne
 from core.database import DB_NAME
 from core.constants import META_CACHE_PRESETS, ghl_date_bounds
 from utils.phone_normalize import normalize_phone, normalize_email
-from services.hp_members import is_answered
+from services.hp_members import ANSWERED_RULE, is_answered
 from integrations.gohighlevel import get_subaccount_tokens
 from integrations.hotprospector import (
     HotProspectorIntegration,
@@ -339,6 +339,60 @@ async def _load_stored_calls(user_id, ghl_location_id, mongo_client):
     return calls
 
 
+# Fields apply_answered_rule needs on each client group.
+ANSWERED_RULE_FIELDS = {"hp_daily_calls_rule": 1, "ghl_location_id": 1, "user_id": 1,
+                        "hotprospector_call_cache.answered_rule": 1}
+_REBUILT: dict = {}   # (user_id, location) -> (daily rows, preset stats), per process, for caches before the rule
+
+
+def follows_answered_rule(group: dict) -> bool:
+    """True when the group's call caches were written with the current answered rule (ANSWERED_RULE)."""
+    return group.get("hp_daily_calls_rule") == ANSWERED_RULE
+
+
+async def apply_answered_rule(groups: list, mongo_client) -> list:
+    """The groups with hp_daily_calls (and the hotprospector_call_cache presets present) rebuilt in memory from the
+    stored call log wherever they were written before the answered rule (QA3 W13), so an answered rate never
+    depends on how old the cache is. Nothing is written: the next sync stamps them. Returns the same list."""
+    for g in groups:
+        if follows_answered_rule(g) or not g.get("ghl_location_id") or not g.get("user_id"):
+            continue
+        if not (g.get("hp_daily_calls") or g.get("hotprospector_call_cache")):
+            continue
+        today = date.today().isoformat()
+        key = (g["user_id"], g["ghl_location_id"], today)
+        if any(k[2] != today for k in _REBUILT):
+            _REBUILT.clear()   # windows move with the day
+        if key not in _REBUILT:
+            calls = await _load_stored_calls(g["user_id"], g["ghl_location_id"], mongo_client)
+            if not calls:
+                _REBUILT[key] = None
+            else:
+                total_leads = None
+                cache = g.get("hotprospector_call_cache") or {}
+                for v in cache.values():
+                    if isinstance(v, dict) and v.get("total_leads") is not None:
+                        total_leads = v["total_leads"]
+                        break
+                _REBUILT[key] = (_compute_daily_call_series(calls),
+                                 _compute_call_stats_all_presets(calls, total_leads))
+        rebuilt = _REBUILT.get(key)
+        if rebuilt is None:
+            continue
+        rows, presets = rebuilt
+        if "hp_daily_calls" in g:
+            g["hp_daily_calls"] = rows
+        cache = g.get("hotprospector_call_cache")
+        if isinstance(cache, dict):
+            for p in list(cache):
+                if p in presets:
+                    # leads_with_calls / total_leads keep their stored values: they don't depend on the rule.
+                    cache[p] = {**cache[p], **{k: v for k, v in presets[p].items()
+                                               if k not in ("leads_with_calls", "total_leads")}}
+        g["answered_rule_rebuilt"] = True
+    return groups
+
+
 async def cache_hp_daily_calls_from_stored(group_id: str, user_id: str, ghl_location_id: str, mongo_client) -> int:
     """
     Recompute hp_daily_calls from already-stored call logs — no HotProspector
@@ -351,7 +405,7 @@ async def cache_hp_daily_calls_from_stored(group_id: str, user_id: str, ghl_loca
 
     await db["client_groups"].update_many(
         {"user_id": user_id, "ghl_location_id": ghl_location_id},
-        {"$set": {"hp_daily_calls": rows}},
+        {"$set": {"hp_daily_calls": rows, "hp_daily_calls_rule": ANSWERED_RULE}},
     )
     return len(rows)
 
@@ -884,6 +938,8 @@ async def fetch_and_cache_hp_call_center(
         set_fields[f"hotprospector_call_cache.{preset}"] = stats
     set_fields["hotprospector_call_cache.updated_at"] = datetime.utcnow().isoformat()
     set_fields["hp_daily_calls"] = daily_call_series
+    set_fields["hp_daily_calls_rule"] = ANSWERED_RULE
+    set_fields["hotprospector_call_cache.answered_rule"] = ANSWERED_RULE
 
     await client_groups_collection.update_many(
         {"user_id": user_id, "ghl_location_id": ghl_location_id},

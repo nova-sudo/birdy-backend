@@ -49,10 +49,36 @@ MAX_DAYS = 92
 
 GROUP_IDS = {"type": "array", "items": {"type": "string"},
              "description": "Client group ids from get_client_groups. Omit for every active client."}
+from ai.tools.window_check import PRESET_PARAM  # noqa: E402
+
 DATES = {
     "start_date": {"type": "string", "description": "YYYY-MM-DD, first day (inclusive)."},
     "end_date": {"type": "string", "description": "YYYY-MM-DD, last day (inclusive). Default yesterday."},
+    "preset": PRESET_PARAM,
 }
+
+
+def dated(fn):
+    """A dated tool that also takes `preset` (the server works out its dates) and whose result says what its
+    dates are: `window_check` with the preset they match, or a warning when a last-N-days-long window ends
+    before yesterday (QA3 W1: the model passed 20-26 Nov for "the last 7 days" on 29 Nov)."""
+    import functools
+
+    @functools.wraps(fn)
+    async def run(*args, preset=None, **kwargs):
+        from ai.tools import window_check
+        start, end, preset, err = window_check.resolve(preset, kwargs.get("start_date"), kwargs.get("end_date"))
+        if err:
+            return _fail(err)
+        if preset:
+            kwargs["start_date"], kwargs["end_date"] = start, end
+        out = await fn(*args, **kwargs)
+        w = (out or {}).get("window") if isinstance(out, dict) else None
+        if isinstance(w, dict):
+            start = w.get("start") or w.get("start_date") or start
+            end = w.get("end") or w.get("end_date") or end
+        return window_check.stamp(out, start, end, preset)
+    return run
 
 
 def _fail(error: str, **kw) -> dict:
@@ -1216,7 +1242,7 @@ def register_buyer_tools(reg=registry):
                      "group_ids": GROUP_IDS,
                      "include_paused": {"type": "boolean", "description": "Also paused ones. Default false."},
                      **DATES}},
-                 get_budgets)
+                 dated(get_budgets))
     reg.register("get_ad_daily_series",
                  "Ad-level daily series from Meta for creative fatigue: per ad per day spend, leads, CPL, CTR and "
                  "frequency, plus lifetime frequency, creative age in days and a fatigue score (0-100) from CTR "
@@ -1226,7 +1252,7 @@ def register_buyer_tools(reg=registry):
                      "group_ids": GROUP_IDS, **DATES,
                      "ad_ids": {"type": "array", "items": {"type": "string"}, "description": "Only these ads."},
                      "limit": {"type": "integer", "description": "Ads per client, max 15. Default 10."}}},
-                 get_ad_daily_series)
+                 dated(get_ad_daily_series))
     reg.register("get_ad_changes",
                  "Per-ad change for kill / scale decisions: each ad's spend, leads, CPL and impressions this window "
                  "next to the same number of days just before, with % changes (leads_pct, cpl_pct, spend_pct, "
@@ -1237,7 +1263,7 @@ def register_buyer_tools(reg=registry):
                  {"type": "object", "properties": {
                      "group_ids": GROUP_IDS, **DATES,
                      "limit": {"type": "integer", "description": "Ads to list, biggest spend first, max 15. Default 10."}}},
-                 get_ad_changes)
+                 dated(get_ad_changes))
     reg.register("get_breakdowns",
                  "Meta insights split by audience or placement: age, gender, age_gender, country, region, "
                  "publisher_platform, placement (platform + position), device, device_platform or hourly. Spend, "
@@ -1249,7 +1275,7 @@ def register_buyer_tools(reg=registry):
                      "group_ids": GROUP_IDS, **DATES,
                      "limit": {"type": "integer", "description": f"Rows per client, max {MAX_ROWS}"}},
                   "required": ["breakdown"]},
-                 get_breakdowns)
+                 dated(get_breakdowns))
     reg.register("get_account_health",
                  "Ad account health and delivery diagnostics, live from Meta: account status and disable reason, "
                  "spend cap used, payment method and balance due, ads rejected / in review / with issues (with "
@@ -1267,7 +1293,7 @@ def register_buyer_tools(reg=registry):
                      "level": {"type": "string", "enum": sorted(_LQ_LEVELS), "description": "Default ad"},
                      "group_ids": GROUP_IDS, **DATES,
                      "limit": {"type": "integer", "description": f"Rows, max {MAX_ROWS}. Default 15."}}},
-                 get_lead_quality_by_ad)
+                 dated(get_lead_quality_by_ad))
     reg.register("get_cpl_targets",
                  "Each client's cost-per-lead target and where it comes from: set for this client (own), copied "
                  "from the agency's default for new clients, or none; with a derived band from the client's own "

@@ -84,6 +84,16 @@ BUCKET_RULE = (f"act: spend stopped, or leads down {ACT_PCT}%+ or CPL up {ACT_PC
                "(or an act-sized move on fewer leads); fine: the rest that spent; idle: no spend in either window.")
 
 
+def _rebuilt_insights(t: dict | None) -> dict:
+    """A rebuilt window's sums in the cached insights' shape (reach can't be summed from days: left out)."""
+    if not t:
+        return {}
+    imp, clicks, spend = t.get("impressions") or 0, t.get("clicks") or 0, t.get("spend") or 0
+    return {"spend": round(spend, 2), "impressions": imp, "clicks": clicks, "results": t.get("results") or 0,
+            "cpm": round(1000 * spend / imp, 2) if imp else None, "cpc": round(spend / clicks, 2) if clicks else None,
+            "ctr": round(100 * clicks / imp, 2) if imp else None}
+
+
 def _bucket(row: dict) -> str:
     ch, before = row.get("change"), row.get("before")
     if ch is None:
@@ -188,12 +198,27 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         # Metrics only — this reads the account-level insights, never the
         # entity lists, so it needs the preset's metrics from whichever
         # shape the document is in but no entity identity to rehydrate.
+        from core.constants import BUCKET_WINDOW_FIELDS
         projection.update({f"facebook_cache.presets.{canonical}.metrics": 1,
                            f"facebook_cache.presets.{canonical}.window": 1,
-                           f"facebook_cache.{canonical}.metrics": 1})
+                           f"facebook_cache.{canonical}.metrics": 1,
+                           **{f: 1 for f in BUCKET_WINDOW_FIELDS}})
     groups = await db["client_groups"].find(query, projection).to_list(None)
 
-    errors = []
+    # A bucket fetched for other dates is never stated as this window (QA3 W1: 21-27 Nov served as "last 7
+    # days" when yesterday was 28 Nov): those clients are rebuilt for exactly the window, from their daily
+    # rows or live.
+    rebuilt, rebuilt_sources, rebuild_errors = {}, {}, []
+    if canonical and window.get("start"):
+        from core.constants import bucket_is_current
+        from ai.tools import period_windows as pw
+        stale_ids = [g.get("id") for g in groups
+                     if not bucket_is_current(g, canonical, (window["start"], window["end"]))]
+        if stale_ids:
+            rebuilt, rebuild_errors, rebuilt_sources = await pw.exact_totals(
+                db, user_id, window["start"], window["end"], stale_ids)
+
+    errors = list(rebuild_errors)
     month_rows = {}
     if month:
         month_rows, errors = await _month_rows(db, user_id, preset, group_ids)
@@ -216,10 +241,10 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
             # Split shape first, legacy bucket second.
             preset_data = ((fb.get("presets") or {}).get(canonical) or fb.get(canonical) or {})
             insights = (preset_data.get("metrics") or {}).get("insights") or {}
-            stamp = preset_data.get("window") if isinstance(preset_data.get("window"), dict) else None
-            if stamp and window.get("start") and (stamp.get("start"), stamp.get("end")) != (window["start"], window["end"]):
-                # The bucket was fetched for other dates (D2): say which, never state it as this window.
-                stale_windows[g.get("id")] = {"start": stamp.get("start"), "end": stamp.get("end")}
+            if g.get("id") in rebuilt_sources or g.get("id") in rebuilt:
+                t = rebuilt.get(g.get("id"))
+                insights = _rebuilt_insights(t)
+                stale_windows[g.get("id")] = rebuilt_sources.get(g.get("id")) if t is not None else "unread"
         ghl = g.get("gohighlevel_cache", {}).get("metrics", {})
 
         row = {
@@ -244,7 +269,9 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         row["leads"] = row["results"]
         row["cpl"] = round(row["spend"] / row["results"], 2) if row["results"] else None
         if g.get("id") in stale_windows:
-            row["data_window"] = stale_windows[g.get("id")]
+            row["source"] = stale_windows[g.get("id")]
+            if stale_windows[g.get("id")] == "unread":
+                row["note"] = "This window could not be read for this client (Meta refused the live read)."
         per_group.append(row)
 
     by_currency = _totals_by_currency(per_group)
@@ -318,10 +345,10 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         "total_groups": len(per_group),
         "shown_groups": len(shown),
         **extra,
-        **({"stale_windows": {"clients": len(stale_windows),
-                              "note": ("These clients' cached figures cover data_window, not window: their "
-                                       "account's day has not turned yet or the last refresh was before "
-                                       "midnight. State data_window for them.")}} if stale_windows else {}),
+        **({"rebuilt": {"clients": len(stale_windows),
+                        "note": ("These clients' cached figures covered other dates, so they were read for exactly "
+                                 "this window: source daily_rows (their daily Meta rows) or meta_live. Every row "
+                                 "covers `window`.")}} if stale_windows else {}),
         **({"errors": errors} if errors else {}),
     }
 

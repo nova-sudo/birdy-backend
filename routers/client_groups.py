@@ -154,8 +154,11 @@ async def get_client_groups_daily(current_user: str = Depends(get_current_user))
 
         groups = await db["client_groups"].find(
             {"user_id": current_user},
-            {"_id": 0, "id": 1, "ghl_daily_leads": 1, "meta_daily_spend": 1, "hp_daily_calls": 1},
+            {"_id": 0, "id": 1, "ghl_daily_leads": 1, "meta_daily_spend": 1, "hp_daily_calls": 1,
+             "hp_daily_calls_rule": 1, "ghl_location_id": 1, "user_id": 1},
         ).to_list(None)
+        from services.hp_service import apply_answered_rule
+        await apply_answered_rule(groups, mongo_client)   # QA3 W13
 
     def rows(value):
         # Same tolerance the main endpoint applies: anything that isn't a list
@@ -370,6 +373,10 @@ async def get_client_groups(
                     },
                     "message": "No client groups found",
                 }
+
+            # Call caches written before the answered rule are rebuilt from the call log (QA3 W13).
+            from services.hp_service import apply_answered_rule
+            await apply_answered_rule(client_groups, mongo_client)
 
             # Siblings per Meta ad account, from the groups already loaded —
             # one pass here instead of a query per group.

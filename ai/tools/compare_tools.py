@@ -34,6 +34,7 @@ def _compute_changes(a: dict, b: dict) -> dict:
 
 async def _preset_pair(db, user_id, preset_a, preset_b, group_ids):
     """Per-client rows for two cached presets: [{group_id, group_name, currency, period_a, period_b}]."""
+    from core.constants import BUCKET_WINDOW_FIELDS, bucket_is_current, ghl_date_bounds
     query = {"user_id": user_id}
     if group_ids:
         query["id"] = {"$in": group_ids}
@@ -48,23 +49,38 @@ async def _preset_pair(db, user_id, preset_a, preset_b, group_ids):
             f"facebook_cache.{preset_a}.metrics": 1,
             f"facebook_cache.{preset_b}.metrics": 1,
             "facebook_cache.currency": 1,
+            f"facebook_cache.presets.{preset_a}.window": 1,
+            f"facebook_cache.presets.{preset_b}.window": 1,
+            **{f: 1 for f in BUCKET_WINDOW_FIELDS},
             "_id": 0,
         },
     ).to_list(None)
+
+    # A bucket fetched for other dates is rebuilt for the preset's real dates, never compared as them (W1).
+    from ai.tools import period_windows as pw
+    rebuilt = {}
+    for preset in {preset_a, preset_b}:
+        want = ghl_date_bounds(preset)
+        stale = [g["id"] for g in groups if not bucket_is_current(g, preset, want)]
+        if stale:
+            exact, _, _ = await pw.exact_totals(db, user_id, want[0], want[1], stale)
+            rebuilt[preset] = exact
 
     out = []
     for g in groups:
         fb = g.get("facebook_cache", {})
         _split = fb.get("presets") or {}
 
-        def _insights(preset):
+        def _period(preset):
+            if g.get("id") in rebuilt.get(preset, {}):
+                return pw._compare_row(pw.totals(rebuilt[preset][g["id"]]))
             bucket = _split.get(preset) or fb.get(preset) or {}
-            return (bucket.get("metrics") or {}).get("insights") or {}
+            insights = (bucket.get("metrics") or {}).get("insights") or {}
+            return {k: _safe_float(insights.get(k)) or 0 for k in _COMPARE_METRICS}
 
         out.append({
             "group_id": g.get("id"), "group_name": g.get("name"), "currency": fb.get("currency"),
-            "period_a": {k: _safe_float(_insights(preset_a).get(k)) or 0 for k in _COMPARE_METRICS},
-            "period_b": {k: _safe_float(_insights(preset_b).get(k)) or 0 for k in _COMPARE_METRICS},
+            "period_a": _period(preset_a), "period_b": _period(preset_b),
         })
     return out
 
@@ -93,6 +109,10 @@ async def gather_pair(db, user_id, preset_a=None, preset_b=None, group_ids=None,
             return None, None, err
         rows, window_a, window_b, errors = await pw.window_pair(db, user_id, a, b, group_ids)
         header = {"window_a": window_a, "window_b": window_b}
+        from ai.tools import window_check
+        info = window_check.check(b[0], b[1])
+        if info and info.get("warning"):  # the later window looks like a wrongly worked-out "last N days" (W1)
+            header["window_check"] = info
         if errors:
             header["errors"] = errors
         return rows, header, None
@@ -105,7 +125,11 @@ async def gather_pair(db, user_id, preset_a=None, preset_b=None, group_ids=None,
     if err_a or err_b:
         return None, None, err_a or err_b
     rows = await _preset_pair(db, user_id, preset_a, preset_b, group_ids)
-    header = {"preset_a": preset_a, "preset_b": preset_b}
+    from core.constants import preset_window
+    header = {"preset_a": preset_a, "preset_b": preset_b,
+              # The dates each preset covers, for the answer to state (W1).
+              "window_a": {k: preset_window(preset_a)[k] for k in ("start", "end")},
+              "window_b": {k: preset_window(preset_b)[k] for k in ("start", "end")}}
     warning = overlap_warning(preset_a, preset_b)
     if warning:
         header["warning"] = warning

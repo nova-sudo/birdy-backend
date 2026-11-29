@@ -413,8 +413,10 @@ async def get_meta_insights_live(
             "aggregated_metrics": data.get("metrics", {}).get("insights", {}),
         })
 
-    return {"groups": all_results, "total_groups": len(all_results),
-            "window_served": {"start": start_date, "end": end_date, "source": "meta_live"}}
+    from ai.tools import window_check
+    return window_check.stamp({"groups": all_results, "total_groups": len(all_results),
+                               "window_served": {"start": start_date, "end": end_date, "source": "meta_live"}},
+                              start_date, end_date)
 
 
 @mcp.tool(**READ)

@@ -97,7 +97,8 @@ async def leads_by_ad(client: str, start_date: str | None = None, end_date: str 
 
 
 @mcp.tool(**READ, meta=card("funnel"))
-async def funnel(client: str | None = None, start_date: str | None = None, end_date: str | None = None) -> dict:
+async def funnel(client: str | None = None, start_date: str | None = None, end_date: str | None = None,
+                 preset: str | None = None) -> dict:
     """The funnel from ad to sale, built from whatever data exists: impressions -> clicks -> leads (Meta) -> leads matched in Birdy -> contacted -> booked -> showed -> won (CRM and calls), each stage with its share of the stage before and the biggest leak. A client with a Birdy landing page also gets its page funnel (views, form starts, opt-ins) under landing_page.
 
     Use it for "where is the funnel leaking?", "where are we losing the most?", "how does Acme convert from
@@ -109,10 +110,22 @@ async def funnel(client: str | None = None, start_date: str | None = None, end_d
         client: The client's id (from get_client_groups) or its name (a unique part of it is enough). Omit for all.
         start_date: Start of the window, YYYY-MM-DD. Defaults to 7 days before end_date.
         end_date: End of the window, YYYY-MM-DD. Defaults to yesterday (today is still filling in).
+        preset: The window by name instead of dates (last_7d = the 7 complete days ending yesterday, the
+            default; also last_14d, last_30d, this_month, last_month). Use it for "last 7 days".
     """
+    from ai.tools import window_check
     from services import full_funnel
     mongo_client, user_id = get_shared_mongo_client(), _current_user_id()
     db = get_db(mongo_client)
+    start_date, end_date, preset, perr = window_check.resolve(preset, start_date, end_date)
+    if perr:
+        raise ToolError(perr)
+    result = await _funnel(db, mongo_client, user_id, client, start_date, end_date)
+    return window_check.stamp(result, result.get("start"), result.get("end"), preset)
+
+
+async def _funnel(db, mongo_client, user_id, client, start_date, end_date) -> dict:
+    from services import full_funnel
     try:
         start, end = full_funnel.default_window(
             attribution_reports.parse_day(start_date, "start") if start_date else None,
