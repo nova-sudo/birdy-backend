@@ -20,7 +20,9 @@ async def get_call_center_stats(preset: str = "last_7d", group_ids: list[str] | 
     total_leads_all_time is every lead the client has in HotProspector, whatever the preset, so leads_called_rate
     (leads called / all leads: call-center coverage, an operations question, not a media one) is only given for
     preset "maximum" and is null otherwise. Up to 20 clients are returned, busiest first; `total` says how many
-    have data, and group_ids narrows it. Clients without HotProspector data are left out.
+    have data, and group_ids narrows it. `totals` is the sum over every client counted: quote agency totals from
+    it. Counts are summed from the per-day call rows over active clients with a call centre, the same as Bird's
+    Eye and the Dashboard; clients set to "no call centre" are always left out, inactive ones unless named.
 
     Args:
         preset: today, yesterday, last_7d (default), last_14d, last_30d, this_month, last_month, this_quarter, last_quarter, this_year, last_year or maximum.
