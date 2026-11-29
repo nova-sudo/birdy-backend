@@ -149,7 +149,7 @@ async def test_m3_get_budgets_cbo_abo_and_learning(mock_db, meta):
     assert json.loads(meta.gets[0][1]["filtering"]) == [{"field": "effective_status", "operator": "IN",
                                                          "value": ["ACTIVE"]}]
     camps = (await bt.get_budgets(mock_db, U, level="campaign"))["clients"][0]["campaigns"]
-    assert camps[0]["budget_level"] == "CBO" and camps[0]["spend_cap"] is None and camps[1]["budget_level"] == "ABO"
+    assert camps[0]["budget_level"] == "CBO" and camps[0].get("spend_cap") is None and camps[1]["budget_level"] == "ABO"
 
 
 async def test_m3_scoped_client_filters_its_campaigns(mock_db, meta):
@@ -497,7 +497,7 @@ async def test_m15_account_health_flags(mock_db, meta):
     assert "Learning Limited" in issues and not c["healthy"]
     assert c["ads_needing_attention"][0]["review_feedback"] == ["Personal attributes: Ad implies..."]
     assert [s["id"] for s in c["adsets_with_issues"]] == ["s1"] and c["account"]["funding"] == "Visa *1234"
-    assert out["token"]["valid"] is True and out["token"]["flags"][0]["issue"].startswith("Meta connection expires")
+    assert out["owner_login"]["valid"] is True and out["owner_login"]["flags"][0]["issue"].startswith("Meta connection expires")
 
 
 async def test_m15_disabled_account_and_dead_token(mock_db, meta):
@@ -505,7 +505,7 @@ async def test_m15_disabled_account_and_dead_token(mock_db, meta):
     meta.objects[ACT] = {"account_status": 2, "disable_reason": 3, "currency": "GBP"}
     meta.fail["me"] = mb.MetaError("expired", code=190)
     out = await bt.get_account_health(mock_db, U)
-    assert out["token"]["valid"] is False
+    assert out["owner_login"]["valid"] is False
     assert any("DISABLED (RISK_PAYMENT)" in f["issue"] for f in out["clients"][0]["flags"])
 
 

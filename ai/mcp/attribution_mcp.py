@@ -97,28 +97,51 @@ async def leads_by_ad(client: str, start_date: str | None = None, end_date: str 
 
 
 @mcp.tool(**READ, meta=card("funnel"))
-async def funnel(client: str, start_date: str | None = None, end_date: str | None = None) -> dict:
-    """One client's landing-page funnel: views, form starts and opt-ins with the drop-off between stages, the previous period for comparison, and per-day rows. Returns {applicable, ...}; applicable is false, with a reason, for clients whose leads come from Meta Instant Forms or a form tool that sends straight to GoHighLevel (they have no landing page of ours to measure).
+async def funnel(client: str | None = None, start_date: str | None = None, end_date: str | None = None) -> dict:
+    """The funnel from ad to sale, built from whatever data exists: impressions -> clicks -> leads (Meta) -> leads matched in Birdy -> contacted -> booked -> showed -> won (CRM and calls), each stage with its share of the stage before and the biggest leak. A client with a Birdy landing page also gets its page funnel (views, form starts, opt-ins) under landing_page.
 
-    Use it for "how is Acme's landing page converting" or "where do visitors drop off". It is not about
-    which ads produce closes (use get_closes_by_ad) or which ads bring leads (use leads_by_ad).
+    Use it for "where is the funnel leaking?", "where are we losing the most?", "how does Acme convert from
+    click to sale". Omit client for every client, biggest first. It is not about which ads produce closes (use
+    get_closes_by_ad) or which ads bring leads (use leads_by_ad). Money (spend_text, won_revenue_text) is
+    already in the client's currency: quote it as given.
 
     Args:
-        client: The client's id (from get_client_groups) or its name (a unique part of it is enough).
-        start_date: Start of the window, YYYY-MM-DD. Defaults to 30 days before end_date.
-        end_date: End of the window, YYYY-MM-DD. Defaults to today.
+        client: The client's id (from get_client_groups) or its name (a unique part of it is enough). Omit for all.
+        start_date: Start of the window, YYYY-MM-DD. Defaults to 7 days before end_date.
+        end_date: End of the window, YYYY-MM-DD. Defaults to yesterday (today is still filling in).
     """
+    from services import full_funnel
     mongo_client, user_id = get_shared_mongo_client(), _current_user_id()
-    group = await _group(get_db(mongo_client), user_id, client)
+    db = get_db(mongo_client)
     try:
-        end = end_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        start = start_date
-        if not start:
-            end_day = attribution_reports.parse_day(end, "end")
-            start = (datetime.strptime(end_day, "%Y-%m-%d") - timedelta(days=_DEFAULT_FUNNEL_DAYS)).strftime("%Y-%m-%d")
-        return await attribution_reports.funnel_report(group, start, end, mongo_client)
+        start, end = full_funnel.default_window(
+            attribution_reports.parse_day(start_date, "start") if start_date else None,
+            attribution_reports.parse_day(end_date, "end") if end_date else None)
     except AttributionInputError as e:
         raise _bad_input(e)
+    except ValueError:
+        raise ToolError("start must not be after end")
+    group = await _group(db, user_id, client) if client else None
+    out = await full_funnel.build(db, user_id, mongo_client, [group["id"]] if group else None, start, end)
+    if group is None:
+        rows = out["clients"]
+        return {"window": out["window"], "start": start, "end": end, "group_name": "All clients",
+                "agency": full_funnel.agency_totals(rows),
+                "clients": [full_funnel.compact(r) for r in rows[:full_funnel.MAX_CLIENT_ROWS]],
+                "clients_total": len(rows), "definitions": out["definitions"], "basis": out["basis"],
+                **({"errors": out["errors"]} if out.get("errors") else {})}
+    row = (out["clients"] or [{"group_id": group["id"], "group_name": group.get("name"), "stages": []}])[0]
+    result = {**row, "applicable": True, "start": start, "end": end, "window": out["window"],
+              "definitions": out["definitions"], "basis": out["basis"], **({"errors": out["errors"]} if out.get("errors") else {})}
+    try:
+        page = await attribution_reports.funnel_report(group, start, end, mongo_client)
+    except AttributionInputError as e:
+        raise _bad_input(e)
+    if page.get("applicable"):
+        result["landing_page"] = {k: v for k, v in page.items() if k not in ("group_id", "group_name")}
+    else:
+        result["landing_page_note"] = page.get("reason")
+    return result
 
 
 @mcp.tool(**READ)

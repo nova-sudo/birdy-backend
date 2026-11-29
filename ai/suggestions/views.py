@@ -25,8 +25,29 @@ def rule_kind(agent: str | None) -> str | None:
     return None
 
 
+SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+
+
+def spend_at_stake(doc: dict) -> float | None:
+    """The money a suggestion is about, in the client's currency: the spend in the window it judged (QA2 D9).
+    None when the finding carries none."""
+    ev = doc.get("evidence") or {}
+    for k in ("spend_at_stake", "spend_now", "spend"):
+        v = ev.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return round(float(v), 2)
+    return None
+
+
+def by_impact(docs: list[dict]) -> list[dict]:
+    """Most severe first, then most spend at stake, then newest (the order they came in)."""
+    return sorted(docs, key=lambda d: (SEVERITY_RANK.get(str(d.get("severity") or "MEDIUM").upper(), 2),
+                                       -(spend_at_stake(d) or 0.0)))
+
+
 def suggestion_to_api(doc: dict) -> dict:
     return {
+        "spend_at_stake": spend_at_stake(doc),
         "id": doc.get("id"),
         "status": doc.get("status", store.STATUS_OPEN),
         "applied_count": len(doc.get("applied_targets") or []),
@@ -54,7 +75,7 @@ def suggestion_to_api(doc: dict) -> dict:
 
 
 async def list_open(db, user_id: str, limit: int = 50) -> list[dict]:
-    return await store.list_open_suggestions(db, user_id, limit=limit)
+    return by_impact(await store.list_open_suggestions(db, user_id, limit=limit))
 
 
 async def list_recent_applied(db, user_id: str) -> list[dict]:

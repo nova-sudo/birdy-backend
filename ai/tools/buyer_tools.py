@@ -5,7 +5,8 @@ Marketing Guru's media-buying reads (QA brief 2026-11-29, M3 M4 M11 M12 M13 M15)
 applies an owner-approved Meta change (M14).
 
 Reads (every one takes group_ids, pinned server-side in a one-client run):
-  get_budget_pacing       month-to-date spend against each client's monthly budget (cached, no Meta call)
+  get_budget_pacing       month-to-date spend against each client's monthly budget, or its live Meta daily
+                          budgets (CBO and ABO) when it has no monthly target; one short row per client
   get_budgets             live: campaign or ad set budgets, CBO/ABO, daily/lifetime, remaining, spend cap,
                           bid strategy; ad sets also learning phase and delivery issues
   get_ad_daily_series     live: per-ad daily spend/leads/CPL/CTR, lifetime frequency, creative age and a
@@ -103,10 +104,81 @@ def _client(g: dict) -> dict:
 
 # ── M3: pacing ───────────────────────────────────────────────────────────────
 
-async def get_budget_pacing(db, user_id, mongo_client=None, group_ids=None, **_):
+PACING_ROWS = 20          # rows listed; the summary counts every client
+PACING_LIVE_CONCURRENCY = 6
+_PACING_FIELDS = ("id,daily_budget,lifetime_budget,effective_status,"
+                  "adsets.limit(100){daily_budget,lifetime_budget,effective_status}")
+
+
+def daily_budget_of(campaigns: list[dict], cur) -> dict:
+    """{daily, cbo, abo, lifetime_only}: today's daily budget across ACTIVE campaigns, in the account currency.
+    A CBO campaign's budget counts once at campaign level; an ABO campaign counts its active ad sets' budgets
+    (D6: ad-set-only reads saw no budget on CBO accounts)."""
+    daily, cbo, abo, lifetime_only = 0.0, 0, 0, 0
+    for c in campaigns:
+        if (c.get("effective_status") or "ACTIVE") != "ACTIVE":
+            continue
+        c_daily = mb.to_major(c.get("daily_budget"), cur)
+        if c_daily or mb.to_major(c.get("lifetime_budget"), cur):
+            cbo += 1
+            daily += c_daily or 0.0
+            lifetime_only += 0 if c_daily else 1
+            continue
+        for a in (c.get("adsets") or {}).get("data") or []:
+            if (a.get("effective_status") or "ACTIVE") != "ACTIVE":
+                continue
+            a_daily = mb.to_major(a.get("daily_budget"), cur)
+            if a_daily or mb.to_major(a.get("lifetime_budget"), cur):
+                abo += 1
+                daily += a_daily or 0.0
+                lifetime_only += 0 if a_daily else 1
+    return {"daily": round(daily, 2), "cbo": cbo, "abo": abo, "lifetime_only": lifetime_only}
+
+
+async def _meta_daily_budgets(db, user_id, mongo_client, groups) -> tuple[dict, str | None]:
+    """{group_id: daily_budget_of(...) with the daily budget in the display currency} for clients with an ad
+    account, read live (one call a client); ({}, reason) without a Meta connection."""
+    import asyncio
+    from ai.tools.display_money import RATE_KEY, annotate_groups
+    accounts = [g for g in groups if g.get("meta_ad_account_id")]
+    if not accounts:
+        return {}, None
+    try:
+        token = await _token(db, user_id, mongo_client)
+    except mb.MetaError as e:
+        return {}, e.message
+    await annotate_groups(db, user_id, accounts)
+    gate = asyncio.Semaphore(PACING_LIVE_CONCURRENCY)
+
+    async def one(g):
+        act = str(g["meta_ad_account_id"])
+        act = act if act.startswith("act_") else f"act_{act}"
+        cur = g.get("ad_account_currency")
+        async with gate:
+            try:
+                rows = await mb.graph_list(f"{act}/campaigns", {
+                    "fields": _PACING_FIELDS,
+                    **mb.filtering(mb.campaign_scope(g, "id"), ("effective_status", "IN", ["ACTIVE"]))}, token)
+            except mb.MetaError as e:
+                return g["id"], {"error": e.message}
+            except Exception as e:  # one account must not sink the read
+                return g["id"], {"error": str(e)[:120]}
+        b = daily_budget_of(rows, cur)
+        b["daily"] = round(b["daily"] * (g.get(RATE_KEY) or 1.0), 2)
+        return g["id"], b
+
+    return dict(await asyncio.gather(*(one(g) for g in accounts))), None
+
+
+async def budget_pacing(db, user_id, mongo_client=None, group_ids=None, read_meta=True) -> dict:
+    """Pacing for every client, compact: one short row per client (D6). The budget is the monthly_spend
+    target, else this month at the active Meta daily budgets (CBO campaigns and ABO ad sets) when Meta can be
+    read. Spend is the cached month to date, in the owner's currency."""
+    import calendar
     from ai.mcp.pacing_mcp import PRESET, pace_row
     from ai.tools.derived_metrics import _safe_float
     today = datetime.now(timezone.utc).date()
+    days = calendar.monthrange(today.year, today.month)[1]
     q = {"user_id": user_id}
     if group_ids:
         q["id"] = {"$in": list(group_ids)}
@@ -114,26 +186,62 @@ async def get_budget_pacing(db, user_id, mongo_client=None, group_ids=None, **_)
         q["client_status"] = {"$ne": "Inactive"}
     groups = await db["client_groups"].find(
         q, {"id": 1, "name": 1, "targets.monthly_spend": 1, "facebook_cache.currency": 1, "ad_account_currency": 1,
+            "meta_ad_account_id": 1, "meta_campaign_ids": 1,
             f"facebook_cache.presets.{PRESET}.metrics.insights.spend": 1,
             f"facebook_cache.{PRESET}.metrics.insights.spend": 1, "_id": 0}).to_list(None)
+    need_meta = [g for g in groups if not _safe_float((g.get("targets") or {}).get("monthly_spend"))]
+    meta, meta_error = (await _meta_daily_budgets(db, user_id, mongo_client, need_meta)) if read_meta else ({}, None)
     clients = []
     for g in groups:
         fb = g.get("facebook_cache") or {}
         bucket = (fb.get("presets") or {}).get(PRESET) or fb.get(PRESET) or {}
         spend = _safe_float(((bucket.get("metrics") or {}).get("insights") or {}).get("spend")) or 0.0
         budget = _safe_float((g.get("targets") or {}).get("monthly_spend")) or None
-        clients.append({"client": _client(g), "currency": fb.get("currency") or g.get("ad_account_currency"),
-                        **pace_row(spend, budget, today)})
-    clients.sort(key=lambda c: (c["budget"] is None, -((c["used_pct"] or 0) - c["expected_pct"]), -c["spend"]))
+        source, daily = ("monthly_target" if budget else None), None
+        b = meta.get(g.get("id")) or {}
+        if not budget and b.get("daily"):
+            daily = b["daily"]
+            budget, source = round(daily * days, 2), "meta_daily_budgets"
+        row = pace_row(spend, budget, today)
+        compact = {"client": _client(g),
+                   "currency": fb.get("currency") or g.get("ad_account_currency"),
+                   "spend": row["spend"], "budget": budget, "budget_source": source, "used_pct": row["used_pct"],
+                   "projected": row["projected"], "status": row["status"], "runs_out_on": row["runs_out_on"]}
+        if daily is not None:
+            compact["daily_budget"] = daily
+        if b.get("error"):
+            compact["meta_error"] = b["error"][:80]
+        clients.append(compact)
+    currencies = {c["currency"] for c in clients}
+    expected = round((today.day - 0.5) / days * 100, 1)
+    clients.sort(key=lambda c: (c["budget"] is None, -((c["used_pct"] or 0) - expected), -c["spend"]))
     with_budget = [c for c in clients if c["budget"]]
-    return {
-        "month": today.strftime("%Y-%m"), "day": today.day, "clients_total": len(clients),
-        "clients": clients,
+    # Short rows (the whole agency has to fit one result): nulls left out, one currency stated once.
+    shown = [{k: v for k, v in c.items() if v is not None and not (k == "currency" and len(currencies) == 1)}
+             for c in clients[:PACING_ROWS]]
+    out = {
+        **({"currency": next(iter(currencies))} if len(currencies) == 1 else {}),
+        "month": today.strftime("%Y-%m"), "day": today.day, "days_in_month": days, "expected_pct": expected,
+        "window": {"start": today.replace(day=1).isoformat(), "end": today.isoformat(), "includes_today": True,
+                   "source": f"cache:{PRESET}"},
+        "clients_total": len(clients), "clients_shown": len(shown), "clients": shown,
         "summary": {s: sum(1 for c in with_budget if c["status"] == s) for s in ("over", "on_pace", "under")}
-        | {"no_budget": len(clients) - len(with_budget)},
-        "basis": ("Month-to-date spend from the cached this-month numbers against each client's monthly_spend "
-                  "target. budget null = no monthly budget set. Every client is listed; say how many."),
+        | {"no_budget": len(clients) - len(with_budget),
+           "from_meta_budgets": sum(1 for c in clients if c["budget_source"] == "meta_daily_budgets")},
+        "basis": ("Month-to-date spend (cached this_month, owner's currency) against the monthly_spend target, or, "
+                  "with no target, this month at the client's active Meta daily budgets (CBO campaign budgets "
+                  "plus ABO ad set budgets; budget_source says which). no_budget: neither exists. summary counts "
+                  "every client; clients lists the first clients_shown."),
     }
+    if len(clients) > len(shown):
+        out["more"] = f"{len(clients) - len(shown)} more clients are counted in summary; pass group_ids to list them."
+    if meta_error:
+        out["meta_note"] = f"Meta budgets were not read ({meta_error}); only monthly targets count."
+    return out
+
+
+async def get_budget_pacing(db, user_id, mongo_client=None, group_ids=None, **_):
+    return await budget_pacing(db, user_id, mongo_client, group_ids)
 
 
 # ── M3: budgets (+ M7 learning / issues on ad sets) ──────────────────────────
@@ -187,9 +295,45 @@ def adset_budget_row(a: dict, cur) -> dict:
     return row
 
 
-async def get_budgets(db, user_id, mongo_client=None, level="adset", group_ids=None, include_paused=False, **_):
+BUDGET_ROWS_MULTI = 5   # rows a client when several clients are read: the result has to fit (D6)
+
+
+_BRIEF_KEYS = ("id", "name", "status", "budget_level", "budget_type", "daily_budget", "lifetime_budget",
+               "campaign_daily_budget", "campaign_lifetime_budget", "spend", "impressions", "leads")
+
+
+def _drop_empty(row: dict, brief: bool = False) -> dict:
+    """The row without empty fields; `brief` (several clients in one result) keeps only budget and spend, with
+    learning as its status and issues as a count."""
+    out = {k: v for k, v in row.items() if v not in (None, [], {})}
+    if brief:
+        short = {k: out[k] for k in _BRIEF_KEYS if k in out}
+        if (out.get("learning") or {}).get("status"):
+            short["learning"] = out["learning"]["status"]
+        if out.get("issues"):
+            short["issues"] = len(out["issues"])
+        return short
+    return out
+
+
+async def _window_spend(g, token, level, start, end) -> dict:
+    """{object id: {spend, impressions, leads}} for the window at `level`, every status (a paused ad set's
+    spend still counts toward its campaign)."""
+    key = f"{level}_id"
+    rows = await mb.graph_list(f"{g['act']}/insights", {
+        "level": level, "fields": f"{key},spend,impressions,actions", **_time_range(start, end),
+        **mb.filtering(mb.campaign_scope(g))}, token, max_pages=5)
+    return {str(r.get(key)): {"spend": round(mb.num(r.get("spend")), 2), "impressions": int(mb.num(r.get("impressions"))),
+                              "leads": _leads(r)} for r in rows if r.get(key)}
+
+
+async def get_budgets(db, user_id, mongo_client=None, level="adset", group_ids=None, include_paused=False,
+                      start_date=None, end_date=None, **_):
     if level not in ("campaign", "adset"):
         return _fail("level must be campaign or adset")
+    start, end, err = window(start_date, end_date, default_days=7)
+    if err:
+        return _fail(err)
     groups, note = await _accounts(db, user_id, group_ids)
     if not groups:
         return _fail("No client with a Meta ad account matches.")
@@ -198,6 +342,7 @@ async def get_budgets(db, user_id, mongo_client=None, level="adset", group_ids=N
     except mb.MetaError as e:
         return _fail(e.message)
     statuses = None if include_paused else ["ACTIVE"]
+    per_client = MAX_ROWS if len(groups) == 1 else BUDGET_ROWS_MULTI
     out, errors = [], []
     for g in groups:
         cur = g.get("currency")
@@ -215,6 +360,16 @@ async def get_budgets(db, user_id, mongo_client=None, level="adset", group_ids=N
         except mb.MetaError as e:
             errors.append({"client": _client(g), "error": e.message})
             continue
+        # Every row carries its own spend for the window, CBO ad sets too (D2: they showed only "the
+        # campaign holds the budget" and no spend, though Meta had 90.97 + 25.64 on them).
+        try:
+            spend = await _window_spend(g, token, level, start, end)
+        except mb.MetaError as e:
+            spend = None
+            errors.append({"client": _client(g), "error": f"spend not read: {e.message}"})
+        for i in items:
+            if spend is not None:
+                i.update(spend.get(str(i["id"])) or {"spend": 0.0, "impressions": 0, "leads": 0})
         total_daily = sum((i.get("daily_budget") or i.get("campaign_daily_budget") or 0) for i in items
                           if level == "campaign" or i["budget_level"] == "ABO")
         if level == "adset":   # a CBO campaign's daily budget counts once, not once per ad set
@@ -223,13 +378,30 @@ async def get_budgets(db, user_id, mongo_client=None, level="adset", group_ids=N
                 if i["budget_level"] == "CBO" and i["campaign"]["id"] not in seen:
                     seen.add(i["campaign"]["id"])
                     total_daily += i.get("campaign_daily_budget") or 0
-        out.append({"client": _client(g), "currency": cur, "ad_account_id": g["act"], level + "s": items[:MAX_ROWS],
-                    "count": len(items), "total_daily_budget": round(total_daily, 2)})
+        items.sort(key=lambda i: -(i.get("spend") or 0))
+        entry = {"client": _client(g), "currency": cur, "ad_account_id": g["act"],
+                 level + "s": [_drop_empty(i, brief=len(groups) > 1) for i in items[:per_client]],
+                 "count": len(items), "total_daily_budget": round(total_daily, 2)}
+        if spend is not None:
+            listed = {str(i["id"]) for i in items}
+            window_total = round(sum(v["spend"] for v in spend.values()), 2)
+            entry["window_spend"] = window_total
+            unlisted = round(sum(v["spend"] for k, v in spend.items() if k not in listed), 2)
+            if unlisted > 0.01:
+                entry["spend_not_listed"] = unlisted
+                entry["spend_not_listed_note"] = (f"{level}s not in this list (paused, ended or deleted) spent this "
+                                                  "in the window; the rows plus this add up to window_spend.")
+            hidden = round(sum(i.get("spend") or 0 for i in items[per_client:]), 2)
+            if hidden > 0.01:
+                entry["more_rows"] = {"rows": len(items) - per_client, "spend": hidden}
+        out.append(entry)
     return {"ok": True, "level": level, "status_filter": "all" if include_paused else "ACTIVE only",
-            "clients": out, "errors": errors, "note": note,
+            "window": {"start_date": start, "end_date": end}, "clients": out, "errors": errors, "note": note,
             "basis": ("Live from Meta. CBO = campaign budget (Advantage campaign budget), ABO = ad set budgets. "
-                      "Money is in each account's currency. learning.status: LEARNING, SUCCESS (exited) or FAIL "
-                      "(Learning Limited); null = Meta returned none.")}
+                      "spend / impressions / leads are each row's own for window (CBO ad sets included). "
+                      "Biggest spend first. Money is in each account's currency. learning.status: LEARNING, "
+                      "SUCCESS (exited) or FAIL (Learning Limited). With several clients each row is brief "
+                      "(budget and spend); pass one client's group_ids for learning details and delivery issues.")}
 
 
 # ── M11: ad-level daily series and fatigue ───────────────────────────────────
@@ -422,14 +594,36 @@ def _pct_text(ch: dict | None, key: str) -> str:
     return f"{v:+.0f}%"
 
 
+def _money_text(v, currency) -> str | None:
+    from ai.suggestions.agents.useless_ad_purger import _symbol
+    return None if v is None else f"{_symbol(currency)}{v:,.2f}"
+
+
 def _ad_table(rows: list, per_side: int = 3) -> list:
-    """Up to three kill and three scale candidates, biggest spend first, as table rows."""
+    """Up to three kill and three scale candidates, biggest spend first, as table rows. spend is the window's
+    money and impressions its count (QA2 D8: the Spend column used to hold the spend % change, and
+    impressions were not in the table, so rows cut from `ads` had none); the changes sit in *_change."""
     picked = ([r for r in rows if r["signal"] == "kill_candidate"][:per_side]
               + [r for r in rows if r["signal"] == "scale_candidate"][:per_side])
     return [{"ad": f"{r['ad']} · {r['client']}", "call": "kill" if r["signal"] == "kill_candidate" else "scale",
-             "leads": _pct_text(r["change"], "leads_pct"), "cpl": _pct_text(r["change"], "cpl_pct"),
-             "spend": _pct_text(r["change"], "spend_pct"), "cpl_now": r["now"]["cpl"], "target_cpl": r["target_cpl"]}
+             "spend": _money_text(r["now"]["spend"], r.get("currency")), "impressions": int(r["now"]["impressions"]),
+             "leads": int(r["now"]["leads"]), "cpl": _money_text(r["now"]["cpl"], r.get("currency")),
+             "target_cpl": _money_text(r["target_cpl"], r.get("currency")),
+             "spend_change": _pct_text(r["change"], "spend_pct"), "leads_change": _pct_text(r["change"], "leads_pct"),
+             "cpl_change": _pct_text(r["change"], "cpl_pct")}
             for r in picked]
+
+
+async def _display_currencies(db, user_id, group_ids) -> dict:
+    """{group_id: the currency its cached Meta money is in} (the owner's, after the refresh converts)."""
+    q = {"user_id": user_id}
+    if group_ids:
+        q["id"] = {"$in": list(group_ids)}
+    owner = (await db["users"].find_one({"user_id": user_id}, {"default_currency": 1, "_id": 0}) or {}).get("default_currency")
+    out = {}
+    async for g in db["client_groups"].find(q, {"_id": 0, "id": 1, "facebook_cache.currency": 1, "ad_account_currency": 1}):
+        out[g["id"]] = (g.get("facebook_cache") or {}).get("currency") or owner or g.get("ad_account_currency")
+    return out
 
 
 async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_date=None, end_date=None,
@@ -456,6 +650,7 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
     before_rows = before_rows or {}
     unread = {e.split(":", 1)[0] for e in before_errors}  # clients whose previous window failed
     targets = {t["client_group_id"]: t.get("target") for t in await cpl_targets.targets_for(db, user_id, group_ids)}
+    currencies = await _display_currencies(db, user_id, group_ids)
 
     zero = pw.totals({})
     days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
@@ -485,7 +680,7 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
             ch.pop("leads_delta", None)
         target = targets.get(gid)
         rows.append({"ad": r.get("name"), "ad_id": r.get("id"), "client": name, "client_group_id": gid,
-                     "status": r.get("status"),
+                     "status": r.get("status"), "currency": currencies.get(gid),
                      "now": {k: now[k] for k in ("spend", "leads", "cpl", "impressions")},
                      "before": {k: before[k] for k in ("spend", "leads", "cpl")} if before else None,
                      "days_live": live_days(r.get("id")),
@@ -527,8 +722,9 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
                   f"{SCALE_CPL_RISE_PCT}%; hold = in between; no_target = no CPL target or band to judge against. "
                   "target_cpl is the client's own target, else the top of its derived band (get_cpl_targets). "
                   "Counts cover every ad with spend in the window. `table` is the answer's table (one row per ad, "
-                  "kill then scale), `bucket_line` its bucket line, word for word, and `bucket_lists` the ads in "
-                  "each bucket: put an ad only under the bucket it is listed in; quote only these figures."),
+                  "kill then scale: spend, impressions, leads and cpl are the window's own figures in the client's "
+                  "currency, *_change the % changes), `bucket_line` its bucket line, word for word, and `bucket_lists` "
+                  "the ads in each bucket: put an ad only under the bucket it is listed in; quote only these figures."),
     }
     if errors or before_errors:
         out["errors"] = [*errors, *before_errors][:5]
@@ -673,15 +869,71 @@ async def _token_state(mongo_client, user_id, token) -> dict:
     return out
 
 
+STALE_REFRESH_HOURS = 26
+_ACCESS_ERRORS = ("#200", "(#10)", "code\":190", "auth/permission", "not grant", "expired", "reconnect")
+
+
+def _short_error(text) -> str | None:
+    if not text:
+        return None
+    t = str(text)
+    if "NOT grant" in t or "#200" in t:
+        return "Birdy's Meta login no longer has ads_read on this ad account (the account owner removed access)"
+    if "190" in t or "expired" in t.lower():
+        return "Meta token for this ad account expired: reconnect Meta"
+    return t[:140]
+
+
+async def connection_health(db, user_id, group_ids=None) -> dict:
+    """Per-client Meta connection from each client's own sync state (QA2 D5): the owner's login can be valid
+    till January while four ad accounts have lost access. One row per client with an ad account, active or
+    not: ok, no_access (the last refresh failed on permissions or a token error) or stale (no good refresh
+    in STALE_REFRESH_HOURS). No Meta call."""
+    q = {"user_id": user_id, "meta_ad_account_id": {"$nin": [None, ""]}}
+    if group_ids:
+        q["id"] = {"$in": list(group_ids)}
+    now = datetime.utcnow()
+    rows = []
+    async for g in db["client_groups"].find(q, {"_id": 0, "id": 1, "name": 1, "client_status": 1,
+                                                 "meta_token_error": 1, "meta_token_error_at": 1,
+                                                 "meta_refresh_status": 1, "meta_refresh_error": 1,
+                                                 "last_meta_refresh": 1}):
+        err = g.get("meta_refresh_error") if g.get("meta_refresh_status") in ("error", "failed") else None
+        last = g.get("last_meta_refresh")
+        last = last if isinstance(last, datetime) else None
+        if g.get("meta_token_error") or (err and any(k in str(err) for k in _ACCESS_ERRORS)):
+            state = "no_access"
+        elif last is None or (now - last) > timedelta(hours=STALE_REFRESH_HOURS) or err:
+            state = "stale"
+        else:
+            state = "ok"
+        row = {"client": _client(g), "state": state, "active": g.get("client_status") != "Inactive",
+               "last_refresh": last.isoformat(timespec="minutes") if last else None}
+        if state != "ok":
+            row["issue"] = _short_error(err) or ("No Meta refresh since " + row["last_refresh"] if last else
+                                                 "Never refreshed")
+            if g.get("meta_token_error_at"):
+                row["since"] = str(g["meta_token_error_at"])[:16]
+        rows.append(row)
+    rows.sort(key=lambda r: ({"no_access": 0, "stale": 1, "ok": 2}[r["state"]], not r["active"],
+                             (r["client"]["name"] or "").lower()))
+    counts = {k: sum(1 for r in rows if r["state"] == k) for k in ("no_access", "stale", "ok")}
+    return {"counts": counts, "clients": [r for r in rows if r["state"] != "ok"],
+            "ok_clients": counts["ok"],
+            "basis": ("Each client's own Meta sync: no_access = its last refresh failed on permissions or an "
+                      "expired token, stale = no good refresh in the last day. Covers inactive clients too.")}
+
+
 async def get_account_health(db, user_id, mongo_client=None, group_ids=None, **_):
+    connections = await connection_health(db, user_id, group_ids)
     groups, note = await _accounts(db, user_id, group_ids)
     if not groups:
-        return _fail("No client with a Meta ad account matches.")
+        return _fail("No client with a Meta ad account matches.", connections=connections)
     mongo_client = mongo_client or db.client
     try:
         token = await mb.token_for(mongo_client, user_id)
     except mb.MetaError as e:
-        return _fail(e.message, token={"valid": False})
+        return _fail(e.message, token={"valid": False}, connections=connections)
     tok = await _token_state(mongo_client, user_id, token)
     token_flags = []
     if tok["valid"] is False:
@@ -694,7 +946,7 @@ async def get_account_health(db, user_id, mongo_client=None, group_ids=None, **_
         try:
             acc = await mb.graph_get(g["act"], {"fields": _ACCOUNT_FIELDS}, token)
         except mb.MetaError as e:
-            errors.append({"client": _client(g), "error": e.message})
+            errors.append({"client": _client(g), "error": _short_error(e.message) or e.message})
             continue
         cur = acc.get("currency") or cur
         summary, flags = account_flags(acc, cur)
@@ -730,11 +982,16 @@ async def get_account_health(db, user_id, mongo_client=None, group_ids=None, **_
                     "flags": flags, "ads_needing_attention": ads[:MAX_ROWS], "adsets_with_issues": adsets[:MAX_ROWS],
                     "healthy": not any(f["severity"] in ("critical", "warning") for f in flags)})
     out.sort(key=lambda c: (c["healthy"], -len(c["flags"])))
-    return {"ok": True, "checked_at": mb.now_iso(), "token": {**tok, "flags": token_flags}, "clients": out,
-            "errors": errors, "note": note,
+    return {"ok": True, "checked_at": mb.now_iso(),
+            "connections": connections,
+            "owner_login": {**tok, "flags": token_flags,
+                            "note": ("The owner's own Meta login only. Whether Birdy can still read each client's "
+                                     "ad account is in connections: never say every client is connected from "
+                                     "this alone.")},
+            "clients": out, "errors": errors, "note": note,
             "basis": ("Live from Meta: account status and disable reason, spend cap used, payment method, ads in "
                       "review / rejected / with issues (with Meta's review feedback), ad sets with delivery issues "
-                      "or Learning Limited, and whether the Meta connection works.")}
+                      "or Learning Limited. connections: each client's own sync state, every client.")}
 
 
 # ── M13: lead quality and cost per booked call by ad ─────────────────────────
@@ -820,9 +1077,46 @@ async def _spend_by(db, user_id, mongo_client, groups, level, start, end) -> tup
     return spend, errors
 
 
+async def lead_states(db, user_id, leads: list[dict]) -> tuple[list[dict], dict | None, dict | None]:
+    """Each lead's CRM and call state now, in the order given: {in_crm, called, connected, booked, showed, won,
+    closed, revenue}, plus the booked and closed definitions from Sales Coach's setup. Shared by
+    get_lead_quality_by_ad and the full funnel (services/full_funnel.py)."""
+    from ai.team import setup as team_setup
+    settings = await team_setup.sales_coach_settings(db, user_id)
+    defs = settings.get("outcomes") or {}
+    booked_def, closed_def = defs.get("booked"), defs.get("closed")
+    contacts = await _contacts(db, user_id, [l["ghl_contact_id"] for l in leads if l.get("ghl_contact_id")])
+    stages = await _stage_names(db, user_id)
+    calls = await _calls_by_key(db, user_id, {k for l in leads for k in l.get("match_keys") or []})
+    out = []
+    for l in leads:
+        c = contacts.get(l.get("ghl_contact_id")) or {}
+        tags = c.get("tags") or l.get("ghl_tags") or []
+        opps = [o for o in c.get("opportunities") or [] if isinstance(o, dict)]
+        stage_ids = [o.get("pipelineStageId") or o.get("pipeline_stage_id") for o in opps]
+        n_calls = n_conn = 0
+        for k in l.get("match_keys") or []:
+            if k in calls:
+                n_calls, n_conn = calls[k]
+                break
+        booked = _matches(booked_def, tags, stage_ids)
+        if booked is None:   # no definition: an appointment-like stage or tag
+            booked = any("book" in _norm(stages.get(s)) or "appoint" in _norm(stages.get(s)) for s in stage_ids) \
+                or any("book" in _norm(t) or "appoint" in _norm(t) for t in tags)
+        status = l.get("ghl_opportunity_status") or ""
+        closed = _matches(closed_def, tags, stage_ids)
+        out.append({
+            "in_crm": bool(l.get("ghl_matched")), "called": bool(n_calls), "connected": bool(n_conn),
+            "booked": bool(booked),
+            "showed": any(_is_showed(stages.get(s)) for s in stage_ids) or any(_is_showed(t) for t in tags),
+            "won": status == "won", "closed": bool(closed if closed is not None else status == "won"),
+            "revenue": mb.num(l.get("ghl_opportunity_value")) if status == "won" else 0.0,
+        })
+    return out, booked_def, closed_def
+
+
 async def get_lead_quality_by_ad(db, user_id, mongo_client=None, level="ad", group_ids=None, start_date=None,
                                  end_date=None, limit=15, **_):
-    from ai.team import setup as team_setup
     from services.ad_leads import fetch_ad_leads
     if level not in _LQ_LEVELS:
         return _fail(f"level must be one of {sorted(_LQ_LEVELS)}")
@@ -838,15 +1132,10 @@ async def get_lead_quality_by_ad(db, user_id, mongo_client=None, level="ad", gro
         leads = await fetch_ad_leads(user_id, group_ids or None, start, end, mongo_client)
     except ValueError as e:
         return _fail(str(e))
-    settings = await team_setup.sales_coach_settings(db, user_id)
-    defs = settings.get("outcomes") or {}
-    booked_def, closed_def = defs.get("booked"), defs.get("closed")
-    contacts = await _contacts(db, user_id, [l["ghl_contact_id"] for l in leads if l.get("ghl_contact_id")])
-    stages = await _stage_names(db, user_id)
-    calls = await _calls_by_key(db, user_id, {k for l in leads for k in l.get("match_keys") or []})
+    states, booked_def, closed_def = await lead_states(db, user_id, leads)
     id_field, name_field = _LQ_LEVELS[level]
     buckets: dict[str, dict] = {}
-    for l in leads:
+    for l, st in zip(leads, states):
         key = l.get(id_field)
         if not key:
             continue
@@ -854,32 +1143,9 @@ async def get_lead_quality_by_ad(db, user_id, mongo_client=None, level="ad", gro
                                      "leads": 0, "in_crm": 0, "called": 0, "connected": 0, "booked": 0,
                                      "showed": 0, "won": 0, "closed": 0, "revenue": 0.0})
         b["leads"] += 1
-        c = contacts.get(l.get("ghl_contact_id")) or {}
-        tags = c.get("tags") or l.get("ghl_tags") or []
-        opps = [o for o in c.get("opportunities") or [] if isinstance(o, dict)]
-        stage_ids = [o.get("pipelineStageId") or o.get("pipeline_stage_id") for o in opps]
-        if l.get("ghl_matched"):
-            b["in_crm"] += 1
-        n_calls = n_conn = 0
-        for k in l.get("match_keys") or []:
-            if k in calls:
-                n_calls, n_conn = calls[k]
-                break
-        b["called"] += 1 if n_calls else 0
-        b["connected"] += 1 if n_conn else 0
-        booked = _matches(booked_def, tags, stage_ids)
-        if booked is None:   # no definition: an appointment-like stage or tag
-            booked = any("book" in _norm(stages.get(s)) or "appoint" in _norm(stages.get(s)) for s in stage_ids) \
-                or any("book" in _norm(t) or "appoint" in _norm(t) for t in tags)
-        b["booked"] += 1 if booked else 0
-        if any(_is_showed(stages.get(s)) for s in stage_ids) or any(_is_showed(t) for t in tags):
-            b["showed"] += 1
-        status = l.get("ghl_opportunity_status") or ""
-        if status == "won":
-            b["won"] += 1
-            b["revenue"] += mb.num(l.get("ghl_opportunity_value"))
-        closed = _matches(closed_def, tags, stage_ids)
-        b["closed"] += 1 if (closed if closed is not None else status == "won") else 0
+        for k in ("in_crm", "called", "connected", "booked", "showed", "won", "closed"):
+            b[k] += 1 if st[k] else 0
+        b["revenue"] += st["revenue"]
     groups = await mb.client_accounts(db, user_id, group_ids)
     spend, errors = await _spend_by(db, user_id, mongo_client, groups[:MAX_LIVE_CLIENTS], level, start, end) \
         if buckets else ({}, [])
@@ -935,17 +1201,21 @@ def register_buyer_tools(reg=registry):
     reg.register("get_budget_pacing",
                  "This month's budget pacing per client: month-to-date spend against the client's monthly budget "
                  "(monthly_spend target) next to how far through the month we are, with projected month-end spend "
-                 "and the day the budget runs out. Lists every client; cached numbers, no Meta call.",
+                 "and the day the budget runs out. With no monthly target the budget is this month at the active "
+                 "Meta daily budgets (CBO campaign + ABO ad set budgets; budget_source says which). One short row per "
+                 "client (first 20 listed, summary counts all).",
                  {"type": "object", "properties": {"group_ids": GROUP_IDS}}, get_budget_pacing)
     reg.register("get_budgets",
                  "Live budgets from Meta. level campaign: each campaign's CBO/ABO, daily or lifetime budget, budget "
                  "remaining, spend cap and bid strategy. level adset: each ad set's budget (or its campaign's when "
                  "CBO), bid strategy and amount, optimization goal, learning phase (LEARNING / SUCCESS / FAIL = "
-                 "Learning Limited) and delivery issues. Active only unless include_paused.",
+                 "Learning Limited) and delivery issues. Every row has its own spend, impressions and leads for the "
+                 "window (default the last 7 full days), CBO ad sets included. Active only unless include_paused.",
                  {"type": "object", "properties": {
                      "level": {"type": "string", "enum": ["campaign", "adset"], "description": "Default adset"},
                      "group_ids": GROUP_IDS,
-                     "include_paused": {"type": "boolean", "description": "Also paused ones. Default false."}}},
+                     "include_paused": {"type": "boolean", "description": "Also paused ones. Default false."},
+                     **DATES}},
                  get_budgets)
     reg.register("get_ad_daily_series",
                  "Ad-level daily series from Meta for creative fatigue: per ad per day spend, leads, CPL, CTR and "
@@ -982,10 +1252,11 @@ def register_buyer_tools(reg=registry):
                  get_breakdowns)
     reg.register("get_account_health",
                  "Ad account health and delivery diagnostics, live from Meta: account status and disable reason, "
-                 "spend cap used, payment method and balance due, whether the Meta connection works and when it "
-                 "expires, ads rejected / in review / with issues (with Meta's review feedback), and ad sets with "
-                 "delivery issues or Learning Limited. Use for 'why is nothing spending', 'any rejected ads', "
-                 "'account problems'.",
+                 "spend cap used, payment method and balance due, ads rejected / in review / with issues (with "
+                 "Meta's review feedback), and ad sets with delivery issues or Learning Limited. connections gives "
+                 "every client's own Meta connection (ok / no_access / stale, from its last sync, inactive clients "
+                 "included); owner_login is only the owner's own login. Use for 'why is nothing spending', 'any "
+                 "rejected ads', 'account problems', 'are all accounts connected'.",
                  {"type": "object", "properties": {"group_ids": GROUP_IDS}}, get_account_health)
     reg.register("get_lead_quality_by_ad",
                  "Lead quality per ad (or ad set / campaign): leads, how many Hot Prospector called and connected "

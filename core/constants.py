@@ -242,12 +242,13 @@ GHL_PRESET_DATE_RANGE = {
 # ---------------------------------------------------------------------------
 
 
-def ghl_date_bounds(preset_key: str):
+def ghl_date_bounds(preset_key: str, today=None):
     """
     Convert a preset key to (start_iso, end_iso) date strings (yyyy-mm-dd).
-    Returns (None, None) for 'maximum' (all-time).
+    Returns (None, None) for 'maximum' (all-time). `today` (a date) gives the bounds as of
+    that day, e.g. the ad account's own date when Meta resolved the preset.
     """
-    today = _date.today()
+    today = today or _date.today()
     spec = GHL_PRESET_DATE_RANGE.get(preset_key)
     if spec is None:
         return None, None
@@ -409,3 +410,26 @@ OPERATOR_LABELS = {
     "pct_drop": "↓ %",
     "pct_rise": "↑ %",
 }
+
+
+def account_today(tz_name, now=None):
+    """The ad account's current date: Meta resolves a date_preset in the account's timezone, so last_7d
+    fetched at 01:00 UTC for a Los Angeles account still ends on the UTC day before. Server date when the
+    timezone is unknown."""
+    from datetime import timezone as _tz
+    now = now or _datetime.now(_tz.utc)
+    if tz_name:
+        try:
+            from zoneinfo import ZoneInfo
+            return now.astimezone(ZoneInfo(tz_name)).date()
+        except Exception:
+            pass
+    return now.date() if now.tzinfo else _date.today()
+
+
+def stamped_window(preset_key: str, tz_name=None, now=None) -> dict:
+    """{start, end, as_of}: the dates a preset fetched now covers in the account's timezone (QA2 D2), stored
+    on each cached bucket so a reader can tell when the cache no longer covers the dates it would state."""
+    day = account_today(tz_name, now)
+    start, end = ghl_date_bounds(preset_key, day)
+    return {"start": start, "end": end or day.isoformat(), "as_of": day.isoformat()}

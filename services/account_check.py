@@ -18,6 +18,7 @@ from datetime import date, datetime, timedelta, timezone
 from ai.agents.store import CARDS
 from ai.suggestions.agents.useless_ad_purger import _symbol
 from ai.tools import multi_window_tools as mw
+from ai.tools.display_money import annotate_groups, currency_of
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +72,7 @@ def _attention(c: dict) -> tuple[str, list[str]]:
 def _blank(group: dict) -> dict:
     return {
         "client": {"id": group.get("id"), "name": group.get("name")},
-        "currency": group.get("ad_account_currency"),
+        "currency": currency_of(group),
         "spend": None, "leads": None, "cpl": None,
         "target_cpl": (group.get("targets") or {}).get("cpl"),
         "prior": {"spend": None, "leads": None, "cpl": None},
@@ -153,6 +154,8 @@ async def build_account_check(db, mongo_client, user_id: str, days: int = 7) -> 
          "targets": 1, "_id": 0},
     ).to_list(None)
 
+    # Spend in the owner's currency, the one targets are set in (D1).
+    await annotate_groups(db, user_id, groups)
     token = None
     if any(g.get("meta_ad_account_id") for g in groups):
         token = ((await mw.get_facebook_token(user_id, mongo_client)) or {}).get("access_token")

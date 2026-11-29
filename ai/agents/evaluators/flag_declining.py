@@ -14,6 +14,10 @@ from ai.suggestions.contracts import SEVERITY_MEDIUM, Evidence, Finding, Stat
 KIND = "flag_declining"
 
 
+def _d(day: date) -> str:
+    return f"{day.day} {day.strftime('%b')}"
+
+
 def _merge_params(rule: dict, client: ClientCtx) -> dict:
     overrides = (rule.get("client_overrides") or {}).get(client.client_group_id, {})
     return {**DEFAULT_PARAMS[KIND], **(rule.get("params") or {}), **overrides}
@@ -24,15 +28,20 @@ def evaluate(rule: dict, client: ClientCtx, ad_days: dict[str, list[AdDay]],
              *, near_miss: bool = False) -> list[Finding]:
     p = _merge_params(rule, client)
     w = int(p["window_days"])
-    now_start = as_of - timedelta(days=w - 1)
+    # Complete days only (QA2 D4): the run happens in the morning, so `as_of` itself has a few hours of
+    # data. Counting it made "this week" six days and a morning against a full seven.
+    last = as_of - timedelta(days=1)
+    now_start = last - timedelta(days=w - 1)
     prev_start = now_start - timedelta(days=w)
+    prev_end = now_start - timedelta(days=1)
+    span = f"{_d(now_start)}–{_d(last)} vs {_d(prev_start)}–{_d(prev_end)}"
     sym = client.currency_symbol
 
     # campaign_id -> [spend_now, leads_now, spend_prev, leads_prev, name]
     agg: dict[str, list] = {}
     for rows in ad_days.values():
         for r in rows:
-            if r.day > as_of or r.day < prev_start or not r.campaign_id:
+            if r.day > last or r.day < prev_start or not r.campaign_id:
                 continue
             a = agg.setdefault(r.campaign_id, [0.0, 0, 0.0, 0, ""])
             if r.day >= now_start:
@@ -72,8 +81,8 @@ def evaluate(rule: dict, client: ClientCtx, ad_days: dict[str, list[AdDay]],
             severity=SEVERITY_MEDIUM,
             title=(f"No leads this week after {leads_prev} last week" if no_leads_now
                    else f"CPL up {pct}% week on week"),
-            description=(f"{sym}{cpl_prev:.2f} CPL → {sym}{spend_now:.0f} spent, 0 leads · {label}" if no_leads_now
-                         else f"{sym}{cpl_prev:.2f} → {sym}{cpl_now:.2f} · {label}"),
+            description=(f"{sym}{cpl_prev:.2f} CPL → {sym}{spend_now:.0f} spent, 0 leads · {span} · {label}"
+                         if no_leads_now else f"{sym}{cpl_prev:.2f} → {sym}{cpl_now:.2f} · {span} · {label}"),
             evidence=Evidence(
                 window=f"last_{w}d",
                 stats=[
@@ -81,6 +90,8 @@ def evaluate(rule: dict, client: ClientCtx, ad_days: dict[str, list[AdDay]],
                      else Stat("CPL now", f"{sym}{cpl_now:.2f}", bad=True)),
                     Stat("Leads now", str(leads_now), bad=no_leads_now),
                     Stat("CPL before", f"{sym}{cpl_prev:.2f}"),
+                    # The money behind the rise (QA2 D9), so cards can be ranked by spend at stake.
+                    *(() if no_leads_now else (Stat(f"Spent ({w}d)", f"{sym}{spend_now:.0f}"),)),
                     Stat("Leads", str(leads_now + leads_prev)),
                 ],
                 raw={
@@ -92,7 +103,10 @@ def evaluate(rule: dict, client: ClientCtx, ad_days: dict[str, list[AdDay]],
                     "leads_prev": leads_prev,
                     "spend_now": round(spend_now, 2),
                     "spend_prev": round(spend_prev, 2),
+                    "spend_at_stake": round(spend_now, 2),
                     "pct": pct,
+                    "window_now": {"start": now_start.isoformat(), "end": last.isoformat()},
+                    "window_prev": {"start": prev_start.isoformat(), "end": prev_end.isoformat()},
                     "params": {k: p[k] for k in DEFAULT_PARAMS[KIND]},
                 },
             ),

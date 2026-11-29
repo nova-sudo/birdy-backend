@@ -37,6 +37,8 @@ from datetime import date, timedelta
 
 import httpx
 
+from ai.tools.display_money import annotate_groups, convert_live, currency_of
+
 from ai.tools.registry import registry
 from ai.tools.derived_metrics import _safe_div
 from ai.config import MAX_RESULT_ITEMS
@@ -219,6 +221,8 @@ async def get_metrics_by_day_windows(db, user_id, windows_days, group_ids=None, 
 
     if not groups:
         return {"error": "No matching client groups found."}
+    # Meta money in the owner's currency, like the cached presets (D1).
+    await annotate_groups(db, user_id, groups)
 
     today = date.today()
     today_iso = today.isoformat()
@@ -234,7 +238,7 @@ async def get_metrics_by_day_windows(db, user_id, windows_days, group_ids=None, 
         group_result = {
             "group_id": g.get("id"),
             "group_name": g.get("name"),
-            "currency": g.get("ad_account_currency"),
+            "currency": currency_of(g),
             "meta_connected": bool(g.get("meta_ad_account_id")),
             "ghl_connected": bool(g.get("ghl_location_id")),
         }
@@ -245,9 +249,9 @@ async def get_metrics_by_day_windows(db, user_id, windows_days, group_ids=None, 
         if g.get("meta_ad_account_id") and campaign_ids is not None and len(campaign_ids) == 0:
             group_result["meta_note"] = NO_CAMPAIGNS_NOTE
         elif g.get("meta_ad_account_id") and meta_token:
-            meta_data = await _fetch_daily_insights(
+            meta_data = convert_live(await _fetch_daily_insights(
                 g["meta_ad_account_id"], meta_token, since_iso, today_iso, campaign_ids
-            )
+            ), g)
             if "error" in meta_data:
                 group_result["meta_error"] = meta_data["error"]
             else:
@@ -388,7 +392,7 @@ async def fetch_group_daily(g, meta_token, since_iso, prev_since_iso, until_iso)
     """One client's daily series for [since, until] plus its summary against the equal range before
     (prev_since .. since-1), from one Meta fetch. Returns (result, raw_rows). A client that can't be read
     carries meta_error / meta_note instead of days. Shared by get_daily_metrics and the account check."""
-    res = {"group_id": g.get("id"), "group_name": g.get("name"), "currency": g.get("ad_account_currency")}
+    res = {"group_id": g.get("id"), "group_name": g.get("name"), "currency": currency_of(g)}
     campaign_ids = g.get("meta_campaign_ids")
     if not g.get("meta_ad_account_id"):
         res["meta_error"] = "Meta is not connected for this client."
@@ -399,7 +403,8 @@ async def fetch_group_daily(g, meta_token, since_iso, prev_since_iso, until_iso)
     if not meta_token:
         res["meta_error"] = "No Meta token found. Please connect your Meta account first."
         return res, []
-    data = await _fetch_daily_insights(g["meta_ad_account_id"], meta_token, prev_since_iso, until_iso, campaign_ids)
+    data = convert_live(await _fetch_daily_insights(g["meta_ad_account_id"], meta_token, prev_since_iso, until_iso,
+                                                    campaign_ids), g)
     if "error" in data:
         res["meta_error"] = data["error"]
         return res, []
@@ -431,6 +436,8 @@ async def get_daily_metrics(db, user_id, days=30, group_ids=None, mongo_client=N
     ).to_list(None)
     if not groups:
         return {"error": "No matching client groups found."}
+    # Meta money in the owner's currency, like the cached presets (D1).
+    await annotate_groups(db, user_id, groups)
 
     today = date.today()
     until_iso = (today - timedelta(days=1)).isoformat()  # today is still filling in

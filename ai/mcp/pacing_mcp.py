@@ -47,35 +47,15 @@ async def get_budget_pacing() -> dict:
 
     Each client has spend (month to date, in the `currency` shown: the owner's own currency, which Birdy converts
     cached Meta spend to, so a USD ad account can show GBP), budget (null when no monthly_spend
-    target is set: set one with set_client_target), used_pct, expected_pct (share of the month gone, the same for
+    target is set and Meta has no active daily budget), budget_source ("monthly_target", or "meta_daily_budgets":
+    this month at the active CBO campaign and ABO ad set daily budgets), used_pct, expected_pct (share of the month gone, the same for
     everyone), projected (month-end spend at the current daily rate), status ("over" more than 10 points ahead,
     "under" more than 15 points behind, "on_pace", or "no_budget"), and runs_out_on (the date the budget is used up
     at this pace if that is before month end, "already" when it is used up, else null). Clients with a budget come
     first, most ahead of pace first. Spend is from the cached this-month numbers, refreshed through the day.
     """
-    db = get_db(get_shared_mongo_client())
-    today = datetime.now(timezone.utc).date()
-    groups = await db["client_groups"].find(
-        {"user_id": _current_user_id(), "client_status": {"$ne": "Inactive"}},
-        {"id": 1, "name": 1, "targets.monthly_spend": 1, "facebook_cache.currency": 1, "ad_account_currency": 1,
-         f"facebook_cache.presets.{PRESET}.metrics.insights.spend": 1, f"facebook_cache.{PRESET}.metrics.insights.spend": 1,
-         "_id": 0},
-    ).to_list(None)
-    clients = []
-    for g in groups:
-        fb = g.get("facebook_cache") or {}
-        bucket = (fb.get("presets") or {}).get(PRESET) or fb.get(PRESET) or {}
-        spend = _safe_float(((bucket.get("metrics") or {}).get("insights") or {}).get("spend")) or 0.0
-        budget = _safe_float((g.get("targets") or {}).get("monthly_spend")) or None
-        clients.append({"client": {"id": g.get("id"), "name": g.get("name")},
-                        "currency": fb.get("currency") or g.get("ad_account_currency"), **pace_row(spend, budget, today)})
-    clients.sort(key=lambda c: (c["budget"] is None, -((c["used_pct"] or 0) - c["expected_pct"]), -c["spend"]))
-    days = calendar.monthrange(today.year, today.month)[1]
-    with_budget = [c for c in clients if c["budget"]]
-    return {
-        "month": today.strftime("%Y-%m"), "day": today.day, "days_in_month": days,
-        "expected_pct": clients[0]["expected_pct"] if clients else round((today.day - 0.5) / days * 100, 1),
-        "clients": clients,
-        "summary": {s: sum(1 for c in with_budget if c["status"] == s) for s in ("over", "on_pace", "under")}
-        | {"no_budget": len(clients) - len(with_budget)},
-    }
+    from ai.tools.buyer_tools import budget_pacing
+    client = get_shared_mongo_client()
+    # One implementation with the in-app tool (D6): compact rows, and Meta daily budgets (CBO and ABO)
+    # stand in when a client has no monthly_spend target.
+    return await budget_pacing(get_db(client), _current_user_id(), client)

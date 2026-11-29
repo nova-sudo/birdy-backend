@@ -270,6 +270,10 @@ async def get_client_groups(
                 f"facebook_cache.presets.{resolved_preset}": 1,
                 # Legacy bucket, for groups not yet refreshed since the split.
                 f"facebook_cache.{resolved_preset}": 1,
+                # The ads behind each client's derived CPL band (cpl_target below); already
+                # projected whole when last_30d is the window (a sub-path would collide).
+                **({"facebook_cache.presets.last_30d.ads": 1, "facebook_cache.last_30d.ads": 1}
+                   if resolved_preset != "last_30d" else {}),
                 "facebook_cache.ad_account_id": 1,
                 "facebook_cache.name": 1,
                 "facebook_cache.currency": 1,
@@ -347,9 +351,21 @@ async def get_client_groups(
                 if g.get("meta_ad_account_id"):
                     groups_by_account.setdefault(g["meta_ad_account_id"], []).append(g)
 
+            # The CPL target each client is judged against, resolved the way the chat resolves it (QA2 D3): its
+            # own target, else its derived band. A stored target equal to the agency's default for new clients
+            # says nothing about the client (a £50 default against £4 leads made every client "under").
+            from services import cpl_targets as _cpl
+            agency_default_cpl = await _cpl.agency_default_cpl(db, current_user)
+
             result = []
             for group in client_groups:
                 group_data = mongo_to_dict(group)
+                _res = _cpl.resolve((group.get("targets") or {}).get("cpl"), agency_default_cpl,
+                                    _cpl.band_for_group(group))
+                group_data["cpl_target"] = {k: _res.get(k) for k in ("target", "source", "source_used", "trusted",
+                                                                       "implausible", "stored_target")}
+                if _res.get("derived"):
+                    group_data["cpl_target"]["band"] = {k: _res["derived"].get(k) for k in ("median", "low", "high")}
                 group_data["meta_campaign_ids"] = group.get("meta_campaign_ids")
                 group_data["meta_scope"] = meta_scope_svc.scope_summary(group, [
                     g for g in groups_by_account.get(group.get("meta_ad_account_id"), [])

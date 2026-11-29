@@ -141,7 +141,8 @@ async def load_client_ctx(db, user_id: str, client_group_id: str, agent: dict) -
     return ClientCtx(
         client_group_id=client_group_id,
         name=group.get("name") or "",
-        currency_symbol=await currency_symbol(db, user_id, group),
+        # agent_ad_days keeps Meta's spend in the account's own currency: label it with that one.
+        currency_symbol=await currency_symbol(db, user_id, group, raw_meta=True),
         target_cpl=target,
         overrides=overrides,
         tz=tz,

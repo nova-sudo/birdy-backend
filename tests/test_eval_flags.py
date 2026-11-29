@@ -95,58 +95,68 @@ def test_never_spent_skips():
 
 
 def test_declining_fires_at_30pct():
-    rows = [day(o, 10, 1) for o in range(7, 14)]  # prev: 70 / 7 = 10
-    rows += [day(o, 13, 1) for o in range(0, 7)]  # now: 91 / 7 = 13
+    rows = [day(o, 10, 1) for o in range(8, 15)]  # prev: 70 / 7 = 10
+    rows += [day(o, 13, 1) for o in range(1, 8)]  # now: 91 / 7 = 13
     out = run_dc(rows)
     assert len(out) == 1
     f = out[0]
     assert f.agent == "media_buying:flag_declining"
     assert f.action is None and f.severity == SEVERITY_MEDIUM
     assert f.title == "CPL up 30% week on week"
-    assert f.description == "£10.00 → £13.00 · Camp One"
+    assert f.description == "£10.00 → £13.00 · 19 Oct–25 Oct vs 12 Oct–18 Oct · Camp One"
 
 
 def test_declining_below_threshold():
-    rows = [day(o, 10, 1) for o in range(7, 14)] + [day(o, 12.5, 1) for o in range(0, 7)]
+    rows = [day(o, 10, 1) for o in range(8, 15)] + [day(o, 12.5, 1) for o in range(1, 8)]
     assert run_dc(rows) == []
 
 
 def test_declining_needs_10_leads():
-    rows = [day(o, 10, 1) for o in range(10, 14)] + [day(o, 20, 1) for o in range(0, 4)]
+    rows = [day(o, 10, 1) for o in range(11, 15)] + [day(o, 20, 1) for o in range(1, 5)]
     assert run_dc(rows) == []  # 8 leads total
 
 
 def test_declining_handles_zero_leads_prev_window():
-    rows = [day(o, 10, 0) for o in range(7, 14)] + [day(o, 20, 2) for o in range(0, 7)]
+    rows = [day(o, 10, 0) for o in range(8, 15)] + [day(o, 20, 2) for o in range(1, 8)]
     assert run_dc(rows) == []
 
 
 def test_declining_zero_leads_now_fires():
-    rows = [day(o, 10, 2) for o in range(7, 14)] + [day(o, 20, 0) for o in range(0, 7)]
+    rows = [day(o, 10, 2) for o in range(8, 15)] + [day(o, 20, 0) for o in range(1, 8)]
     out = run_dc(rows)  # prev CPL 5; spent 140 with 0 leads
     assert len(out) == 1
     f = out[0]
     assert f.title == "No leads this week after 14 last week"
-    assert f.description == "£5.00 CPL → £140 spent, 0 leads · Camp One"
+    assert f.description == "£5.00 CPL → £140 spent, 0 leads · 19 Oct–25 Oct vs 12 Oct–18 Oct · Camp One"
     assert f.action is None and f.severity == SEVERITY_MEDIUM
     assert f.evidence.raw["spend_now"] == 140.0 and f.evidence.raw["leads_now"] == 0
 
 
 def test_declining_zero_leads_now_low_spend_no_fire():
-    rows = [day(o, 10, 2) for o in range(7, 14)] + [day(o, 0.5, 0) for o in range(0, 7)]
+    rows = [day(o, 10, 2) for o in range(8, 15)] + [day(o, 0.5, 0) for o in range(1, 8)]
     assert run_dc(rows) == []  # spent 3.5 < 6.50 threshold
 
 
 def test_declining_falls_back_to_campaign_id_and_symbol():
-    rows = [day(o, 10, 1, cname="") for o in range(7, 14)] + [day(o, 20, 1, cname="") for o in range(0, 7)]
+    rows = [day(o, 10, 1, cname="") for o in range(8, 15)] + [day(o, 20, 1, cname="") for o in range(1, 8)]
     out = run_dc(rows, sym="$")
-    assert out[0].description == "$10.00 → $20.00 · c1"
+    assert out[0].description == "$10.00 → $20.00 · 19 Oct–25 Oct vs 12 Oct–18 Oct · c1"
     assert out[0].title == "CPL up 100% week on week"
 
 
 def test_declining_groups_by_campaign():
-    rows = [day(o, 10, 1, ad_id="a", campaign="c1") for o in range(7, 14)]
-    rows += [day(o, 20, 1, ad_id="a", campaign="c1") for o in range(0, 7)]
-    rows += [day(o, 10, 1, ad_id="b", campaign="c2", cname="Two") for o in range(0, 14)]
+    rows = [day(o, 10, 1, ad_id="a", campaign="c1") for o in range(8, 15)]
+    rows += [day(o, 20, 1, ad_id="a", campaign="c1") for o in range(1, 8)]
+    rows += [day(o, 10, 1, ad_id="b", campaign="c2", cname="Two") for o in range(1, 15)]
     out = run_dc(rows)
     assert len(out) == 1 and "Camp One" in out[0].description
+
+
+def test_declining_compares_complete_days_ending_yesterday():
+    """QA2 D4: the run's own morning is never in "this week". A big partial today used to count."""
+    rows = [day(o, 10, 1) for o in range(1, 15)]          # flat £10 CPL for 14 full days
+    rows += [day(0, 60, 1)]                                # this morning, still filling in
+    assert run_dc(rows) == []
+    f = run_dc([day(o, 10, 1) for o in range(8, 15)] + [day(o, 20, 1) for o in range(1, 8)])[0]
+    assert f.evidence.raw["window_now"] == {"start": "2026-10-19", "end": "2026-10-25"}
+    assert f.evidence.raw["window_prev"] == {"start": "2026-10-12", "end": "2026-10-18"}
