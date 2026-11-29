@@ -17,6 +17,7 @@ from pymongo import UpdateOne
 from core.database import DB_NAME
 from core.constants import META_CACHE_PRESETS, ghl_date_bounds
 from utils.phone_normalize import normalize_phone, normalize_email
+from services.hp_members import is_answered
 from integrations.gohighlevel import get_subaccount_tokens
 from integrations.hotprospector import (
     HotProspectorIntegration,
@@ -64,8 +65,9 @@ def _compute_call_stats_all_presets(calls, total_leads):
 
     `calls` is the flat list of normalized calls for the location (matched or not);
     `leads_with_calls` counts distinct leads a call was matched to (matched_lead_id);
-    `answered_calls` counts calls that connected (duration > 0); `total_talk_min`
-    is the summed talk time in minutes.
+    `answered_calls` counts calls that connected (services/hp_members.is_answered: at least
+    ANSWERED_MIN_SECONDS long, the Members tab's rule); `total_talk_min` is the summed talk
+    time in minutes, over every call.
     """
     cache = {}
     for preset in META_CACHE_PRESETS:
@@ -86,8 +88,9 @@ def _compute_call_stats_all_presets(calls, total_leads):
             if c.get("transfer"):
                 transfers += 1
             dur = _dur_seconds(c)
-            if dur > 0:
+            if is_answered(dur):
                 answered += 1
+            if dur > 0:
                 talk_seconds += dur
             # Count distinct contacted leads from each call's own HotProspector
             # leadId (phone-matched id as a fallback) so it isn't capped by the
@@ -157,7 +160,7 @@ def _compute_daily_call_series(calls):
         if c.get("transfer"):
             row["transfers"] += 1
         dur = _dur_seconds(c)
-        if dur > 0:
+        if is_answered(dur):
             row["answered"] += 1
         row["talk_seconds"] += dur
         # Distinct leads dialled this day, by the same id rule as the preset
@@ -843,7 +846,7 @@ async def fetch_and_cache_hp_call_center(
     total_calls = len(normalized_calls)
     inbound = sum(1 for c in normalized_calls if c.get("call_status") == "inbound")
     outbound = sum(1 for c in normalized_calls if c.get("call_status") == "outbound")
-    answered = sum(1 for c in normalized_calls if _dur_seconds(c) > 0)
+    answered = sum(1 for c in normalized_calls if is_answered(_dur_seconds(c)))
     talk_min = round(sum(_dur_seconds(c) for c in normalized_calls) / 60, 1)
 
     # 4. Derive per-preset call stats (windowed by call_time) from ALL calls so the

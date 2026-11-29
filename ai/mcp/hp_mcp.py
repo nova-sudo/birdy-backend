@@ -12,8 +12,9 @@ from core.mongo_client import get_shared_mongo_client
 
 
 @mcp.tool(**READ)
-async def get_call_center_stats(preset: str = "last_7d", group_ids: list[str] | None = None) -> dict:
-    """HotProspector call-center stats per client for a date window: total, inbound and outbound calls, transfers, answered calls, talk time and leads called (leads_with_calls), plus connect_rate (answered / total calls).
+async def get_call_center_stats(preset: str = "last_7d", group_ids: list[str] | None = None,
+                                start_date: str | None = None, end_date: str | None = None) -> dict:
+    """HotProspector call-center stats per client for a date window: total, inbound and outbound calls, transfers, answered calls, talk time and leads called (leads_with_calls), plus connect_rate (answered / total calls; a call is answered when it lasted at least 30 seconds, so voicemail does not count).
 
     Use it for lead-quality questions. A cheap CPL with a low connect_rate means unreachable or low-intent leads.
     total_leads_all_time is every lead the client has in HotProspector, whatever the preset, so leads_called_rate
@@ -24,6 +25,9 @@ async def get_call_center_stats(preset: str = "last_7d", group_ids: list[str] | 
     Args:
         preset: today, yesterday, last_7d (default), last_14d, last_30d, this_month, last_month, this_quarter, last_quarter, this_year, last_year or maximum.
         group_ids: Optional client group ids (from get_client_groups). Omit for all clients.
+        start_date: Optional explicit window start, YYYY-MM-DD (overrides preset). An impossible date is an error.
+        end_date: Optional explicit window end (inclusive), YYYY-MM-DD. Defaults to start_date.
     """
     return await hp_tools.get_call_center_stats(
-        get_db(get_shared_mongo_client()), _current_user_id(), preset=preset, group_ids=group_ids)
+        get_db(get_shared_mongo_client()), _current_user_id(), preset=preset, group_ids=group_ids,
+        start_date=start_date, end_date=end_date)

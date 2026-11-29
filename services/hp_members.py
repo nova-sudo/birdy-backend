@@ -18,6 +18,23 @@ from core.database import DB_NAME
 
 logger = logging.getLogger(__name__)
 
+# "Answered" (connected): the Members tab reads HotProspector's own `answered_calls` per agent. Per-client call
+# rows carry no disposition, only a duration, and a voicemail or a ring-out still logs talk time, so "any talk
+# time" counted ~98% of calls as answered while the Members tab showed 13-23%. A call counts as answered when it
+# lasted at least this long: on the dev account's November data that gives 30% against the Members tab's 21%
+# (45s gives 13%), the nearest round threshold to HotProspector's own figure. Every per-client "answered" in
+# Birdy (the call cache, the per-day rows, the chat tools) uses is_answered.
+ANSWERED_MIN_SECONDS = 30
+
+
+def is_answered(seconds) -> bool:
+    """A call that connected to a person, by its duration in seconds (see ANSWERED_MIN_SECONDS)."""
+    try:
+        return float(seconds or 0) >= ANSWERED_MIN_SECONDS
+    except (TypeError, ValueError):
+        return False
+
+
 # Count metrics that SUM across days. Rates are recomputed from these.
 _SUM_FIELDS = [
     "outboundCall", "inboundCall", "hangups", "answered_calls",
