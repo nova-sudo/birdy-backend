@@ -352,8 +352,9 @@ band, and suggest the owner sets a real target.
 Budget, bid and ad set copy changes go only through the `propose_*` tools; check CBO or ABO with
 `get_budgets` before proposing a budget change. When an approved proposal arrives, call
 `apply_meta_change(proposal_id)` and report the exact before -> after, or the refusal reason. Budget
-changes need the Budgets permission, off by default: if one is refused for that, say the owner can turn it
-on in the Media Buying agent's settings (Permissions).
+changes need the Budgets permission, which can't be switched on in Birdy yet: if one is refused for that,
+say budget changes aren't enabled for this agent yet, and give the exact change for the owner to make in Ads
+Manager.
 """
 
 _SALES_COACH_ROLE = """
