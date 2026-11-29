@@ -395,16 +395,16 @@ async def get_client_groups(
             # says nothing about the client (a £50 default against £4 leads made every client "under").
             from services import cpl_targets as _cpl
             agency_default_cpl = await _cpl.agency_default_cpl(db, current_user)
+            # Whether the agency default itself is implausible across the clients (W10), from the same bands.
+            _default_check = _cpl.default_check(agency_default_cpl, [_cpl.band_for_group(g) for g in client_groups
+                                                                     if g.get("client_status") != "Inactive"])
 
             result = []
             for group in client_groups:
                 group_data = mongo_to_dict(group)
                 _res = _cpl.resolve((group.get("targets") or {}).get("cpl"), agency_default_cpl,
                                     _cpl.band_for_group(group))
-                group_data["cpl_target"] = {k: _res.get(k) for k in ("target", "source", "source_used", "trusted",
-                                                                       "implausible", "stored_target")}
-                if _res.get("derived"):
-                    group_data["cpl_target"]["band"] = {k: _res["derived"].get(k) for k in ("median", "low", "high")}
+                group_data["cpl_target"] = _cpl.api_target(_res, _default_check)
                 group_data["meta_campaign_ids"] = group.get("meta_campaign_ids")
                 group_data["meta_scope"] = meta_scope_svc.scope_summary(group, [
                     g for g in groups_by_account.get(group.get("meta_ad_account_id"), [])

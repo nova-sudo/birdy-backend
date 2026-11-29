@@ -328,3 +328,18 @@ async def test_an_old_budget_card_shows_the_lock_when_read(mock_db, monkeypatch)
     monkeypatch.setattr(bp, "budgets_locked", unlocked)
     stored = {**old, "blocked_reason": {"code": bp.BUDGETS_LOCKED, "message": bp.LOCKED_CARD}}
     assert "blocked_reason" not in (await tp.present(mock_db, U, [stored]))[0]
+
+
+# ── W10: cpl_target says what it is; the agency default is flagged when implausible ──
+
+def test_cpl_target_carries_the_derived_target_and_the_default_flag():
+    from services import cpl_targets as ct
+    band = {"median": 4.71, "low": 3.77, "high": 5.88}
+    check = ct.default_check(50, [band, {"median": 3.0}, {"median": 3.4}])
+    assert check["implausible_default"] and check["ratio"] == 14.7
+    out = ct.api_target(ct.resolve(50, 50, band), check)
+    assert out["target"] == 5.88 and out["source"] == "agency_default" and out["source_used"] == "derived"
+    assert out["target_label"] == "from its own history" and out["implausible_default"] is True
+    own = ct.api_target(ct.resolve(8, 50, band), check)
+    assert own["target"] == 8 and own["target_label"] == "client target" and own["implausible_default"] is False
+    assert not ct.default_check(5, [band])["implausible_default"]

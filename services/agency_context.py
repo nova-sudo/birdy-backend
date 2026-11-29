@@ -358,9 +358,19 @@ async def derived_items(db, user_id: str, *, user: dict | None = None, agent: di
 
     defaults = client_targets.clean(u.get("default_targets"))
     for field, value in defaults.items():
-        out[TARGETS].append(_derived(f"targets.default.{field}",
-                                     f"Default for new clients · {_target_text(field, value, currency)}",
-                                     when_u, SOURCE_SETUP))
+        item = _derived(f"targets.default.{field}", f"Default for new clients · {_target_text(field, value, currency)}",
+                        when_u, SOURCE_SETUP)
+        if field == "cpl":
+            # QA3 W10: a £50 default against clients whose leads cost about £5; the FE shows the note.
+            try:
+                from services import cpl_targets
+                check = await cpl_targets.agency_default_check(db, user_id)
+            except Exception:
+                check = {"implausible_default": False}
+            item["implausible_default"] = bool(check.get("implausible_default"))
+            if check.get("note"):
+                item["note"] = check["note"]
+        out[TARGETS].append(item)
 
     integ = u.get("integrations") or {}
     if integ.get("facebook"):
