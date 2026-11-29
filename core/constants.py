@@ -478,3 +478,23 @@ def bucket_is_current(group: dict, preset_key: str, want: tuple) -> bool:
         return True
     w = bucket_window(group, preset_key)
     return w is None or (w["start"], w["end"]) == tuple(want)
+
+
+def stamp_local_day(stamp) -> str | None:
+    """The server-local calendar day (YYYY-MM-DD) of a cache stamp. Stamps are written in UTC (naive
+    datetime.utcnow().isoformat(), or aware), while the preset windows are local days (date.today()); comparing
+    the stamp's first ten characters with date.today() called a cache written at 23:30 UTC on 29 Nov "not today"
+    on a server two hours ahead, already 30 Nov (QA3 W16)."""
+    from datetime import datetime as _dt, timezone as _tz
+    if not stamp:
+        return None
+    if isinstance(stamp, _dt):
+        at = stamp
+    else:
+        try:
+            at = _dt.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        except ValueError:
+            return str(stamp)[:10] or None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=_tz.utc)
+    return at.astimezone().date().isoformat()

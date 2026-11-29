@@ -357,3 +357,82 @@ def test_booking_ad_falls_back_to_the_last_touch_and_says_when_there_is_none():
     assert booking_attribution(skin)[1] is None
     assert recorded_source(skin) == ("Referral via calendar, from bit.ly, "
                                      "landing claim-discount.com/skin-beautiful-50-off-bodysculpting/")
+
+
+# ── W14: an explicit window ends yesterday at the latest, and says so ────────
+
+def test_an_explicit_window_ending_today_is_clamped_to_yesterday():
+    from ai.tools import window_check as wc
+    from ai.tools.date_args import DateArgError, parse_window, window_info
+    today = date.today()
+    y = today - timedelta(days=1)
+    s, e, _, err = wc.resolve(None, (today - timedelta(days=7)).isoformat(), today.isoformat())
+    assert err is None and e == y.isoformat()
+    assert wc.check(s, e)["clamped"].startswith("Ends yesterday (today isn't complete)")
+    assert wc.resolve(None, today.isoformat(), today.isoformat())[3]           # today alone: use the preset
+    a, b = parse_window((today - timedelta(days=3)).isoformat(), (today + timedelta(days=2)).isoformat())
+    assert b == y and window_info(a, b)["clamped"].startswith("Ends yesterday")
+    with pytest.raises(DateArgError):
+        parse_window(today.isoformat(), today.isoformat())
+    assert "clamped" not in (wc.check(*wc.resolve(None, "2026-01-01", "2026-01-07")[:2]) or {})
+
+
+async def test_funnel_with_an_end_of_today_serves_through_yesterday(mock_db):
+    from ai.tools import period_windows as pw
+    today = date.today()
+    a, b, err = pw.check_windows((today - timedelta(days=15)).isoformat(), (today - timedelta(days=8)).isoformat(),
+                                 (today - timedelta(days=7)).isoformat(), today.isoformat())
+    assert err is None and b[1] == (today - timedelta(days=1)).isoformat()
+
+
+# ── W15: account health covers every active client and says how many ────────
+
+async def test_account_health_reads_every_active_client_and_fits(mock_db, monkeypatch):
+    from services import meta_buyer as mb
+    for i in range(30):
+        await mock_db["client_groups"].insert_one({"id": f"h{i}", "user_id": U, "name": f"Client {i:02d}",
+                                                   "meta_ad_account_id": f"{1000 + i}", "client_status": "Active"})
+
+    async def token_for(*a, **k):
+        return "tok"
+
+    async def graph_get(obj, params, token):
+        n = int(obj.split("_")[1]) - 1000
+        return {"account_status": 1, "currency": "GBP", "amount_spent": "0", "balance": "0",
+                "funding_source_details": {"type": 1, "display_string": "Visa"}} if n % 3 else \
+               {"account_status": 2, "disable_reason": 1, "currency": "GBP"}
+
+    async def graph_list(path, params, token):
+        return [{"id": f"ad{j}", "name": "An ad with a long name " * 3, "effective_status": "DISAPPROVED",
+                 "ad_review_feedback": {"global": {"Policy": "x" * 200}}} for j in range(8)] if "/ads" in path else []
+
+    async def tok_state(*a, **k):
+        return {"valid": True, "days_left": 50}
+    monkeypatch.setattr(mb, "token_for", token_for)
+    monkeypatch.setattr(mb, "graph_get", graph_get)
+    monkeypatch.setattr(mb, "graph_list", graph_list)
+    monkeypatch.setattr(buyer_tools, "_token_state", tok_state)
+    out = await buyer_tools.get_account_health(mock_db, U)
+    assert out["checked"]["clients"] == 30 and out["checked"]["read"] == 30
+    assert len(out["clients"]) + len(out["fine"]) == 30
+    assert out["checked_line"].startswith("Checked 30 active clients' ad accounts")
+    import json
+    from ai.config import MAX_RESULT_CHARS
+    assert len(json.dumps(out, default=str)) <= MAX_RESULT_CHARS
+
+
+# ── W12: "no call centre linked" is said, never 0 calls / 0 leads ─────────────
+
+async def test_a_no_call_centre_client_says_so_in_the_call_tools(mock_db):
+    from ai.tools import coach_tools, hp_tools
+    await mock_db["client_groups"].insert_one({
+        "id": "lz", "user_id": U, "name": "Lizzie", "client_status": "Active", "call_log_provider": "none",
+        "ghl_location_id": "loc", "hp_daily_calls": [{"date": "2026-11-24", "calls": 9, "answered": 1}]})
+    for out in (await hp_tools.get_call_center_stats(mock_db, U, group_ids=["lz"]),
+                await hp_tools.get_call_center_stats(mock_db, U, group_ids=["lz"], start_date="2026-11-22",
+                                                     end_date="2026-11-28"),
+                await hp_tools.get_call_trend(mock_db, U, group_ids=["lz"]),
+                await coach_tools.get_lead_reach(mock_db, U, group_ids=["lz"])):
+        assert out["call_centre"] == "no call centre linked" and out["clients"] == ["Lizzie"]
+        assert "never 0 calls" in out["error"]
+    assert (await mock_db["client_groups"].find_one({"id": "lz"}))["call_log_provider"] == "none"   # untouched

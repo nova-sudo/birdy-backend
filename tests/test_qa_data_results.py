@@ -35,7 +35,7 @@ def _g(gid, name, spend, results, currency="GBP", preset="last_7d", **extra):
 # ── O2 ──────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("call", [
-    lambda db: summary_tools.get_account_summary(db, U, preset="last_week"),
+    lambda db: summary_tools.get_account_summary(db, U, preset="last_fortnight"),
     lambda db: ghl_tools.get_ghl_opportunity_stats(db, U, preset="Oct 2026"),
     lambda db: ghl_tools.get_ghl_tag_breakdown(db, U, preset="last_90d"),
     lambda db: compare_tools.compare_periods(db, U, "last_week", "this_week"),

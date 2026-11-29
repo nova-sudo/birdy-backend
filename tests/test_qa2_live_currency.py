@@ -75,7 +75,9 @@ async def test_monthly_and_daily_series_are_converted_too(db, token, monkeypatch
         return {"months": [{"month": "2026-11", "spend": 100.0, "results": 10, "cpm": 5.0}]}
 
     async def daily(*a, **k):
-        return {"days": [{"date_start": "2026-11-27", "spend": 100.0, "impressions": 1, "clicks": 1, "reach": 1,
+        # Yesterday, inside the 2-day window on any date (it was a fixed 27 Nov, outside it from 30 Nov on).
+        day = (__import__("datetime").date.today() - __import__("datetime").timedelta(days=1)).isoformat()
+        return {"days": [{"date_start": day, "spend": 100.0, "impressions": 1, "clicks": 1, "reach": 1,
                           "results": 4}]}
     monkeypatch.setattr(tools_mod, "_fetch_monthly_insights_live", monthly)
     monkeypatch.setattr(mw_mod, "_fetch_daily_insights", daily)

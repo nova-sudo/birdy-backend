@@ -46,7 +46,10 @@ KEY = "name:bs - timelapse - win"
 STORE = "storeabc"
 TOKEN = f"vercel_blob_rw_{STORE}_secretpart"
 OWN_BLOB_HOST = f"https://{STORE}.public.blob.vercel-storage.com"
-DAY_NAME = date.today().strftime("%m%d%y")
+# The agent's day (Europe/London by default), the day the ad name carries; the machine's own date differs near
+# midnight (QA3 W16: 113026 expected against 112926 at 00:36 EET on 30 Nov).
+from ai.agents.guardrails import DEFAULT_TZ as _AGENT_TZ, local_today as _local_today  # noqa: E402
+DAY_NAME = _local_today(datetime.utcnow(), _AGENT_TZ).strftime("%m%d%y")
 
 
 class Poster:

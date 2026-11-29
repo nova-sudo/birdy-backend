@@ -510,7 +510,7 @@ async def enqueue_add(db, mongo_client, user_id: str, card: dict, line: dict, *,
     if dest is None:
         return blocked(NO_DESTINATION)
     line = {**line, "destination": dest}
-    name = line.get("new_ad_name") or clean_ad_name(line.get("ad_name"), datetime.utcnow().date())
+    name = line.get("new_ad_name") or clean_ad_name(line.get("ad_name"), local_today(datetime.utcnow(), agent_tz(None)))
     post_id = _post_id(user_id, dest["ad_account_id"], key)
     post = await _reserve(db, post_id, user_id, dest["ad_account_id"], key, card, line)
     if post is None:

@@ -338,7 +338,8 @@ async def wins_in_window(db, user_id, group: dict, start: str, end: str, live: b
     if cache is None:
         g = await db["client_groups"].find_one({"user_id": user_id, "id": group["id"]}, {"_id": 0, "ghl_opp_cache": 1})
         cache = (g or {}).get("ghl_opp_cache") or {}
-    fresh = str(cache.get("updated_at") or "")[:10] == _d.today().isoformat()
+    from core.constants import stamp_local_day
+    fresh = stamp_local_day(cache.get("updated_at")) == _d.today().isoformat()
     for preset in META_CACHE_PRESETS:
         if fresh and preset != "maximum" and ghl_date_bounds(preset) == (start, end) and isinstance(cache.get(preset), dict):
             b = cache[preset]
