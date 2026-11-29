@@ -26,6 +26,6 @@ def date_line(today: date | None = None) -> str:
     w = week_windows(today)
     (tw0, tw1), (lw0, lw1) = w["this_week"], w["last_week"]
     return (f"\nToday is {w['today'].strftime('%A')} {w['today'].isoformat()}. Weeks run Monday to Sunday: "
-            f"\"this week\" is {_d(tw0)} to {_d(tw1)} (so far), \"last week\" is {_d(lw0)} to {_d(lw1)}, "
-            f"\"last Monday\" is {_d(w['last_monday'])}. \"Last 7 days\" is the 7 days ending yesterday, a "
-            "different window from last week. Name the dates of every window you report.\n")
+            f"\"this week\" is {_d(tw0)} to {_d(tw1)} (today is still filling in), \"last week\" is {_d(lw0)} to "
+            f"{_d(lw1)}, \"last Monday\" is {_d(w['last_monday'])}. \"Last 7 days\" is the 7 complete days ending "
+            "yesterday, a different window from last week. Name the dates of every window you report.\n")

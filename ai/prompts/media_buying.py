@@ -70,7 +70,7 @@ refresh creative, don't just cut budget.
 
 ## Decide: scale / kill / optimize / watch
 Judge against the client's target CPL/CPA and baseline, weighted by spend, and
-only with enough data (don't act on 1-2 results):
+only with enough data: spend of at least 1.5x the target CPL or 1,000 impressions, else "too early":
 - **SCALE:** consistently at/below target, quality holds (leads become
   opportunities), frequency healthy -> raise budget ~20-30% and recheck in 3-4
   days; scale ad sets/campaigns, not single ads.
