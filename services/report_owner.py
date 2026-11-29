@@ -37,8 +37,8 @@ NAMES = {BIRDY: "Agency Ops (Birdy)", MEDIA_BUYER: "Marketing Guru", SALES_COACH
 ASK = {BIRDY: "ask_birdy", MEDIA_BUYER: "ask_media_buyer", SALES_COACH: "ask_sales_coach"}
 AREA = {MEDIA_BUYER: "campaign, ad set, ad or creative level", SALES_COACH: "calls"}
 
-# Levels below the client. The report data has none today (birdy_data `by` is client or day), so a
-# template asking for one would be cut back to client totals by validation: it is Marketing Guru's.
+# Levels below the client: birdy_data "level" (campaign / adset / ad, services/report_entities.py) makes a
+# table or chart of campaigns, ad sets or ads, and a placeholder asking for one is Marketing Guru's too.
 LEVELS = frozenset({"campaign", "campaigns", "adset", "adsets", "ad_set", "ad_sets", "ad set", "ad",
                     "ads", "creative", "creatives"})
 AD_TOKENS = frozenset({"flagged_ads"})          # the open "pause these ads" suggestions, by ad
@@ -171,17 +171,18 @@ def refusal(caller: str, area: ReportArea) -> str | None:
         other = SALES_COACH if caller == MEDIA_BUYER else MEDIA_BUYER
         return (f"This report mixes your area with {NAMES[other]}'s ({AREA[other]}: {_why(parts[other])}), and a "
                 f"report has one owner. Keep only your own part (client-level totals can stay) and leave out the "
-                f"{AREA[other]} part; for that part ask Birdy with ask_birdy to pass it to {NAMES[other]}, or tell "
-                f"the owner it is quickest from {NAMES[other]}'s own chat.")
+                f"{AREA[other]} part; for that part ask Birdy with ask_birdy to pass it to {NAMES[other]}: its card "
+                f"comes back under your answer, in this chat.")
     owner, reasons = area.owner, (area.ads if area.owner == MEDIA_BUYER else area.calls)
     head = (f"This is a {NAMES[owner]} report ({AREA[owner]}: {_why(reasons)}), so only {NAMES[owner]} can "
             f"create or change it; nothing was saved.")
     if caller == BIRDY:
         return (f"{head} You make only client-level reports (a client's or the agency's spend, leads, CPL, "
-                f"opportunities, deals won). Ask {NAMES[owner]} with {ASK[owner]}: pass on everything the owner "
-                f"said (the report's name, what to show, when it sends, which channel). {NAMES[owner]} proposes the "
-                f"report, and once the owner approves its card (with its preview) it is created as "
-                f"{NAMES[owner]}'s report. Tell the owner it is waiting for their approval, or that it is "
-                f"quickest from {NAMES[owner]}'s own chat. {keep}")
+                f"opportunities, deals won). Ask {NAMES[owner]} with {ASK[owner]} now, in this turn, without asking "
+                f"the owner first: pass on everything the owner said (the report's name, what to show, when it "
+                f"sends, which channel, and the alert's id for a report sent when an alert fires). {NAMES[owner]} "
+                f"proposes the report, and its card (with a live Slack preview) comes back under your answer, in "
+                f"this chat; once the owner approves it there it is created as {NAMES[owner]}'s report. Say in one "
+                f"line that the card is below. Never send the owner to another agent's chat for it. {keep}")
     return (f"{head} Leave out the {AREA[owner]} part (client-level totals can stay), or ask Birdy with ask_birdy "
-            f"to pass the request to {NAMES[owner]}, or tell the owner it is quickest from {NAMES[owner]}'s own chat.")
+            f"to pass the request to {NAMES[owner]}: its card comes back under your answer, in this chat.")

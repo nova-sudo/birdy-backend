@@ -16,7 +16,8 @@ alerts, either the same alert or none (any alert). A report that sent within
 COOLDOWN is skipped, so a burst (a bulk import, a flapping alert) posts once.
 
 The event's details fill the {{event}}, {{alert_name}}, {{alert_message}},
-{{account_name}} and {{metric_name}} placeholders.
+{{account_name}}, {{metric_name}} and {{alert_matches}} placeholders, and tables bound to
+"source": "alert_matches" (which campaigns / clients tripped the alert).
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from services import slack_reports as sr
+from services.alert_matches import from_result, names_label  # noqa: F401  (names_label: re-exported)
 
 logger = logging.getLogger(__name__)
 
@@ -45,10 +47,14 @@ _tasks: set[asyncio.Task] = set()   # strong refs, so a running delivery isn't c
 
 
 def describe_event(event: str, payload: dict) -> dict:
-    """The placeholder values an event provides."""
+    """The placeholder values an event provides. `matches` (what tripped an alert, services/alert_matches.py)
+    fills {{alert_matches}} and alert_matches tables; `sample` marks a test send's made-up event."""
     values = {k: str(payload.get(k) or "") for k in ("alert_name", "alert_message", "account_name", "metric_name")}
     values["event"] = TITLES[event].format(**values)
     values["alert_id"] = str(payload.get("alert_id") or "")   # not a placeholder; lets the renderer link the alert
+    values["matches"] = [m for m in payload.get("matches") or [] if isinstance(m, dict)]
+    if payload.get("sample"):
+        values["sample"] = True
     return values
 
 
@@ -148,13 +154,6 @@ async def create_report_event_indexes(mongo_client):
 # ── Emitters for the places events happen ─────────────────────────────────────
 
 
-def names_label(names: list[str], shown: int = 2) -> str:
-    """['Glow', 'Smile', 'Bright', 'Ortho'] → 'Glow, Smile +2'."""
-    names = [n for n in names if n]
-    more = f" +{len(names) - shown}" if len(names) > shown else ""
-    return ", ".join(names[:shown]) + more
-
-
 async def alert_fired(db, alert: dict, eval_result: dict, *, wait: bool = False) -> None:
     """Emit alert_fired when an evaluation moves an alert *into* triggered.
 
@@ -166,4 +165,5 @@ async def alert_fired(db, alert: dict, eval_result: dict, *, wait: bool = False)
     await emit(db, alert["user_id"], "alert_fired", {
         "alert_id": alert.get("id"), "alert_name": alert.get("name"),
         "alert_message": eval_result.get("message"), "account_name": names_label(clients),
+        "matches": from_result(alert, eval_result),   # which campaigns / clients tripped it, with their figures
     }, wait=wait)

@@ -15,14 +15,31 @@ from pydantic import BaseModel, Field
 
 from services import report_blocks as rt
 from services import slack_reports as sr
+from services import alert_matches
 from services.report_events import describe_event
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _CHANNEL_RE = re.compile(r"^[CGD][A-Z0-9]{2,30}$")
 
-SAMPLE_EVENT = {"alert_id": None, "alert_name": "Cost per lead above target",
-                "alert_message": "Triggered for: Glow Clinic", "account_name": "Glow Clinic",
-                "metric_name": "Cost per booked call"}
+async def sample_event(db, user_id: str, trigger: dict | None) -> dict | None:
+    """The event a test send or preview of an event report fills in, from the account's own data and marked
+    `sample`: for alert_fired, the alert's real current figures (services/alert_matches.sample_payload); for a
+    new account or metric, the newest real one."""
+    trigger = trigger or {}
+    if trigger.get("type") != "event" or trigger.get("event") not in sr.EVENTS:
+        return None
+    event = trigger["event"]
+    if event == "alert_fired":
+        payload = await alert_matches.sample_payload(db, user_id, trigger)
+    elif event == "account_created":
+        newest = await db["client_groups"].find({"user_id": user_id}, {"_id": 0, "name": 1}).sort(
+            "created_at", -1).to_list(1)
+        payload = {"account_name": (newest[0].get("name") if newest else None) or "Your new client", "sample": True}
+    else:
+        user = await db["users"].find_one({"user_id": user_id}, {"custom_metrics": 1}) or {}
+        metrics = [m for m in user.get("custom_metrics") or [] if isinstance(m, dict) and m.get("name")]
+        payload = {"metric_name": metrics[-1]["name"] if metrics else "Your new metric", "sample": True}
+    return describe_event(event, payload)
 
 
 class ReportError(Exception):
@@ -234,21 +251,20 @@ async def delete_report(db, user_id: str, report_id: str) -> dict:
     return {"ok": True}
 
 
-def _test_args(report: dict) -> dict:
-    """Event reports get sample event details. Not recorded as a run."""
-    trigger = report.get("trigger") or {}
-    event = describe_event(trigger["event"], SAMPLE_EVENT) if trigger.get("type") == "event" else None
+async def _test_args(db, report: dict) -> dict:
+    """Event reports get a sample event built from current figures (marked as a sample). Not recorded as a run."""
+    event = await sample_event(db, report["user_id"], report.get("trigger"))
     now = datetime.now(timezone.utc)
     return {"now_utc": now, "key": now.date().isoformat(), "event": event}
 
 
 async def render_test(db, report: dict) -> dict:
     """The message a test send would post, without the LLM take (see sr.render_report)."""
-    return await sr.render_report(db, report, include_take=False, **_test_args(report))
+    return await sr.render_report(db, report, include_take=False, **await _test_args(db, report))
 
 
 async def send_test(db, report: dict, with_channel: bool = False) -> dict:
     channel = (await sr._target(db, report))[1] if with_channel else None
-    status, error = await sr.send_report(db, report, record=False, **_test_args(report))
+    status, error = await sr.send_report(db, report, record=False, **await _test_args(db, report))
     out = {"status": status, "error": error}
     return {**out, "channel": channel} if with_channel else out

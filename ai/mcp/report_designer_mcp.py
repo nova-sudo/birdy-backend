@@ -32,7 +32,7 @@ async def list_report_clients() -> dict:
 
 @mcp.tool(**READ)
 async def list_report_metrics() -> dict:
-    """What a Slack report can contain: the metrics (id, label, data source, whether available and whether a target comparison exists), the periods, the placeholder syntax (e.g. {{cpl}}), a guide to the Slack blocks allowed (header, section, divider, image, context, buttons, table, data_table, native charts and more) and the daily metrics for charts.
+    """What a Slack report can contain: the metrics (id, label, data source, whether available and whether a target comparison exists), the periods, the placeholder syntax (e.g. {{cpl}}), a guide to the Slack blocks allowed (header, section, divider, image, context, buttons, table, data_table, native charts and more), the daily metrics for charts, and `levels`: the metrics a table or chart of campaigns, ad sets or ads can show (birdy_data "level": "campaign"; campaign names are rows, not a metric).
 
     Read this before propose_report so the blocks use valid metric ids and block shapes. Metrics with available=false have no connected data source; avoid them unless the owner asks.
     """

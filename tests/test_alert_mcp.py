@@ -104,7 +104,11 @@ async def test_connected_bot_is_not_reported_as_disconnected(mock_db, set_curren
     await _bot(mock_db)
     created = await alert_mcp.create_alert.fn(**SLACK_ALERT)
     assert "isn't connected" not in created["warning"]
-    assert "create_slack_report" in created["warning"] and created["alert_id"] in created["warning"]
+    # the owner's words carry no tool names, ids or JSON; what to do next is a separate note for the model
+    assert created["warning"] == alert_mcp.SLACK_NEEDS_REPORT
+    assert "{" not in created["warning"] and created["alert_id"] not in created["warning"]
+    assert "create_slack_report" in created["next_step"] and created["alert_id"] in created["next_step"]
+    assert "alert_fired" in created["next_step"] and "{" not in created["next_step"]
 
 
 @pytest.mark.asyncio

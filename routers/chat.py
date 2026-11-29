@@ -344,6 +344,13 @@ def proposal_message(proposal: dict) -> str:
     )
 
 
+def approved_handover_note(proposal: dict) -> str:
+    """The hidden note in the card's chat once an approved change was handed to its owning agent."""
+    who = team_defs.NAMES.get(proposal.get("agent"), proposal.get("agent") or "the owning agent")
+    return (f"[UI_RESPONSE] Approved the card \"{proposal.get('title')}\": it was handed to {who}, "
+            "which makes it in its own chat and says there whether it went through. Don't propose it again.")
+
+
 async def _claim_proposal(db, user_id: str, proposal_id: str, status: str) -> dict:
     """Move one of the user's pending proposals (from a chat or a sub-agent run) to `status`,
     atomically; 404 when there is none."""
@@ -385,7 +392,10 @@ async def apply_proposal(proposal_id: str, current_user: str = Depends(get_curre
     card's own guarded path (stock_card_tools.apply_card_lines -> stock.apply.apply_card: claims, modes,
     guardrails). A new Slack report (kind "slack_report") is created directly, with no agent run, after its
     checks run again: {"ok": true, "report": {id, owner, name}, "proposal_id"}; a refusal is 409
-    {code: "report_refused", message} and the proposal stays pending."""
+    {code: "report_refused", message} and the proposal stays pending. A test send ("slack_report_test")
+    posts directly: {"ok": true, "sent": {channel_id, channel_name}, "proposal_id"}; a failure is 409
+    {code: "test_failed", message}, still pending. Each outcome (and a decline) is told to the card's chat
+    as a hidden [UI_RESPONSE] note, so its agent knows on the next turn."""
     async with get_mongo_client() as mongo_client:
         db = get_db(mongo_client)
         proposal = await _claim_proposal(db, current_user, proposal_id, PROPOSAL_APPROVED)
@@ -405,7 +415,25 @@ async def apply_proposal(proposal_id: str, current_user: str = Depends(get_curre
                                                              "message": report_proposals.error_text(e)})
             await team_proposals.set_fields(db, current_user, proposal_id, {
                 "applied": {"type": report_proposals.KIND, "report_id": made["report"]["id"]}})
+            found = await team_proposals.find(db, current_user, proposal_id)
+            chat_agent = found[1].get("agent") if found else None
+            await team_proposals.tell_chat(db, current_user, proposal_id,
+                                           report_proposals.approved_note(proposal, made, chat_agent))
             return {**made, "proposal_id": proposal_id}
+
+        if proposal.get("kind") == report_proposals.TEST_KIND:
+            # The test posts here, with no agent run (services/report_proposals.apply_test).
+            try:
+                sent = await report_proposals.apply_test(db, current_user, proposal)
+            except slack_report_ops.ReportError as e:
+                await put_back()
+                raise HTTPException(status_code=409, detail={"code": "test_failed",
+                                                             "message": report_proposals.error_text(e)})
+            await team_proposals.set_fields(db, current_user, proposal_id, {
+                "applied": {"type": report_proposals.TEST_KIND, "channel_name": sent["sent"].get("channel_name")}})
+            await team_proposals.tell_chat(db, current_user, proposal_id,
+                                           report_proposals.test_sent_note(proposal, sent["sent"]))
+            return {**sent, "proposal_id": proposal_id}
 
         owner = proposal.get("agent")
         if owner not in team_defs.AGENT_KEYS:
@@ -456,6 +484,7 @@ async def apply_proposal(proposal_id: str, current_user: str = Depends(get_curre
             # every other change the owner agent made (lessons, creative-test drafts and targets, ...)
             fields["applied"] = {"type": team_proposals.CHANGES, "changes": journal}
         await team_proposals.set_fields(db, current_user, proposal_id, fields)
+        await team_proposals.tell_chat(db, current_user, proposal_id, approved_handover_note(proposal))
         if "applied" not in fields or fields["applied"]["type"] == team_proposals.CHANGES:
             # the owner's "yes" in this chat lands in a later turn: keep what that turn changes too
             await team_proposals.mark_apply_session(db, current_user, result.get("session_id"), proposal_id)
@@ -466,7 +495,8 @@ async def apply_proposal(proposal_id: str, current_user: str = Depends(get_curre
 async def dismiss_proposal(proposal_id: str, current_user: str = Depends(get_current_user)):
     async with get_mongo_client() as mongo_client:
         db = get_db(mongo_client)
-        await _claim_proposal(db, current_user, proposal_id, PROPOSAL_DISMISSED)
+        proposal = await _claim_proposal(db, current_user, proposal_id, PROPOSAL_DISMISSED)
+        await team_proposals.tell_chat(db, current_user, proposal_id, report_proposals.declined_note(proposal))
         return {"ok": True, "id": proposal_id, "status": PROPOSAL_DISMISSED}
 
 

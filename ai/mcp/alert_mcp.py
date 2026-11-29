@@ -21,7 +21,8 @@ from core.database import get_db
 from core.mongo_client import get_shared_mongo_client
 from core.utils import mongo_to_dict
 from fastmcp.exceptions import ToolError
-from services.alert_service import format_condition_display, evaluate_alert, normalize_channels
+from services.alert_service import (TRACKING_HELP, format_condition_display, evaluate_alert, normalize_channels,
+                                    tracking_error)
 from services import slack_reports
 from services.slack_bot_service import get_slack_bot_status
 from ai.mcp.access import READ, WRITE
@@ -36,11 +37,22 @@ _VALID_TYPES = "win, warning"
 _VALID_FREQUENCIES = "realtime, hourly, daily, weekly"
 SLACK_WARNING = "Slack isn't connected, so this alert will only show in Birdy until you connect it."
 SLACK_RECONNECT = "Slack needs reconnecting in Birdy (Settings), so this alert will only show in Birdy until then."
-SLACK_NEEDS_REPORT = (
-    "Slack is connected, but alerts reach Slack through a Slack report, and none posts this alert yet. To post it, "
-    'call create_slack_report with trigger {{"type": "event", "event": "alert_fired", "alert_id": "{alert_id}"}} '
-    "(it goes to the account's Birdy channel unless you pass channel_id). Until then it only shows in Birdy."
-)
+# Owner-facing words only: the model passed the old note (raw trigger JSON with the alert's id) straight to
+# the owner. What the agent does about it is the separate `next_step`, never meant to be shown.
+SLACK_NEEDS_REPORT = ("It won't post to Slack yet: alerts reach Slack through a Slack report that sends when the "
+                      "alert fires, and none does for this one. Until then it only shows in Birdy.")
+NEXT_STEP_AGENT = (
+    "For you, not the owner (never show them this, the id or any JSON). They chose Slack, so in this same turn, "
+    "without asking first, propose the Slack report that posts this alert: create_slack_report with name "
+    "\"{name}\", trigger type \"event\", event \"alert_fired\", alert_id \"{alert_id}\", no channel_id (the "
+    "default Birdy channel) unless they named one. It becomes a card they approve. If the report should show "
+    "campaigns, ad sets or ads, it is Marketing Guru's: ask_media_buyer with this alert_id and what the owner "
+    "wants, and its card comes back under your answer. Then say in one line that the alert is on and the card "
+    "is below.")
+NEXT_STEP_OUTSIDE = (
+    "For you, not the user (don't show them the id or any JSON). To post it to Slack, call create_slack_report "
+    "with name \"{name}\" and an alert_fired event trigger for alert_id \"{alert_id}\" (the account's Birdy channel "
+    "unless they name one), show its preview and confirm as that tool says.")
 
 
 async def _slack_note(db, user_id: str, alert_id: str) -> str | None:
@@ -57,7 +69,17 @@ async def _slack_note(db, user_id: str, alert_id: str) -> str | None:
         "user_id": user_id, "enabled": True, "trigger.type": "event", "trigger.event": "alert_fired",
         "$or": [{"trigger.alert_id": alert_id}, {"trigger.alert_id": None}, {"trigger.alert_id": {"$exists": False}}],
     }, {"_id": 1})
-    return None if report else SLACK_NEEDS_REPORT.format(alert_id=alert_id)
+    return None if report else SLACK_NEEDS_REPORT
+
+
+def _slack_result(result: dict, note: str, alert_id: str, name: str | None) -> dict:
+    """The warning in the owner's words, and, when only the report is missing, what the model does next."""
+    result["warning"] = note
+    if note == SLACK_NEEDS_REPORT:
+        from ai.mcp.server import current_agent
+        text = NEXT_STEP_AGENT if current_agent() else NEXT_STEP_OUTSIDE
+        result["next_step"] = text.format(name=(name or "Alert")[:70], alert_id=alert_id)
+    return result
 
 
 @mcp.tool(**READ)
@@ -118,7 +140,9 @@ _CREATE_ALERT_DESCRIPTION = (
     f"Valid periods: {_VALID_PERIODS}. Valid types: {_VALID_TYPES}. Valid frequencies: {_VALID_FREQUENCIES}. "
     "notification_channels chooses where it notifies: in_app (default), slack, email. "
     "Slack posting is done by a Slack report on the alert_fired event; if slack is chosen and no such report "
-    "posts this alert (or Slack isn't connected), the alert is still created and the result's warning says what to do."
+    "posts this alert (or Slack isn't connected), the alert is still created, `warning` says so in words for the "
+    "user, and `next_step` (when present) is what you do next: follow it, never show it. "
+    + TRACKING_HELP
 )
 
 
@@ -134,6 +158,7 @@ async def create_alert(
     target_group_ids: list[str] | None = None,
     description: str = "",
     notification_channels: list[Literal["in_app", "slack", "email"]] | None = None,
+    tracking_mode: Literal["total", "per_client", "per_campaign", "per_adset", "per_ad"] | None = None,
 ) -> dict:
     """Create an alert. notification_channels picks where it notifies: "in_app" (default), "slack", "email".
     A Slack report on the alert_fired event does the Slack posting; if none posts this alert, or Slack isn't
@@ -159,6 +184,8 @@ async def create_alert(
     valid_periods = ("today", "day", "week", "month")
     if period not in valid_periods:
         return {"error": f"Invalid period '{period}'. Valid: {', '.join(valid_periods)}"}
+    if problem := tracking_error(tracking_mode, metric, operator):
+        return {"error": problem}
 
     alert_id = f"alert_{user_id}_{int(datetime.utcnow().timestamp() * 1000)}"
 
@@ -188,6 +215,7 @@ async def create_alert(
         "target_group_names": group_names,
         "notification_channels": channels,
         "frequency": frequency or "daily",
+        "tracking_mode": tracking_mode or "total",
         "status": "active",
         "last_triggered_at": None,
         "last_evaluated_at": None,
@@ -227,7 +255,7 @@ async def create_alert(
         "message": f"Alert '{name}' created successfully.{eval_msg}",
     }
     if "slack" in channels and (note := await _slack_note(db, user_id, alert_id)):
-        result["warning"] = note
+        _slack_result(result, note, alert_id, name)
     return result
 
 
@@ -246,6 +274,7 @@ async def update_alert(
     description: str | None = None,
     snooze_hours: int | None = None,
     notification_channels: list[Literal["in_app", "slack", "email"]] | None = None,
+    tracking_mode: Literal["total", "per_client", "per_campaign", "per_adset", "per_ad"] | None = None,
 ) -> dict:
     """Update an existing alert. Only provided fields are changed.
 
@@ -266,6 +295,8 @@ async def update_alert(
         description: New description.
         snooze_hours: Snooze alert for this many hours.
         notification_channels: Replace where it notifies: in_app, slack, email. Omit to leave unchanged.
+        tracking_mode: total, per_client, or per_campaign / per_adset / per_ad (each Meta campaign, ad set or ad
+            checked on its own, so the alert names which tripped; Meta metrics with gt, lt, eq or neq).
     """
     user_id = _current_user_id()
     mongo_client = get_shared_mongo_client()
@@ -295,6 +326,14 @@ async def update_alert(
         update_fields["frequency"] = frequency
     if channels is not None:
         update_fields["notification_channels"] = channels
+    mode = tracking_mode if tracking_mode is not None else alert.get("tracking_mode")
+    if tracking_mode is not None or (mode in ("per_campaign", "per_adset", "per_ad")
+                                     and (metric is not None or operator is not None)):
+        cond = alert.get("condition") or {}
+        if problem := tracking_error(mode, metric or cond.get("metric"), operator or cond.get("operator")):
+            return {"error": problem}
+        if tracking_mode is not None:
+            update_fields["tracking_mode"] = tracking_mode
 
     if any(v is not None for v in (metric, operator, value, period)):
         condition = alert.get("condition", {})
@@ -341,5 +380,5 @@ async def update_alert(
         "message": f"Alert '{alert.get('name')}' updated.",
     }
     if channels and "slack" in channels and (note := await _slack_note(db, user_id, alert_id)):
-        result["warning"] = note
+        _slack_result(result, note, alert_id, update_fields.get("name") or alert.get("name"))
     return result

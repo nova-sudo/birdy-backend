@@ -421,6 +421,7 @@ async def send_test_agent_report(kind: str, agent: str | None = None, confirm_co
 
     Two steps. Called without confirm_code it posts nothing and returns a preview (the report, the Slack channel, the message text and whether the figures are real or sample) and a one-time confirm_code. Show the preview to the user and only call again with confirm_code after they say yes.
     The second call must repeat the same arguments. With no Slack channel chosen for the agent or Slack not connected you get an error and no code.
+    In an agent's chat in Birdy there is no code: the call puts up a "Send a test" card under your answer and the test posts when the owner presses it.
 
     Args:
         kind: "morning", "weekly" or "card".

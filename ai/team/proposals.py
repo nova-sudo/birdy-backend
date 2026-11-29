@@ -145,6 +145,65 @@ async def set_fields(db, user_id: str, proposal_id: str, fields: dict) -> None:
             return
 
 
+# ── what happened on a card, told to its chat ──────────────────────────────────
+
+async def tell_chat(db, user_id: str, proposal_id: str, text: str) -> bool:
+    """Append a hidden note (`[UI_RESPONSE] ...`, a user turn the app does not show) to the chat a proposal
+    is in, so that chat's agent knows on its next turn what the owner did on the card: in working memory
+    (ai_chat_sessions) and in the archive the session is rebuilt from once it expires. Best-effort: a card
+    from a sub-agent run has no chat, and a failed write never fails the approval."""
+    from ai import conversation_log
+    from ai.session_store import _COLLECTION as SESSIONS
+    try:
+        found = await find(db, user_id, proposal_id)
+        if found is None or found[0] != LOG or not found[1].get("session_id"):
+            return False
+        row = found[1]
+        await db[SESSIONS].update_one({"_id": row["session_id"], "user_id": user_id},
+                                      {"$push": {"messages": {"role": "user", "content": text}}})
+        await conversation_log.log_message(
+            db, user_id=user_id, session_id=row["session_id"], source=row.get("source") or "birdy", role="user",
+            content=text, client_group_id=row.get("client_group_id"), agent=row.get("agent"))
+        return True
+    except Exception:
+        return False
+
+
+KIND_LABELS = {"slack_report": "new Slack report", "slack_report_test": "Slack test send", SUB_AGENT_KIND: "new sub-agent"}
+CARDS_IN_PROMPT = 8
+
+
+async def chat_cards_block(db, user_id: str, session_id: str | None) -> str:
+    """The cards in one chat and where each stands, for its agent's system prompt: what is still waiting
+    for the owner, and what was approved (a report's id) or declined. "" when the chat has none."""
+    if not session_id:
+        return ""
+    try:
+        rows = await db[LOG].find({"user_id": user_id, "session_id": session_id, "proposals.0": {"$exists": True}},
+                                  {"proposals": 1, "created_at": 1}).sort("created_at", 1).to_list(length=50)
+    except Exception:
+        return ""
+    cards = [p for r in rows for p in (r.get("proposals") or [])][-CARDS_IN_PROMPT:]
+    if not cards:
+        return ""
+    lines = []
+    for p in cards:
+        applied = p.get("applied") if isinstance(p.get("applied"), dict) else {}
+        status = p.get("status") or PENDING
+        if p.get("superseded_by"):
+            status = "replaced by a newer card"
+        elif status == PENDING:
+            status = "waiting for the owner on its card"
+        elif status == APPROVED and applied.get("report_id"):
+            status = f"approved: report created, id {applied['report_id']}"
+        elif status == APPROVED and applied.get("type") == "slack_report_test":
+            status = f"approved: test sent to #{applied.get('channel_name') or 'its channel'}"
+        lines.append(f"- \"{p.get('title')}\" ({KIND_LABELS.get(p.get('kind'), 'proposal')}): {status}")
+    return ("\n## Cards in this chat\nThe proposals shown to the owner in this chat, oldest first, as the server "
+            "has them now. Trust this over what earlier messages say. Never call a waiting card approved, and "
+            "never propose again what is waiting or approved; use a created report's id.\n" + "\n".join(lines) + "\n")
+
+
 # ── the card a Marketing Guru proposal names ─────────────────────────────────────
 
 def card_ref(proposal: dict) -> tuple[str | None, list[str] | None]:

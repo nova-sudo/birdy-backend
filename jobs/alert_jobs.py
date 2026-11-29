@@ -14,7 +14,11 @@ _TOTAL_KEY = "*"
 
 
 def _firing_keys(eval_result: dict) -> set:
-    """What is firing right now: each triggered client of a per-client alert, else the alert as a whole."""
+    """What is firing right now: each tripped campaign / ad set / ad of a per-entity alert, each triggered
+    client of a per-client alert, else the alert as a whole."""
+    entities = eval_result.get("entity_results")
+    if entities is not None:
+        return {f"{r.get('group_id')}:{r.get('entity_id')}" for r in entities if r.get("triggered")}
     per_client = eval_result.get("per_client_results")
     if per_client:
         return {str(r.get("group_id") or r.get("group_name")) for r in per_client if r.get("triggered")}

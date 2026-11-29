@@ -47,6 +47,8 @@ import uuid
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from services import alert_matches
+from services import report_entities as ents
 from services import report_template as core
 from services.report_template import (  # re-exported: the report's public API lives here
     CATALOG, FREQUENCIES, LEGACY_ITEM_KEYS, PERIODS, PLACEHOLDER_GUIDE, SECTION_PERIODS, SOURCE_LABELS,
@@ -218,10 +220,105 @@ def _image_el(el, where, errs):
     return {"type": "image", "image_url": el["image_url"][:3000], "alt_text": str(el.get("alt_text") or "image")[:2000]}
 
 
+def _name_hint(bad) -> str:
+    return f" {ents.NAME_HINT}" if any(str(m).lower() in ents.NAME_WORDS for m in bad) else ""
+
+
+def _limit(bd, default, cap) -> int:
+    try:
+        n = int(bd.get("limit") or default)
+    except (TypeError, ValueError):
+        n = default
+    return max(1, min(cap, n))
+
+
+def _scope(bd, out, where, errs, clients) -> bool:
+    """The binding's period and clients, shared by every kind and level. False when one is wrong."""
+    if bd.get("period"):
+        if bd["period"] not in SECTION_PERIODS or out.get("by") == "day":
+            errs.append(f"{where}.birdy_data.period: one of {', '.join(SECTION_PERIODS)} (not for by='day')")
+            return False
+        out["period"] = bd["period"]
+    refs = bd.get("clients") or bd.get("client")
+    if refs and refs != "all":
+        if isinstance(refs, str):
+            refs = [r.strip() for r in refs.split(",") if r.strip()]
+        ids = []
+        for r in refs:
+            cid = core._resolve_client(r, clients) if clients is not None else r
+            if not cid:
+                errs.append(f"{where}.birdy_data.clients: no client called {r!r}")
+                return False
+            ids.append(cid)
+        out["clients"] = ids
+    return True
+
+
+LEVEL_BLOCKS = ("data_visualization", "table", "data_table", "carousel")
+
+
+def _check_level(kind, bd, level, where, errs, clients):
+    """A binding whose rows are campaigns, ad sets or ads (birdy_data "level")."""
+    metrics = bd.get("metrics") or ([bd["metric"]] if bd.get("metric") else [])
+    noun = ents.LEVEL_LABELS[level].lower()
+    if not metrics or not isinstance(metrics, list):
+        errs.append(f"{where}.birdy_data.metrics: list the metrics to show for each {noun}, from "
+                    f"{', '.join(ents.LEVEL_METRICS)}")
+        return None
+    bad = [m for m in metrics if m not in ents.LEVEL_METRICS]
+    if bad:
+        errs.append(f"{where}.birdy_data.metrics: unknown at level={level} {bad} — a {noun} row has "
+                    f"{', '.join(ents.LEVEL_METRICS)}; its {noun} and client names fill the first columns by "
+                    f"themselves.{_name_hint(bad)}")
+        return None
+    metrics = list(dict.fromkeys(metrics))
+    out = {"level": level}
+    if kind == "data_visualization":
+        chart = bd.get("chart")
+        if chart not in CHART_KINDS:
+            errs.append(f"{where}.birdy_data.chart: one of {', '.join(CHART_KINDS)}")
+            return None
+        if bd.get("by") == "day" or bd.get("split") or bd.get("compare"):
+            errs.append(f"{where}.birdy_data: a {noun} chart compares {noun}s over the report's period; by='day', "
+                        "split and compare work only for clients")
+            return None
+        if chart == "pie" and len(metrics) != 1:
+            errs.append(f"{where}.birdy_data: a pie chart shows exactly one metric")
+            return None
+        out.update(chart=chart, by="client")
+        cap = 12 if chart == "pie" else 20
+    else:
+        cap = {"table": 99, "data_table": 200, "carousel": 10}[kind]
+        if len(metrics) > (3 if kind == "carousel" else 18):
+            errs.append(f"{where}.birdy_data.metrics: at most {3 if kind == 'carousel' else 18}")
+            return None
+        if kind != "carousel" and bd.get("total_row"):
+            out["total_row"] = True
+    out.update(metrics=metrics, sort=bd.get("sort") if bd.get("sort") in metrics else metrics[0],
+               order="worst" if bd.get("order") == "worst" else "best", limit=_limit(bd, 10, cap))
+    return out if _scope(bd, out, where, errs, clients) else None
+
+
 def _check_birdy_data(kind, bd, where, errs, clients):
     if not isinstance(bd, dict):
         errs.append(f"{where}.birdy_data: must be an object")
         return None
+    if bd.get("source") is not None:
+        if bd["source"] != "alert_matches":
+            errs.append(f"{where}.birdy_data.source: only \"alert_matches\" (what tripped the alert that sent the report)")
+            return None
+        if kind not in ("table", "data_table"):
+            errs.append(f"{where}.birdy_data.source=alert_matches fills a table or data_table; for text use "
+                        "{{alert_matches}}")
+            return None
+        return {"source": "alert_matches", "limit": _limit(bd, 25, alert_matches.MAX_MATCHES)}
+    by_level = ents.level_of(bd.get("by")) if bd.get("by") not in (None, "client", "day") else None
+    level = ents.level_of(bd.get("level")) or by_level
+    if bd.get("level") and not ents.level_of(bd.get("level")):
+        errs.append(f"{where}.birdy_data.level: campaign, adset or ad")
+        return None
+    if level:
+        return _check_level(kind, bd, level, where, errs, clients)
     out = {}
     if kind == "data_visualization":
         chart = bd.get("chart")
@@ -230,7 +327,8 @@ def _check_birdy_data(kind, bd, where, errs, clients):
             return None
         by = bd.get("by") or "client"
         if by not in ("client", "day"):
-            errs.append(f"{where}.birdy_data.by: 'client' or 'day'")
+            errs.append(f"{where}.birdy_data.by: 'client' or 'day' (for campaigns, ad sets or ads use \"level\": "
+                        "\"campaign\" | \"adset\" | \"ad\")")
             return None
         catalog = DAILY_METRICS if by == "day" else CATALOG
         metrics = bd.get("metrics") or ([bd["metric"]] if bd.get("metric") else [])
@@ -244,7 +342,7 @@ def _check_birdy_data(kind, bd, where, errs, clients):
             if by == "day" and any(m in CATALOG for m in bad):
                 hint = (". To compare periods use by='client' with \"compare\": \"previous\" "
                         "(e.g. yesterday vs the day before)")
-            errs.append(f"{where}.birdy_data.metrics: unknown {bad} — by={by} can plot {names}{hint}")
+            errs.append(f"{where}.birdy_data.metrics: unknown {bad} — by={by} can plot {names}{hint}{_name_hint(bad)}")
             return None
         if chart == "pie" and len(metrics) != 1:
             errs.append(f"{where}.birdy_data: a pie chart shows exactly one metric")
@@ -286,7 +384,7 @@ def _check_birdy_data(kind, bd, where, errs, clients):
             return None
         bad = [m for m in metrics if m not in CATALOG]
         if bad:
-            errs.append(f"{where}.birdy_data.metrics: unknown {bad}; use list_report_metrics")
+            errs.append(f"{where}.birdy_data.metrics: unknown {bad}; use list_report_metrics{_name_hint(bad)}")
             return None
         if len(metrics) > cap:
             errs.append(f"{where}.birdy_data.metrics: at most {cap}")
@@ -298,24 +396,7 @@ def _check_birdy_data(kind, bd, where, errs, clients):
                    limit=max(1, min(row_cap, int(bd.get("limit") or min(row_cap, 10)))))
         if kind != "carousel" and bd.get("total_row"):
             out["total_row"] = True
-    if bd.get("period"):
-        if bd["period"] not in SECTION_PERIODS or out.get("by") == "day":
-            errs.append(f"{where}.birdy_data.period: one of {', '.join(SECTION_PERIODS)} (not for by='day')")
-            return None
-        out["period"] = bd["period"]
-    refs = bd.get("clients")
-    if refs and refs != "all":
-        if isinstance(refs, str):
-            refs = [r.strip() for r in refs.split(",") if r.strip()]
-        ids = []
-        for r in refs:
-            cid = core._resolve_client(r, clients) if clients is not None else r
-            if not cid:
-                errs.append(f"{where}.birdy_data.clients: no client called {r!r}")
-                return None
-            ids.append(cid)
-        out["clients"] = ids
-    return out
+    return out if _scope(bd, out, where, errs, clients) else None
 
 
 def _check_block(b, i, errs, clients, counters):
@@ -515,8 +596,8 @@ def _check_block(b, i, errs, clients, counters):
     return out
 
 
-_BINDING_KEYS = ("chart", "by", "metrics", "metric", "days", "limit", "split", "clients", "period",
-                 "sort", "order", "total_row", "compare")
+_BINDING_KEYS = ("chart", "by", "metrics", "metric", "days", "limit", "split", "clients", "client", "period",
+                 "sort", "order", "total_row", "compare", "level", "source")
 
 
 def _binding_from(d: dict, keys=_BINDING_KEYS) -> dict:
@@ -544,8 +625,8 @@ def _repair(b):
                 bd["chart"] = chart["type"]
             elif isinstance(chart, str):
                 bd["chart"] = chart
-            bd.update(_binding_from(b, ("by", "metrics", "metric", "days", "limit", "split", "clients", "period",
-                                        "compare")))
+            bd.update(_binding_from(b, ("by", "metrics", "metric", "days", "limit", "split", "clients", "client",
+                                        "period", "compare", "level", "sort", "order")))
             if bd.get("metrics") or bd.get("metric"):
                 b = {k: v for k, v in b.items() if k not in _BINDING_KEYS}
                 b["birdy_data"] = bd
@@ -557,10 +638,11 @@ def _repair(b):
             rows = [[({**c, "type": "raw_text"} if isinstance(c, dict) and c.get("type") in ("plain_text", "mrkdwn", "text") else c)
                      for c in r] if isinstance(r, list) else r for r in rows]
             b = {**b, "rows": rows}
-        live = b.get("birdy_data") or _binding_from(b, ("metrics", "sort", "order", "limit", "total_row", "clients", "period"))
+        keys = ("metrics", "sort", "order", "limit", "total_row", "clients", "client", "period", "level", "source")
+        live = b.get("birdy_data") or _binding_from(b, keys)
         rows_ok = isinstance(rows, list) and len(rows) >= 2 and all(isinstance(r, list) and r for r in rows)
-        if not b.get("birdy_data") and live.get("metrics") and not rows_ok:
-            b = {k: v for k, v in b.items() if k not in ("rows", "metrics", "sort", "order", "limit", "total_row", "clients", "period")}
+        if not b.get("birdy_data") and (live.get("metrics") or live.get("source")) and not rows_ok:
+            b = {k: v for k, v in b.items() if k not in ("rows", *keys)}
             b["birdy_data"] = live
     elif kind == "carousel" and isinstance(b.get("elements"), list):
         b = {**b, "elements": [({**c, "type": "card"} if isinstance(c, dict) and not c.get("type") else c) for c in b["elements"]]}
@@ -600,9 +682,11 @@ def fit_to_slack(raw: dict, max_blocks: int = MAX_BLOCKS) -> tuple[dict, list[st
             if charts > MAX_CHARTS:
                 bd = b.get("birdy_data") or {}
                 title = b.get("title") if isinstance(b.get("title"), str) else "Chart"
-                if bd.get("by", "client") == "client" and bd.get("metrics"):
+                if bd.get("by", "client") != "day" and bd.get("metrics"):
+                    keep = _binding_from(bd, ("level", "sort", "order", "clients", "client", "period"))
                     out.append({"type": "data_table", "caption": title[:150],
-                                "birdy_data": {"metrics": bd["metrics"][:19], "limit": bd.get("limit") or 10}})
+                                "birdy_data": {**keep, "metrics": bd["metrics"][:18 if keep.get("level") else 19],
+                                               "limit": bd.get("limit") or 10}})
                     notes.append(f"Slack allows {MAX_CHARTS} charts per message, so “{title}” became a sortable table.")
                 else:
                     notes.append(f"Slack allows {MAX_CHARTS} charts per message, so “{title}” was left out.")
@@ -810,14 +894,41 @@ def _metrics_of(blocks) -> set[str]:
     return {m for b in blocks for m in (b.get("birdy_data") or {}).get("metrics") or [] if m in CATALOG}
 
 
+def _levels_of(blocks, base: str) -> dict[str, set[str]]:
+    """{level: presets} the campaign / ad set / ad bindings read."""
+    out: dict[str, set[str]] = {}
+    for b in blocks:
+        bd = b.get("birdy_data") or {}
+        if bd.get("level") in ents.LEVELS:
+            p = bd.get("period")
+            out.setdefault(bd["level"], set()).add(core._PRESET_KEY.get(p, p) if p else base)
+    return out
+
+
+def uses_alert_matches(template: dict) -> bool:
+    blocks = template.get("blocks") or []
+    return (any((b.get("birdy_data") or {}).get("source") == "alert_matches" for b in blocks)
+            or any(t["name"] == "alert_matches" for t in all_tokens(blocks)))
+
+
 async def build_context(db, user_id: str, template: dict, now_utc: datetime, previous: dict | None = None,
                         allow_sample: bool = False, preview: bool = False) -> core.Context:
     blocks = template.get("blocks") or []
     tokens = all_tokens(blocks)
-    return await core.load_context(
+    ctx = await core.load_context(
         db, user_id, template["frequency"], now_utc, tokens=tokens, extra_presets=_presets_of(blocks),
         daily=_needs_daily(blocks), previous=previous, allow_sample=allow_sample, preview=preview,
         metrics=_metrics_of(blocks))
+    ctx.entities = {}
+    levels = _levels_of(blocks, ctx.base)
+    if levels:
+        if ctx.sample:
+            names = list(ctx.names.values())
+            ctx.entities = {(lv, p): ents.sample_rows(lv, names) for lv, ps in levels.items() for p in ps}
+        else:
+            for lv, ps in levels.items():
+                ctx.entities.update(await ents.load(db, user_id, [lv], ps, list(ctx.groups)))
+    return ctx
 
 
 # ── Rendering ─────────────────────────────────────────────────────────────────
@@ -989,6 +1100,82 @@ def _cards(ctx, bd) -> list[dict] | None:
     return cards
 
 
+def _rank_entities(ctx, bd) -> tuple[list[tuple[dict, dict]], int]:
+    """([(row, {metric: value})] sorted like _rank_clients, cut to the limit), and how many there were."""
+    preset = ctx.preset({"period": bd.get("period")})
+    rows = getattr(ctx, "entities", {}).get((bd["level"], preset)) or []
+    if bd.get("clients") and not ctx.sample:
+        keep = set(bd["clients"])
+        rows = [r for r in rows if r["client_id"] in keep]
+    metrics, sort = bd["metrics"], bd.get("sort") or bd["metrics"][0]
+    ranked = [(r, {m: ents.figure(m, r["raw"]) for m in metrics}) for r in rows]
+    lower = CATALOG[sort].get("lower_is_better")
+    ranked.sort(key=lambda r: (r[1][sort] is None, (r[1][sort] or 0) * (1 if lower else -1), -r[0]["raw"]["spend"]))
+    if bd.get("order") == "worst":
+        ranked = [r for r in ranked if r[1][sort] is not None][::-1] + [r for r in ranked if r[1][sort] is None]
+    return ranked[: bd["limit"]], len(ranked)
+
+
+def _one_client(bd) -> bool:
+    return len(bd.get("clients") or []) == 1
+
+
+def _entity_chart(ctx, bd) -> dict | None:
+    rows, _ = _rank_entities(ctx, bd)
+    if not rows:
+        return None
+    used_cats: set = set()
+    cats = [_short(r["name"], used_cats) for r, _ in rows]
+    if bd["chart"] == "pie":
+        m = bd["metrics"][0]
+        segs = [{"label": c, "value": round(v[m], 2)} for c, (_, v) in zip(cats, rows) if (v[m] or 0) > 0]
+        return {"type": "pie", "segments": segs} if segs else None
+    used: set = set()
+    return {"type": bd["chart"],
+            "series": [{"name": _short(CATALOG[m]["label"], used),
+                        "data": [{"label": c, "value": round(v[m] or 0, 2)} for c, (_, v) in zip(cats, rows)]}
+                       for m in bd["metrics"]],
+            "axis_config": {"categories": cats, "x_label": ents.LEVEL_LABELS[bd["level"]]}}
+
+
+def _entity_table(ctx, bd) -> list[list[dict]] | None:
+    rows, total = _rank_entities(ctx, bd)
+    if not rows:
+        return None
+    with_client = not _one_client(bd)
+    head = [ents.LEVEL_LABELS[bd["level"]]] + (["Client"] if with_client else []) + [CATALOG[m]["label"] for m in bd["metrics"]]
+    out = [[{"type": "raw_text", "text": h} for h in head]]
+    for r, vals in rows:
+        out.append([{"type": "raw_text", "text": r["name"][:200]}]
+                   + ([{"type": "raw_text", "text": r["client_name"][:200]}] if with_client else [])
+                   + [_cell(m, vals[m], ctx) for m in bd["metrics"]])
+    if bd.get("total_row"):
+        sums = ents.add([r for r, _ in rows])
+        label = "Total" if len(rows) == total else f"Total (top {len(rows)} of {total})"
+        out.append([{"type": "raw_text", "text": label}] + ([{"type": "raw_text", "text": " "}] if with_client else [])
+                   + [_cell(m, ents.figure(m, sums), ctx) for m in bd["metrics"]])
+    return out
+
+
+def _entity_cards(ctx, bd) -> list[dict] | None:
+    rows, _ = _rank_entities(ctx, bd)
+    if not rows:
+        return None
+    window = core.SECTION_PERIODS.get(bd.get("period"), ctx.period["label"].lower())
+    cards = []
+    for r, vals in rows:
+        body = " · ".join(f"{CATALOG[m]['label']} {core.fmt(m, vals[m], ctx.currency) if vals[m] is not None else 'n/a'}"
+                          for m in bd["metrics"])
+        cards.append({"type": "card", "title": {"type": "mrkdwn", "text": f"*{r['name'].replace('<', '‹').replace('>', '›')}*"[:150]},
+                      "subtitle": {"type": "plain_text", "text": f"{r['client_name']} · {window}"[:150]},
+                      "body": {"type": "mrkdwn", "text": body[:200]}})
+    return cards
+
+
+def _matches_table(ctx, bd) -> list[list[dict]] | None:
+    return alert_matches.table_rows((getattr(ctx, "event", None) or {}).get("matches") or [], ctx.currency, bd["limit"])
+
+
 def _no_data(text: str) -> dict:
     return {"type": "context", "elements": [{"type": "mrkdwn", "text": f"_{text}: no data for this period yet_"}]}
 
@@ -1014,6 +1201,10 @@ def _cap_text(b: dict) -> dict:
     return b
 
 
+# Event values that carry campaign / client names from Meta: escaped whole, so a name can never ping or link.
+_NAMED_EVENT_TOKENS = frozenset({"alert_matches", "alert_message", "account_name"})
+
+
 def render(template: dict, ctx: core.Context, take: str | None = None) -> tuple[list[dict], str]:
     """Slack blocks (live numbers filled, data blocks expanded) + notification fallback text."""
     def fill_string(s: str, md: bool) -> str:
@@ -1027,7 +1218,9 @@ def render(template: dict, ctx: core.Context, take: str | None = None) -> tuple[
                 value = value[1:]  # a list already on its own line: no extra break, no stray indent
                 if out:
                     out[-1] = out[-1].rstrip(" \t")
-            if md and tok["name"] in ctx.agent and tok["name"] not in core.TRUSTED_AGENT_TOKENS:
+            untrusted = (tok["name"] in ctx.agent and tok["name"] not in core.TRUSTED_AGENT_TOKENS) or \
+                tok["name"] in _NAMED_EVENT_TOKENS
+            if md and untrusted:
                 out.append(core._escape_all(value))  # an ad or client name must never ping or link
             else:
                 out.append(core._escape(value) if md else value)
@@ -1045,7 +1238,35 @@ def render(template: dict, ctx: core.Context, take: str | None = None) -> tuple[
     for b in copy.deepcopy(template.get("blocks") or []):
         note = None
         bd = b.pop("birdy_data", None)
-        if bd is not None:
+        if bd is not None and bd.get("source") == "alert_matches":
+            rows = _matches_table(ctx, bd)
+            if not rows:
+                what = b.get("caption") or "What tripped the alert"
+                blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": (
+                    f"_{what}: fills with the campaigns or clients that tripped the alert when it fires_"
+                    if ctx.preview else f"_{what}: nothing tripped_")}]})
+                continue
+            b["rows"] = rows
+        elif bd is not None and bd.get("level"):
+            if b["type"] == "data_visualization":
+                chart = _entity_chart(ctx, bd)
+                if not chart:
+                    blocks.append(_no_data(b["title"]))
+                    continue
+                b["chart"] = chart
+            elif b["type"] in ("table", "data_table"):
+                rows = _entity_table(ctx, bd)
+                if not rows:
+                    blocks.append(_no_data(b.get("caption") or "Table"))
+                    continue
+                b["rows"] = rows
+            elif b["type"] == "carousel":
+                cards = _entity_cards(ctx, bd)
+                if not cards:
+                    blocks.append(_no_data(ents.LEVEL_LABELS[bd["level"]] + "s"))
+                    continue
+                b["elements"] = cards
+        elif bd is not None:
             if b["type"] == "data_visualization":
                 chart = _chart(ctx, bd)
                 if not chart:
@@ -1127,13 +1348,18 @@ def describe(template: dict) -> list[str]:
     out = []
     for b in template.get("blocks") or []:
         bd = b.get("birdy_data") or {}
-        if b["type"] == "data_visualization":
+        level = bd.get("level")
+        if bd.get("source") == "alert_matches":
+            out.append(f"{b['type']} of what tripped the alert (campaign or client, client, figure, threshold)")
+        elif b["type"] == "data_visualization":
             what = f"{bd.get('chart', (b.get('chart') or {}).get('type'))} chart “{b.get('title')}”"
             if bd:
-                what += f" of {', '.join(bd.get('metrics', []))} by {bd.get('by', 'client')}"
+                what += f" of {', '.join(bd.get('metrics', []))} by {level or bd.get('by', 'client')}"
             out.append(what)
         elif b["type"] in ("table", "data_table", "carousel") and bd:
-            out.append(f"{b['type']} of clients ({', '.join(bd.get('metrics', []))})")
+            rows = f"{ents.LEVEL_LABELS[level].lower()}s" if level else "clients"
+            extra = f", sorted by {bd.get('sort')} {bd.get('order')} first, top {bd.get('limit')}" if level else ""
+            out.append(f"{b['type']} of {rows} ({', '.join(bd.get('metrics', []))}{extra})")
         else:
             out.append(b["type"])
     return out
@@ -1159,6 +1385,13 @@ Live data — two ways, never type a figure yourself (a number you read with a t
      Pie = exactly one metric. Up to 12 series, up to 20 categories; negative values are fine.
    table / data_table: {"metrics": [...], "sort": metric, "order": "best"|"worst", "limit": n, "total_row": true, "clients": [...], "period": window}
    carousel: {"metrics": [1-3], "sort", "order", "limit": 1-10, "period"} → one card per client.
+   Campaigns, ad sets or ads instead of clients: add "level": "campaign" | "adset" | "ad" to a table, data_table, carousel or
+     chart binding (Marketing Guru's reports). Rows are campaigns: the campaign and client names fill the first columns by
+     themselves. Metrics at a level: spend, leads, cpl, impressions, reach, clicks, ctr, cpc, cpm, frequency. Options: "sort",
+     "order": "worst" (highest CPL / lowest leads first) | "best", "limit" (top N), "clients": ["<client name>"] (one client's
+     campaigns), "period", "total_row". There is no campaign_name metric. Charts at a level plot one bar per campaign (no by=day).
+   What tripped an alert (reports sent when an alert fires): a table or data_table with {"source": "alert_matches", "limit": n}
+     → campaign (or client), client, the alert's figure, threshold. In text: {{alert_matches}}.
 
 Exact shapes that work (copy them):
 {"type": "data_visualization", "title": "Daily ad spend", "birdy_data": {"chart": "line", "by": "day", "metrics": ["spend"], "days": 14}}
@@ -1171,6 +1404,12 @@ A daily sales-team report (Sales Coach):
   {"type": "section", "fields": [{"type": "mrkdwn", "text": "*Booked*\n{{booked}} {{booked show=change}}"}, {"type": "mrkdwn", "text": "*Closed*\n{{closed}} {{closed show=change}}"}, {"type": "mrkdwn", "text": "*Speed to lead*\n{{speed_to_lead}} {{speed_to_lead show=change}}"}, {"type": "mrkdwn", "text": "*Calls*\n{{hp_total_calls}}"}]}
   {"type": "data_table", "caption": "Sales team by client", "birdy_data": {"metrics": ["booked", "closed", "speed_to_lead", "speed_within_target", "hp_total_calls"], "sort": "booked", "total_row": true}}
   {"type": "data_visualization", "title": "Booked: yesterday vs day before", "birdy_data": {"chart": "bar", "by": "client", "metrics": ["booked"], "compare": "previous"}}
+Worst campaigns by CPL: {"type": "data_table", "caption": "Campaigns by CPL", "birdy_data": {"level": "campaign", "metrics": ["spend", "leads", "cpl"], "sort": "cpl", "order": "worst", "limit": 10}}
+One client's campaigns by spend: {"type": "data_visualization", "title": "Glow Clinic campaigns", "birdy_data": {"chart": "bar", "level": "campaign", "metrics": ["spend"], "clients": ["Glow Clinic"], "limit": 8}}
+A report for an alert checked per campaign (trigger alert_fired):
+  {"type": "header", "text": "{{event}}"}
+  {"type": "section", "text": {"type": "mrkdwn", "text": "*Campaigns past the limit*\n{{alert_matches}}"}}
+  {"type": "data_table", "caption": "What tripped", "birdy_data": {"source": "alert_matches"}}
 Never put metrics inside "chart" — live charts take birdy_data and no "chart" key.
 Never write a Markdown pipe table (| a | b |): Slack shows the pipes. One with typed figures is refused; use data_table.
 """

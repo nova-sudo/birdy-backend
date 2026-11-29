@@ -203,7 +203,7 @@ async def test_birdy_keeps_agency_writes_in_its_own_chat_only(mock_db, registry,
     p.calls.clear()
     await chat(p, registry, mock_db, agent="media_buyer")
     asked = set(p.offered("birdy"))          # Birdy asked by Marketing Guru: read only
-    assert not asked & set(defs.BIRDY_WRITE) and "get_client" in asked
+    assert not asked & (set(defs.BIRDY_WRITE) - defs.CARD_TOOL_NAMES) and "get_client" in asked
 
 
 async def test_one_client_birdy_has_no_agency_wide_config_and_pins_its_writes(mock_db, registry, data, mcp):

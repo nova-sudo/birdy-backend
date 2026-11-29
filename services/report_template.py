@@ -144,7 +144,8 @@ SPECIAL_TOKENS = ("ranking", "breakdown", "alerts", "flagged_ads", "birdy_take",
 # Filled from the Birdy event that sent the report (services/report_events.py);
 # blank in a scheduled report.
 EVENT_TOKENS = {"event": "the event", "alert_name": "alert name", "alert_message": "alert message",
-                "account_name": "account name", "metric_name": "metric name"}
+                "account_name": "account name", "metric_name": "metric name",
+                "alert_matches": "what tripped the alert"}
 
 # Placeholders only the Birdy Media Buying Agent's Slack templates (ai/agents/stock/templates.py)
 # may use. `validate` here never accepts them: a template says which it allows. They resolve from
@@ -258,8 +259,12 @@ def _check_token(tok: dict, clients: dict[str, str] | None, extra: frozenset | s
     elif name in ("birdy_take", "period", "date", "client_count") or name in EVENT_TOKENS or name in extra:
         pass
     else:
-        errs.append(f"{where}: unknown placeholder; metrics are {', '.join(CATALOG)}, "
-                    f"others are {', '.join((*SPECIAL_TOKENS, *EVENT_TOKENS))}")
+        from services.report_entities import NAME_HINT, NAME_WORDS
+        if name in NAME_WORDS:
+            errs.append(f"{where}: unknown placeholder. {NAME_HINT}")
+        else:
+            errs.append(f"{where}: unknown placeholder; metrics are {', '.join(CATALOG)}, "
+                        f"others are {', '.join((*SPECIAL_TOKENS, *EVENT_TOKENS))}")
     return errs
 
 
@@ -798,6 +803,11 @@ def _resolve(tok: dict, ctx: Context) -> str:
         return ctx.now_utc.strftime("%a %-d %b")
     if name == "client_count":
         return str(len(ctx.groups))
+    if name == "alert_matches":
+        from services import alert_matches
+        limit = int(opts["limit"]) if str(opts.get("limit", "")).isdigit() else 10
+        listed = alert_matches.text(ctx.event.get("matches") or [], cur, max(1, min(25, limit)))
+        return listed or (f"‹{EVENT_TOKENS[name]}›" if ctx.preview else "")
     if name in EVENT_TOKENS:
         return ctx.event.get(name) or (f"‹{EVENT_TOKENS[name]}›" if ctx.preview else "")
     return ""
@@ -1035,4 +1045,10 @@ Placeholders: {{name key=value key="value with spaces"}}
 - Sales Coach's outcomes (listed only when its setup has what they need): {{booked}}, {{closed}} (the owner's own
   booked / closed definitions), {{speed_to_lead}} (average minutes), {{speed_within_target}} (share of calls within the
   speed target). Calls: {{hp_total_calls}}, {{hp_answered_calls}}, {{hp_connect_rate}} ... e.g. {{booked client="Aura" show=change}}
-- Reports sent by a Birdy event only: {{event}} → "Alert: CPL above £40", {{alert_name}}, {{alert_message}}, {{account_name}}, {{metric_name}} (blank in scheduled reports)"""
+- Reports sent by a Birdy event only: {{event}} → "Alert: CPL above £40", {{alert_name}}, {{alert_message}}, {{account_name}}, {{metric_name}} (blank in scheduled reports)
+- {{alert_matches}} [limit=10] (alert_fired reports): one bullet per campaign / ad set / ad / client that tripped the alert,
+  e.g. "• Lead gen · Spring (Glow Clinic): CPL £5.20, over £4.00". As a table: {"type": "data_table", "caption": "What tripped",
+  "birdy_data": {"source": "alert_matches"}} (columns: campaign, client, the alert's metric, threshold). An alert names
+  campaigns only when it is checked per campaign (create_alert tracking_mode="per_campaign").
+- Campaign / ad set / ad names are not placeholders or metrics: a table or chart with "level": "campaign" in its birdy_data
+  lists campaigns (see blocks)."""
