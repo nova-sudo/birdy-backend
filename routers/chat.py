@@ -1,6 +1,8 @@
 import asyncio
 import json
 import logging
+import re
+import time
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -34,6 +36,7 @@ from ai.tools.attribution_tools import register_attribution_tools
 from ai.orchestrator import run_chat
 from ai.team import definitions as team_defs
 from ai.team import proposals as team_proposals
+from ai.team import route as team_route
 from services import report_proposals, slack_report_ops
 from ai.team import setup as team_setup
 from ai.team.sales_coach import register_sales_coach_tools
@@ -249,14 +252,29 @@ KEEPALIVE_SECONDS = 15
 _RUNNING: set = set()   # strong references to running stream turns
 
 
+async def _save_route_time(db, user_id: str, session_id, route: dict) -> None:
+    """The archived reply keeps the true time too, so the map says the same after a reload. Best-effort."""
+    if not session_id:
+        return
+    try:
+        row = await db["ai_conversation_log"].find_one(
+            {"user_id": user_id, "session_id": session_id, "role": "assistant", "route": {"$exists": True}},
+            {"_id": 1}, sort=[("created_at", -1)])
+        if row:
+            await db["ai_conversation_log"].update_one({"_id": row["_id"]}, {"$set": {"route": route}})
+    except Exception:
+        logger.debug("route time not saved", exc_info=True)
+
+
 def _sse(event: str, data) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str, separators=(',', ':'))}\n\n"
 
 
 async def _event_stream(db, mongo_client, current_user: str, request: ChatRequest, provider,
-                        stock_card_id, lessons_agent_id):
+                        stock_card_id, lessons_agent_id, started: float | None = None):
     queue: asyncio.Queue = asyncio.Queue()
     last = {"route": None}
+    t0 = started if started is not None else time.monotonic()
 
     def on_route(route: dict) -> None:
         if route != last["route"]:
@@ -267,6 +285,11 @@ async def _event_stream(db, mongo_client, current_user: str, request: ChatReques
         try:
             result = await _run_turn(db, mongo_client, current_user, request, provider,
                                      stock_card_id, lessons_agent_id, on_route=on_route)
+            if result.get("route"):
+                # One last route update once the answer is out, with the reply's true time (QA M16).
+                result["route"] = team_route.with_true_time(result["route"], time.monotonic() - t0)
+                await _save_route_time(db, current_user, result.get("session_id"), result["route"])
+                on_route(result["route"])
             queue.put_nowait(("final", ChatResponse(**result).model_dump(mode="json")))
         except NoAiCredentialError:
             queue.put_nowait(("error", {"message": "no_ai_credentials"}))
@@ -296,6 +319,7 @@ async def chat_stream(
     request: ChatRequest,
     current_user: str = Depends(get_current_user),
 ):
+    started = time.monotonic()
     async with get_mongo_client() as mongo_client:
         db = get_db(mongo_client)
         try:
@@ -307,7 +331,7 @@ async def chat_stream(
     # The Motor client is a process-wide singleton (dependencies.get_mongo_client),
     # so it stays usable after the context above has exited.
     return StreamingResponse(
-        _event_stream(db, mongo_client, current_user, request, provider, stock_card_id, lessons_agent_id),
+        _event_stream(db, mongo_client, current_user, request, provider, stock_card_id, lessons_agent_id, started),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
     )
@@ -498,6 +522,86 @@ async def undo_proposal(proposal_id: str, current_user: str = Depends(get_curren
 
 MAX_CONVERSATIONS = 100
 TITLE_LENGTH = 60
+TITLE_TURNS = 5          # the user turns a title is picked from
+SEARCH_MAX_CHARS = 100   # a longer search is cut
+SEARCH_SCAN_ROWS = 4000  # the newest archived messages a search reads, so it stays fast however long the history
+SNIPPET_CHARS = 80
+_SNIPPET_LEAD = 30       # characters of context before the match
+# Openers that say nothing about the chat (O20: a sidebar of chats called "hi"). A title skips them.
+_GREETINGS = frozenset({
+    "hi", "hello", "hey", "hiya", "yo", "sup", "howdy", "morning", "good morning", "good afternoon",
+    "good evening", "thanks", "thank you", "ty", "ok", "okay", "test", "testing", "hi there", "hello there",
+    "hey there", "hi birdy", "hey birdy", "hello birdy", "help", "start",
+})
+_NON_WORD = re.compile(r"[^\w\s]", re.UNICODE)
+_PROPOSAL_DATA = re.compile(r"<<<\n(.*)\n>>>", re.DOTALL)
+APPROVED_MARKER = "[APPROVED_PROPOSAL]"
+
+
+def _is_greeting(text: str) -> bool:
+    plain = " ".join(_NON_WORD.sub(" ", text.lower()).split())
+    return not plain or plain in _GREETINGS
+
+
+def _approved_title(text: str) -> str:
+    """"Approved: <proposal title>" for the message an approval starts (proposal_message), never its marker."""
+    m = _PROPOSAL_DATA.search(text)
+    title = None
+    if m:
+        try:
+            title = (json.loads(m.group(1)) or {}).get("title")
+        except (ValueError, AttributeError):
+            title = None
+    return f"Approved: {str(title).strip()}" if title and str(title).strip() else "Approved change"
+
+
+def chat_title(user_turns: list) -> str:
+    """A chat's title from its opening user turns: the first one that says something. Form answers are
+    skipped, greetings ("hi") are used only when nothing better follows, and an approval reads
+    "Approved: <proposal title>"."""
+    fallback = None
+    for c in user_turns or []:
+        c = str(c or "").strip()
+        if not c or c.startswith("[UI_RESPONSE]"):
+            continue
+        if c.startswith(APPROVED_MARKER):
+            return _clip_title(_approved_title(c))
+        if _is_greeting(c):
+            fallback = fallback or c
+            continue
+        return _clip_title(c)
+    return _clip_title(fallback) if fallback else "New Conversation"
+
+
+def _clip_title(text: str) -> str:
+    text = " ".join(text.split())
+    return text[:TITLE_LENGTH] + ("…" if len(text) > TITLE_LENGTH else "")
+
+
+def _snippet(text: str, q: str) -> str:
+    """About SNIPPET_CHARS of `text` around the first match of `q`."""
+    text = " ".join(str(text or "").split())
+    i = text.lower().find(q.lower())
+    if i < 0:
+        return text[:SNIPPET_CHARS] + ("…" if len(text) > SNIPPET_CHARS else "")
+    start = max(0, i - _SNIPPET_LEAD)
+    end = min(len(text), start + SNIPPET_CHARS)
+    start = max(0, min(start, end - SNIPPET_CHARS))
+    return ("…" if start > 0 else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+async def _search_hits(db, match: dict, q: str) -> dict:
+    """{session_id: the first message text in it matching `q`}, case-insensitive, over the newest
+    SEARCH_SCAN_ROWS messages that pass the list's own filters."""
+    rows = await db["ai_conversation_log"].aggregate([
+        {"$match": match},
+        {"$sort": {"created_at": -1}},
+        {"$limit": SEARCH_SCAN_ROWS},
+        {"$match": {"content": {"$regex": re.escape(q), "$options": "i"}}},
+        # newest first, so $last is the session's earliest match
+        {"$group": {"_id": "$session_id", "text": {"$last": "$content"}}},
+    ]).to_list(length=None)
+    return {r["_id"]: r.get("text") or "" for r in rows}
 # Agent chats (a stock card, Teach Birdy, agent setup) are archived with their
 # agent/card and reopened from that agent's page, never from the history list.
 HIDDEN_HISTORY_PAGES = {"stock_card", "stock_lessons", "agent_setup", TEAM_SETUP_PAGE}
@@ -507,13 +611,19 @@ HIDDEN_HISTORY_PAGES = {"stock_card", "stock_lessons", "agent_setup", TEAM_SETUP
 async def list_conversations(
     client_group_id: str | None = None,
     agent: str | None = None,
+    q: str | None = None,
     current_user: str = Depends(get_current_user),
 ):
     """
     The current user's conversations, most recently active first.
 
-    Each entry: { session_id, title, message_count, created_at, updated_at }.
-    The title is the opening user message, which is what the sidebar shows.
+    Each entry: { session_id, title, message_count, created_at, updated_at, ... }.
+    The title is the first user message that says something (chat_title): greetings and form answers are
+    skipped, and an approved proposal reads "Approved: <proposal title>".
+
+    With `q`, only the chats whose title or message text contains it (case-insensitive), within the same
+    client and agent filters; each then has `snippet`: about 80 characters around the first match in the
+    message text, or null when the title matched.
 
     With `client_group_id`, only threads opened from that client's own page.
     Threads logged before this field existed carry no client and so do not
@@ -522,16 +632,19 @@ async def list_conversations(
     async with get_mongo_client() as mongo_client:
         try:
             db = get_db(mongo_client)
+            match = {
+                "user_id": current_user,
+                "source": "birdy",
+                "page": {"$nin": sorted(HIDDEN_HISTORY_PAGES)},
+                **({"client_group_id": client_group_id} if client_group_id else {}),
+                # One team agent's own chats (ai/team). Asks between agents are
+                # never archived, so they never show up here.
+                **({"agent": agent} if agent else {}),
+            }
+            q = " ".join((q or "").split())[:SEARCH_MAX_CHARS]
+            hits = await _search_hits(db, match, q) if q else None
             rows = await db["ai_conversation_log"].aggregate([
-                {"$match": {
-                    "user_id": current_user,
-                    "source": "birdy",
-                    "page": {"$nin": sorted(HIDDEN_HISTORY_PAGES)},
-                    **({"client_group_id": client_group_id} if client_group_id else {}),
-                    # One team agent's own chats (ai/team). Asks between agents are
-                    # never archived, so they never show up here.
-                    **({"agent": agent} if agent else {}),
-                }},
+                {"$match": match},
                 {"$sort": {"created_at": 1}},
                 {"$group": {
                     "_id": "$session_id",
@@ -551,10 +664,11 @@ async def list_conversations(
                     "agent": {"$max": "$agent"},
                 }},
                 {"$sort": {"updated_at": -1}},
-                {"$limit": MAX_CONVERSATIONS},
-                # The title only needs the opening turn; don't ship the rest.
-                {"$set": {"user_turns": {"$slice": ["$user_turns", 3]}}},
-            ]).to_list(length=MAX_CONVERSATIONS)
+                # A search filters on the titles below, so it reads every chat; the list stops at the cap.
+                *([] if q else [{"$limit": MAX_CONVERSATIONS}]),
+                # The title only needs the opening turns; don't ship the rest.
+                {"$set": {"user_turns": {"$slice": ["$user_turns", TITLE_TURNS]}}},
+            ]).to_list(length=None)
 
             # One name lookup for every client-scoped thread in the list,
             # rather than a query per row.
@@ -574,15 +688,17 @@ async def list_conversations(
 
             conversations = []
             for r in rows:
-                # UI responses are protocol noise, not something to title a chat.
-                opening = next(
-                    (c for c in (r.get("user_turns") or [])
-                     if c and not c.startswith("[UI_RESPONSE]")),
-                    "",
-                )
-                title = (opening or "New Conversation")[:TITLE_LENGTH]
-                if opening and len(opening) > TITLE_LENGTH:
-                    title += "…"
+                title = chat_title(r.get("user_turns"))
+                snippet = None
+                if q:
+                    if q.lower() in title.lower():
+                        snippet = None
+                    elif r["_id"] in hits:
+                        snippet = _snippet(hits[r["_id"]], q)
+                    else:
+                        continue
+                    if len(conversations) >= MAX_CONVERSATIONS:
+                        break
                 # A thread whose one tagged client no longer resolves (group
                 # deleted) reads as global rather than wearing a blank badge.
                 gid = r["_scope_gid"] if r.get("_scope_gid") in names else None
@@ -593,6 +709,7 @@ async def list_conversations(
                     "client_group_id": gid,
                     "client_name": names.get(gid),
                     "agent": r.get("agent"),
+                    **({"snippet": snippet} if q else {}),
                     "message_count": r.get("message_count", 0),
                     "created_at": (r.get("created_at") or "").isoformat()
                         if hasattr(r.get("created_at"), "isoformat") else r.get("created_at"),

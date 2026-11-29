@@ -1,6 +1,7 @@
 import contextlib
 import json
 import logging
+import re
 from typing import Optional
 
 from ai.config import MAX_TOOL_ITERATIONS, DEFAULT_TEMPERATURE
@@ -594,6 +595,32 @@ def _group_ids_in_args(args: dict) -> set:
     return found
 
 
+# Words too common in client names to say which client a message is about.
+_GENERIC_NAME_WORDS = frozenset({
+    "the", "and", "of", "for", "ltd", "limited", "llc", "inc", "co", "company", "group", "agency", "clinic",
+    "clinics", "beauty", "aesthetics", "aesthetic", "skin", "skincare", "spa", "salon", "studio", "med",
+    "medical", "health", "wellness", "dental", "hair", "body", "uk", "london", "new", "client",
+})
+
+
+def names_client(message: str, name: str | None, gid: str | None = None) -> bool:
+    """Whether the owner's message names this client: its id, its full name, or a distinctive word of it
+    ("Aura" for "Aura Aesthetics"), as a whole word, any case."""
+    text = (message or "").lower()
+    if not text:
+        return False
+    if gid and gid.lower() in text:
+        return True
+    name = (name or "").lower().strip()
+    if not name:
+        return False
+    if name in text:
+        return True
+    words = set(re.findall(r"[\w']+", text))
+    return any(w in words for w in re.findall(r"[\w']+", name)
+               if len(w) >= 3 and w not in _GENERIC_NAME_WORDS)
+
+
 async def _conversation_scope(db, user_id: str, session_id: str) -> dict:
     """
     Derive a conversation's scope from its archived turns.
@@ -934,9 +961,11 @@ async def run_chat(
             if len(groups_touched) == 1 and not client_group_id:
                 gid = next(iter(groups_touched))
                 group = await db["client_groups"].find_one(
-                    {"user_id": user_id, "id": gid}, {"_id": 1}
+                    {"user_id": user_id, "id": gid}, {"_id": 1, "name": 1}
                 )
-                if group:
+                # Only when the owner named that client: a turn where the agent looked at one client on
+                # its own ("the biggest mover is Aura") keeps an all-clients thread all-clients (QA S15).
+                if group and names_client(message, group.get("name"), gid):
                     await conversation_log.tag_latest_user_turn(
                         db, session_id=session_id, user_id=user_id,
                         client_group_id=gid,
