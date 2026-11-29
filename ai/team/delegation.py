@@ -452,6 +452,12 @@ async def _use_helper(args: dict, frame: rt.Frame, ctx: dict) -> str:
                              gname=frame.client_name, sub=helper, helper=True)
 
 
+# QA O8: an answer built on asks invented "Act · 1 / Fine · 32" for a one-client question. The ask's result
+# says what it holds, next to the answer the model reads.
+ASK_GROUNDING = ("Quote only the figures and % changes in this answer, as written. It has no Act/Watch/Fine "
+                 "counts: leave the bucket line out unless a tool in this reply returned `bucket_line`.")
+
+
 async def _run_nested(frame: rt.Frame, ctx: dict, *, key: str, display: str, question: str, gid, gname,
                       sub, scope_note: str = "", helper: bool = False, window: dict | None = None,
                       extra: str = "") -> str:
@@ -511,7 +517,7 @@ async def _run_nested(frame: rt.Frame, ctx: dict, *, key: str, display: str, que
     step.update(status="done", answer=answer, summary=summary or rt.summarize(answer) or "Answered")
     turn.changed()
     return _result(True, agent=display, answer=rt.clip(answer, ANSWER_MAX_CHARS), proposals=new_props,
-                   **({"note": scope_note} if scope_note else {}))
+                   grounding=ASK_GROUNDING, **({"note": scope_note} if scope_note else {}))
 
 
 # ── the period and the booked definition every ask carries (QA M9) ────────────
