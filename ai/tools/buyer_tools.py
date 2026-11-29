@@ -990,9 +990,90 @@ async def connection_health(db, user_id, group_ids=None) -> dict:
                       "expired token, stale = no good refresh in the last day. Covers inactive clients too.")}
 
 
+HEALTH_CONCURRENCY = 6
+HEALTH_ROWS_PER_CLIENT = 5   # ads / ad sets listed per client; the counts are in the flags
+
+
+async def _health_one(g: dict, token: str) -> tuple[dict | None, list[dict]]:
+    """(client row, errors) for one client's ad account, live from Meta."""
+    errors = []
+    cur = g.get("currency")
+    try:
+        acc = await mb.graph_get(g["act"], {"fields": _ACCOUNT_FIELDS}, token)
+    except mb.MetaError as e:
+        return None, [{"client": _client(g), "error": _short_error(e.message) or e.message}]
+    cur = acc.get("currency") or cur
+    summary, flags = account_flags(acc, cur)
+    ads, adsets = [], []
+    try:
+        from ai.tools.creative_tools import _issues, _learning
+        for a in await mb.graph_list(f"{g['act']}/ads", {
+                "fields": "id,name,effective_status,ad_review_feedback,issues_info,adset_id",
+                **mb.filtering(mb.campaign_scope(g), ("effective_status", "IN", _BAD_AD_STATUSES))}, token):
+            ads.append({"id": a.get("id"), "name": a.get("name"), "status": a.get("effective_status"),
+                        "review_feedback": _review(a.get("ad_review_feedback")), "issues": _issues(a.get("issues_info"))})
+        for st in await mb.graph_list(f"{g['act']}/adsets", {
+                "fields": "id,name,effective_status,issues_info,learning_stage_info",
+                **mb.filtering(mb.campaign_scope(g), ("effective_status", "IN", ["ACTIVE", "WITH_ISSUES"]))}, token):
+            learning, issues = _learning(st.get("learning_stage_info")), _issues(st.get("issues_info"))
+            if issues or (learning or {}).get("learning_limited"):
+                adsets.append({"id": st.get("id"), "name": st.get("name"), "status": st.get("effective_status"),
+                               "learning": learning, "issues": issues})
+    except mb.MetaError as e:
+        errors.append({"client": _client(g), "error": f"ads / ad sets: {e.message}"})
+    rejected = [a for a in ads if a["status"] == "DISAPPROVED"]
+    if rejected:
+        flags.append({"severity": "warning", "issue": f"{len(rejected)} ad(s) rejected in review"})
+    if any(a["status"] == "WITH_ISSUES" for a in ads):
+        flags.append({"severity": "warning", "issue": "Ads with delivery issues"})
+    if any(x["issues"] for x in adsets):
+        flags.append({"severity": "warning", "issue": f"{sum(1 for x in adsets if x['issues'])} ad set(s) with delivery issues"})
+    limited = sum(1 for x in adsets if (x["learning"] or {}).get("learning_limited"))
+    if limited:
+        flags.append({"severity": "info", "issue": f"{limited} ad set(s) Learning Limited"})
+    return {"client": _client(g), "ad_account_id": g["act"], "currency": cur, "account": summary,
+            "flags": flags, "ads_needing_attention": ads[:HEALTH_ROWS_PER_CLIENT],
+            "adsets_with_issues": adsets[:HEALTH_ROWS_PER_CLIENT],
+            **({"more_ads": len(ads) - HEALTH_ROWS_PER_CLIENT} if len(ads) > HEALTH_ROWS_PER_CLIENT else {}),
+            **({"more_adsets": len(adsets) - HEALTH_ROWS_PER_CLIENT} if len(adsets) > HEALTH_ROWS_PER_CLIENT else {}),
+            "healthy": not any(f["severity"] in ("critical", "warning") for f in flags)}, errors
+
+
+def _fit_health(out: dict) -> dict:
+    """Inside the chat's result budget (QA3 W15: 33 clients' full rows were cut to about 9, so "Fine · 1").
+    Healthy clients are names only in `fine`; past the budget the flagged rows lose their ad lists, then their
+    account details, never a client."""
+    import json
+    from ai.config import MAX_RESULT_CHARS
+    budget = MAX_RESULT_CHARS - 500
+    size = lambda: len(json.dumps(out, default=str))  # noqa: E731
+    for drop in (("ads_needing_attention", "adsets_with_issues"), ("account",)):
+        if size() <= budget:
+            break
+        for c in out["clients"]:
+            for k in drop:
+                c.pop(k, None)
+        out["rows_shortened"] = True
+    if size() > budget:
+        # One line per client: name, id and its issues.
+        out["clients"] = [{"name": c["client"]["name"], "id": c["client"]["id"],
+                           "worst": next((sv for sv in ("critical", "warning", "info")
+                                          if any(f["severity"] == sv for f in c["flags"])), None),
+                           "issues": [f["issue"] for f in c["flags"]]} for c in out["clients"]]
+        out["rows_shortened"] = "one line per client: pass group_ids for a client's ads and ad sets"
+    conn = out.get("connections")
+    if size() > budget and isinstance(conn, dict) and conn.get("clients"):
+        # Connection rows to name and state; every one stays.
+        conn["clients"] = [{"name": (r.get("client") or {}).get("name") if isinstance(r.get("client"), dict)
+                            else r.get("name") or r.get("client"), "state": r.get("state")} for r in conn["clients"]]
+    return out
+
+
 async def get_account_health(db, user_id, mongo_client=None, group_ids=None, **_):
+    """Every active client's ad account (or the clients named), live from Meta, read a few at a time."""
+    import asyncio
     connections = await connection_health(db, user_id, group_ids)
-    groups, note = await _accounts(db, user_id, group_ids)
+    groups = await mb.client_accounts(db, user_id, group_ids)
     if not groups:
         return _fail("No client with a Meta ad account matches.", connections=connections)
     mongo_client = mongo_client or db.client
@@ -1006,58 +1087,39 @@ async def get_account_health(db, user_id, mongo_client=None, group_ids=None, **_
         token_flags.append({"severity": "critical", "issue": "Meta connection is invalid: reconnect Meta"})
     elif tok["days_left"] is not None and tok["days_left"] <= 7:
         token_flags.append({"severity": "warning", "issue": f"Meta connection expires in {max(tok['days_left'], 0)} days"})
-    out, errors = [], []
-    for g in groups:
-        cur = g.get("currency")
-        try:
-            acc = await mb.graph_get(g["act"], {"fields": _ACCOUNT_FIELDS}, token)
-        except mb.MetaError as e:
-            errors.append({"client": _client(g), "error": _short_error(e.message) or e.message})
-            continue
-        cur = acc.get("currency") or cur
-        summary, flags = account_flags(acc, cur)
-        ads, adsets = [], []
-        try:
-            for a in await mb.graph_list(f"{g['act']}/ads", {
-                    "fields": "id,name,effective_status,ad_review_feedback,issues_info,adset_id",
-                    **mb.filtering(mb.campaign_scope(g), ("effective_status", "IN", _BAD_AD_STATUSES))}, token):
-                from ai.tools.creative_tools import _issues
-                ads.append({"id": a.get("id"), "name": a.get("name"), "status": a.get("effective_status"),
-                            "review_feedback": _review(a.get("ad_review_feedback")), "issues": _issues(a.get("issues_info"))})
-            for s in await mb.graph_list(f"{g['act']}/adsets", {
-                    "fields": "id,name,effective_status,issues_info,learning_stage_info",
-                    **mb.filtering(mb.campaign_scope(g), ("effective_status", "IN", ["ACTIVE", "WITH_ISSUES"]))}, token):
-                from ai.tools.creative_tools import _issues, _learning
-                learning, issues = _learning(s.get("learning_stage_info")), _issues(s.get("issues_info"))
-                if issues or (learning or {}).get("learning_limited"):
-                    adsets.append({"id": s.get("id"), "name": s.get("name"), "status": s.get("effective_status"),
-                                   "learning": learning, "issues": issues})
-        except mb.MetaError as e:
-            errors.append({"client": _client(g), "error": f"ads / ad sets: {e.message}"})
-        rejected = [a for a in ads if a["status"] == "DISAPPROVED"]
-        if rejected:
-            flags.append({"severity": "warning", "issue": f"{len(rejected)} ad(s) rejected in review"})
-        if any(a["status"] == "WITH_ISSUES" for a in ads):
-            flags.append({"severity": "warning", "issue": "Ads with delivery issues"})
-        if any(s["issues"] for s in adsets):
-            flags.append({"severity": "warning", "issue": f"{sum(1 for s in adsets if s['issues'])} ad set(s) with delivery issues"})
-        limited = sum(1 for s in adsets if (s["learning"] or {}).get("learning_limited"))
-        if limited:
-            flags.append({"severity": "info", "issue": f"{limited} ad set(s) Learning Limited"})
-        out.append({"client": _client(g), "ad_account_id": g["act"], "currency": cur, "account": summary,
-                    "flags": flags, "ads_needing_attention": ads[:MAX_ROWS], "adsets_with_issues": adsets[:MAX_ROWS],
-                    "healthy": not any(f["severity"] in ("critical", "warning") for f in flags)})
-    out.sort(key=lambda c: (c["healthy"], -len(c["flags"])))
-    return {"ok": True, "checked_at": mb.now_iso(),
-            "connections": connections,
-            "owner_login": {**tok, "flags": token_flags,
-                            "note": ("The owner's own Meta login only. Whether Birdy can still read each client's "
-                                     "ad account is in connections: never say every client is connected from "
-                                     "this alone.")},
-            "clients": out, "errors": errors, "note": note,
-            "basis": ("Live from Meta: account status and disable reason, spend cap used, payment method, ads in "
-                      "review / rejected / with issues (with Meta's review feedback), ad sets with delivery issues "
-                      "or Learning Limited. connections: each client's own sync state, every client.")}
+    gate = asyncio.Semaphore(HEALTH_CONCURRENCY)
+
+    async def one(g):
+        async with gate:
+            return await _health_one(g, token)
+    results = await asyncio.gather(*(one(g) for g in groups))
+    rows = [r for r, _ in results if r is not None]
+    errors = [e for _, errs in results for e in errs]
+    rows.sort(key=lambda c: (c["healthy"], -len(c["flags"])))
+    flagged = [c for c in rows if not c["healthy"]]
+    fine = [c for c in rows if c["healthy"]]
+    checked = {"clients": len(groups), "read": len(rows), "unreadable": len(groups) - len(rows),
+               "with_issues": len(flagged), "fine": len(fine)}
+    out = {"ok": True, "checked_at": mb.now_iso(),
+           "checked": checked,
+           "checked_line": (f"Checked {len(groups)} {'named' if group_ids else 'active'} clients' ad accounts: "
+                            f"{len(flagged)} with issues, {len(fine)} fine"
+                            + (f", {checked['unreadable']} unreadable (see errors)" if checked["unreadable"] else "")
+                            + "."),
+           "connections": connections,
+           "owner_login": {**tok, "flags": token_flags,
+                           "note": ("The owner's own Meta login only. Whether Birdy can still read each client's "
+                                    "ad account is in connections: never say every client is connected from "
+                                    "this alone.")},
+           "clients": flagged,
+           "fine": [{**c["client"], **({"info": [f["issue"] for f in c["flags"]]} if c["flags"] else {})}
+                    for c in fine],
+           "errors": errors,
+           "basis": ("Live from Meta, every active client (or the clients named): account status and disable "
+                     "reason, spend cap used, payment method, ads in review / rejected / with issues (with Meta's "
+                     "review feedback), ad sets with delivery issues or Learning Limited. clients: the ones with "
+                     "issues; fine: the healthy ones, by name. connections: each client's own sync state.")}
+    return _fit_health(out)
 
 
 # ── M13: lead quality and cost per booked call by ad ─────────────────────────
