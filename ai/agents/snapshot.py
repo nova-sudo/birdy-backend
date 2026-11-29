@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from ai.agents.store import AD_DAYS, RULES
-from ai.suggestions.agents.useless_ad_purger import _symbol
+from ai.suggestions.agents.useless_ad_purger import currency_symbol
 from core.utils import get_result_value
 
 
@@ -56,6 +56,9 @@ class ClientCtx:
     target_cpl: float | None
     overrides: dict = field(default_factory=dict)
     tz: str = "UTC"
+    # Where target_cpl came from (services/cpl_targets): "own" (set for this client) or "agency_default"
+    # (copied from the agency's default for new clients). Revivals need an own target (QA M4).
+    target_source: str = "own"
 
 
 def _num(v) -> float:
@@ -124,6 +127,8 @@ async def load_client_ctx(db, user_id: str, client_group_id: str, agent: dict) -
     group = await db["client_groups"].find_one({"id": client_group_id, "user_id": user_id}) or {}
     cpl = (group.get("targets") or {}).get("cpl")
     target = _num(cpl) if cpl not in (None, "") and _num(cpl) > 0 else None
+    from services import cpl_targets
+    target_source = cpl_targets.classify(cpl, await cpl_targets.agency_default_cpl(db, user_id)) if target else "own"
 
     # Keyed by rule kind so one client's overrides for different rules don't collide.
     overrides: dict = {}
@@ -136,10 +141,11 @@ async def load_client_ctx(db, user_id: str, client_group_id: str, agent: dict) -
     return ClientCtx(
         client_group_id=client_group_id,
         name=group.get("name") or "",
-        currency_symbol=_symbol(group.get("ad_account_currency")),
+        currency_symbol=await currency_symbol(db, user_id, group),
         target_cpl=target,
         overrides=overrides,
         tz=tz,
+        target_source=target_source,
     )
 
 

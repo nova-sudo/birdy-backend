@@ -80,6 +80,10 @@ async def _spend(db, gid, ad_id, adset_id, campaign_id, first, last, spend, lead
 
 async def _agent(db, gids, user=USER):
     agent = await create_agent(db, user)
+    # The fixture was written for a revive after a 30-day pause; new rules revive 7-30 days (QA M4).
+    from ai.agents.store import RULES
+    await db[RULES].update_one({"agent_id": agent["_id"], "kind": "revive_winner"},
+                               {"$set": {"params.min_paused_days": 30, "params.max_paused_days": 60}})
     return await update_agent(db, user, agent["_id"], {
         "scope": {"client_group_ids": list(gids), "schedule": {"time": "07:00", "tz": "Europe/London"}},
     })

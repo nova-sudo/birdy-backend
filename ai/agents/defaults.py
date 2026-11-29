@@ -16,7 +16,11 @@ DEFAULT_PARAMS: dict[str, dict] = {
         "recent_window_days": 7,
     },
     "revive_winner": {
-        "min_paused_days": 30,
+        # A revival is judged on the ad's old numbers, so a long pause makes them stale (QA M4): revive
+        # only ads paused between these two. An old stored rule with min_paused_days >= max_paused_days
+        # uses this default min instead (evaluators/revive_winner.py).
+        "min_paused_days": 7,
+        "max_paused_days": 30,
         "min_leads": 5,
         "max_creative_age_days": 90,
     },
@@ -36,6 +40,8 @@ DEFAULT_GUARDRAILS = {
     "max_pauses_per_client_day": 3,
     "protect_last_live_ad": True,
     "protected_tags": ["Evergreen"],
+    # Largest budget change (up or down) one approved proposal may make, in percent (QA M14).
+    "max_budget_change_pct": 50,
 }
 
 DEFAULT_PERMISSIONS = {

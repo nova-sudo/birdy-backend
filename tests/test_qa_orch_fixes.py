@@ -109,6 +109,8 @@ def test_an_ask_states_its_window():
     assert delegation.window_line("2026-11-22", "2026-11-16")[1]
     future = (date.today() + timedelta(days=2)).isoformat()
     assert "future" in delegation.window_line(date.today().isoformat(), future)[1]
+    # the ask itself goes through the same checks (31 November is refused there too)
+    assert delegation.ask_window({"start_date": "2026-11-31", "end_date": "2026-12-01"}, None)[1]
 
 
 # ── recent_changes ───────────────────────────────────────────────────────────

@@ -27,6 +27,7 @@ import logging
 import time
 import uuid
 
+from ai.team import buyer_proposals
 from ai.team import definitions as defs
 from ai.team import recent_changes as team_changes
 from ai.team import route as rt
@@ -48,7 +49,9 @@ RECALL = "recall_conversations"
 RECENT_CHANGES = team_changes.TOOL_NAME
 USE_HELPER = "use_helper"
 TOOL_NAMES = frozenset({*ASK_TOOLS, ASK_SUB_AGENT, PROPOSE_ACTION, PROPOSE_SUB_AGENT, RECALL, RECENT_CHANGES,
-                        USE_HELPER})
+                        USE_HELPER, *buyer_proposals.TOOL_NAMES})
+# Main agents that propose changes in their own chat too (QA M2): the same card Birdy's asks produce.
+OWN_CHAT_PROPOSERS = frozenset({defs.MEDIA_BUYER})
 HELPER_KIND = "helper"      # a helper's route step `kind` and its ledger line's `kind`
 LIMIT_HELPERS = "helpers"   # in the refused tool result only; the route's limit_hit is left alone
 
@@ -234,10 +237,12 @@ def tool_schemas(frame: rt.Frame, subs: list, locked=frozenset()) -> list[dict]:
     if frame.agent in defs.AGENT_KEYS:
         out.append(_RECALL_SCHEMA)
         out.append(team_changes.SCHEMA)
-    if restricted(frame):   # a nested run, or any run under propose-only (ai/team/propose_only.py)
+    if restricted(frame) or _proposes_in_own_chat(frame):
+        # a nested run, any run under propose-only (ai/team/propose_only.py), or Marketing Guru's own chat
         owner = owner_of(frame)
         if owner:
             out.append(_propose_schema(owner))
+    out.extend(buyer_proposals.schemas(frame))   # Marketing Guru's Meta-change proposals (QA M14)
     return out
 
 
@@ -260,6 +265,10 @@ def window_line(start, end) -> tuple[str, str]:
         return "", f"end_date {end} is in the future; the latest is today, {date.today().isoformat()}."
     return (f"Window: {a.strftime('%a')} {a.isoformat()} to {b.strftime('%a')} {b.isoformat()} ({(b - a).days + 1} "
             "days). Read exactly these dates and say them in your answer.", "")
+
+
+def _proposes_in_own_chat(frame: rt.Frame) -> bool:
+    return not frame.nested and frame.agent in OWN_CHAT_PROPOSERS
 
 
 def _result(ok: bool, **kw) -> str:
@@ -323,6 +332,8 @@ async def handle(name: str, args: dict, frame: rt.Frame, ctx: dict) -> str:
         return await _use_helper(args, frame, ctx)
     if name == PROPOSE_ACTION:
         return await _propose(args, frame, ctx)
+    if name in buyer_proposals.TOOL_NAMES:
+        return await buyer_proposals.handle(name, args, frame, ctx)
     if name == PROPOSE_SUB_AGENT:
         return await _propose_sub_agent(args, frame, ctx)
     if name == RECALL:
@@ -351,13 +362,12 @@ async def handle(name: str, args: dict, frame: rt.Frame, ctx: dict) -> str:
     if not question:
         return _result(False, error="Pass the question you want answered.")
     question = question[:QUESTION_MAX_CHARS]
-    window, bad = window_line(args.get("start_date"), args.get("end_date"))
-    if bad:
-        return _result(False, error=bad)
-    if window:
-        question = f"{window}\n{question}"
+    window, why = ask_window(args, frame)
+    if why:
+        return _result(False, error=why)
 
     db, user_id = ctx["db"], ctx["user_id"]
+    extra = window_text(window) + await booked_text(db, user_id, key, question)
     ok, gid, gname, scope_note = await _resolve_client(db, user_id, frame, args.get("client"))
     if not ok:
         return _result(False, error=scope_note)
@@ -389,12 +399,12 @@ async def handle(name: str, args: dict, frame: rt.Frame, ctx: dict) -> str:
                              "know and tell the owner what you could not check."))
 
     turn.asks += 1
-    if defs.SALES_COACH in (key, frame.agent) and sub is None:
-        # An ask to or from Sales Coach carries what booked and closed mean for this owner, so neither side
-        # reads "booked" as won opportunities (QA S14).
+    if key == defs.SALES_COACH and sub is None:
+        # An ask to Sales Coach carries what booked and closed mean for this owner (QA S14); asks to the other
+        # agents get it through booked_text above.
         question = await _with_booked_note(db, user_id, question)
     return await _run_nested(frame, ctx, key=key, display=display, question=question, gid=gid, gname=gname,
-                             sub=sub, scope_note=scope_note)
+                             sub=sub, scope_note=scope_note, window=window, extra=extra)
 
 
 async def _with_booked_note(db, user_id: str, question: str) -> str:
@@ -443,7 +453,8 @@ async def _use_helper(args: dict, frame: rt.Frame, ctx: dict) -> str:
 
 
 async def _run_nested(frame: rt.Frame, ctx: dict, *, key: str, display: str, question: str, gid, gname,
-                      sub, scope_note: str = "", helper: bool = False) -> str:
+                      sub, scope_note: str = "", helper: bool = False, window: dict | None = None,
+                      extra: str = "") -> str:
     """One nested run (an ask or a helper): its route step, its usage line, the time budget and
     the per-ask timeout, and its answer back to the agent that started it."""
     turn = frame.turn
@@ -463,12 +474,12 @@ async def _run_nested(frame: rt.Frame, ctx: dict, *, key: str, display: str, que
     turn.usages.append(child_usage)
     child = rt.Frame(turn=turn, agent=key, depth=frame.depth + 1, chain=(*frame.chain, key), step=step,
                      usage=child_usage, client_group_id=gid, client_name=gname, sub=sub,
-                     parent_main=sub.parent if sub else None, helper=helper)
+                     parent_main=sub.parent if sub else None, helper=helper, window=window or frame.window)
     turn.changed()
 
     started = time.monotonic()
     proposals_before = len(turn.proposals)
-    task = asyncio.create_task(_run_child(child, question, ctx))
+    task = asyncio.create_task(_run_child(child, question + extra, ctx))
     out = None
     try:
         done, _ = await asyncio.wait({task}, timeout=timeout)
@@ -501,6 +512,54 @@ async def _run_nested(frame: rt.Frame, ctx: dict, *, key: str, display: str, que
     turn.changed()
     return _result(True, agent=display, answer=rt.clip(answer, ANSWER_MAX_CHARS), proposals=new_props,
                    **({"note": scope_note} if scope_note else {}))
+
+
+# ── the period and the booked definition every ask carries (QA M9) ────────────
+
+_BOOKED_WORDS = ("book", "appointment", "appt", "showed", "show-up", "show up")
+
+
+def ask_window(args: dict, frame: rt.Frame) -> tuple[dict | None, str | None]:
+    """The ask's explicit period: its own start/end dates (checked by window_line), else the period this run
+    itself was asked about. (window or None, error or None)."""
+    start, end = (args or {}).get("start_date"), (args or {}).get("end_date")
+    if not start and not end:
+        return frame.window, None
+    start, end = str(start or end).strip(), str(end or start).strip()   # one date alone is a one-day window
+    _, bad = window_line(start, end)
+    if bad:
+        return None, bad
+    return {"start_date": start, "end_date": end}, None
+
+
+def window_text(window: dict | None) -> str:
+    if not window:
+        return ""
+    from datetime import date
+    s, e = date.fromisoformat(window["start_date"]), date.fromisoformat(window["end_date"])
+    days = (e - s).days + 1
+    return (f"\n\nPeriod: {s.strftime('%a')} {s.isoformat()} to {e.strftime('%a')} {e.isoformat()} ({days} day"
+            f"{'s' if days != 1 else ''}, inclusive). Use exactly these dates in your tools (start_date/end_date), "
+            "not a rolling preset, and say which dates your figures cover.")
+
+
+async def booked_text(db, user_id: str, target: str, question: str) -> str:
+    """Sales Coach's own definition of booked, for an ask about bookings to anyone but Sales Coach (which
+    has it already). Owner data, given as data."""
+    if target == defs.SALES_COACH or not any(w in question.lower() for w in _BOOKED_WORDS):
+        return ""
+    try:
+        from ai.team import setup as team_setup
+        outcomes = (await team_setup.sales_coach_settings(db, user_id)).get("outcomes") or {}
+    except Exception:
+        return ""
+    booked = outcomes.get("booked")
+    if not booked:
+        return ("\n\nBooked: Sales Coach's setup has no definition of booked. Never count won deals or open "
+                "opportunities as booked; say there is no booked definition.")
+    what = "the GoHighLevel tag" if booked.get("kind") == "tag" else "the pipeline stage id"
+    return (f"\n\nBooked means {what} {json.dumps(str(booked.get('value')))} (the owner's definition in Sales "
+            "Coach's setup). Count booked by that, never by won opportunities.")
 
 
 def _skipped(turn: rt.Turn, key: str, display: str, question: str, asked_by: str, summary: str) -> None:
@@ -570,6 +629,14 @@ async def _propose_sub_agent(args: dict, frame: rt.Frame, ctx: dict) -> str:
         return _result(False, error="Only a main agent can propose a sub-agent, in its own chat or when Birdy asks.")
     from ai.agents.sub_agents import propose_tool
     args = {k: v for k, v in (args or {}).items() if k != "parent"}
+    # The tools picked must be able to do the job described (QA M10); refused with what to add.
+    from ai.agents.sub_agents.tools import parent_tool_names
+    from ai.team import sub_agent_fit
+    job = " ".join(str(args.get(k) or "") for k in ("name", "purpose", "instructions"))
+    misfit = sub_agent_fit.check(parent_tool_names(frame.agent), job,
+                                 args.get("tools") if isinstance(args.get("tools"), list) else [])
+    if misfit:
+        return json.dumps({"ok": False, **misfit})
     res = await propose_tool.execute(ctx["db"], ctx["user_id"], frame.agent, **args)
     if not res.get("ok"):
         return json.dumps(res)
@@ -622,7 +689,7 @@ async def propose_setting(frame: rt.Frame, db, user_id: str, tool: str, fields: 
 
 async def _propose(args: dict, frame: rt.Frame, ctx: dict) -> str:
     owner = owner_of(frame)
-    if not restricted(frame) or owner is None:
+    if not (restricted(frame) or _proposes_in_own_chat(frame)) or owner is None:
         return _result(False, error="propose_action is only for agents asked by another agent.")
     kind = str(args.get("kind") or "other")
     if kind not in defs.write_tools(owner):

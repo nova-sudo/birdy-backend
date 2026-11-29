@@ -2,8 +2,10 @@
 ai/agents/evaluators/revive_winner.py
 -------------------------------------
 Turn back on paused ads that were winners (lifetime CPL at or under target with
-enough leads), have been off a while, are still young creative, and whose ad
-set and campaign are live. Pure: no I/O, no clock.
+enough leads), have been off a while but not long (max_paused_days: older numbers
+are stale), are still young creative, and whose ad set and campaign are live.
+Only against a target set for this client: never the agency's default for new
+clients, which says nothing about this client (QA M4). Pure: no I/O, no clock.
 """
 
 from datetime import date
@@ -34,9 +36,12 @@ def evaluate(rule: dict, client: ClientCtx, ad_days: dict[str, list[AdDay]],
              ads: dict[str, AdState], adsets: dict[str, AdsetState], as_of: date,
              *, near_miss: bool = False) -> list[Finding]:
     target = client.target_cpl
-    if not target:
+    if not target or getattr(client, "target_source", "own") != "own":
         return []
     p = _merge_params(rule, client)
+    if p["min_paused_days"] >= p["max_paused_days"]:
+        # A rule stored before max_paused_days existed (min 30): the new default min keeps a window open.
+        p["min_paused_days"] = min(DEFAULT_PARAMS[KIND]["min_paused_days"], p["max_paused_days"])
     sym = client.currency_symbol
     out: list[Finding] = []
 
@@ -73,7 +78,9 @@ def evaluate(rule: dict, client: ClientCtx, ad_days: dict[str, list[AdDay]],
         else:
             cpl_c = "fail"
 
-        if paused_days >= p["min_paused_days"]:
+        if paused_days > p["max_paused_days"]:
+            paused_c = "fail"
+        elif paused_days >= p["min_paused_days"]:
             paused_c = "ok"
         elif paused_days >= p["min_paused_days"] - DAYS_MARGIN:
             paused_c = "near"

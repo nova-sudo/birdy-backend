@@ -174,7 +174,8 @@ def test_sub_agent_proposal_status_follows_the_record(api, monkeypatch, registry
     from tests.test_agent_pinning import tool_call
     p = TeamProvider({"media_buyer": [tool_call("propose_sub_agent", {
         "name": "Fatigue", "purpose": "Spots tired ads", "instructions": "Check frequency.",
-        "tools": ["get_ad_insights"], "clients": "all"}), say("Proposed.")]})
+        # A fatigue job needs the per-ad daily series (QA M10: the tools must fit the job).
+        "tools": ["get_ad_insights", "get_ad_daily_series"], "clients": "all"}), say("Proposed.")]})
     _use(monkeypatch, chat_router, p, registry)
     client = TestClient(app)
     first = client.post("/api/chat", json={"message": "make a watcher", "agent": "media_buyer"}).json()

@@ -56,6 +56,11 @@ NO_REVERSE = {
     TEST_SCALED: "Ads were added on Meta and may have spent; pause them from the test's page instead.",
     ADS_PAUSED: "Ads were paused on Meta; turning them back on spends money, so ask Marketing Guru to do it.",
     CALLS_ANALYZED: "The calls were already transcribed and the credits spent.",
+    # Owner-approved Meta changes (ai/tools/buyer_apply.py): live money settings, reversed by a new proposal.
+    "meta_budget_changed": "The budget was changed on Meta; ask Marketing Guru to propose the old budget back.",
+    "meta_budget_shifted": "The budgets were changed on Meta; ask Marketing Guru to propose moving it back.",
+    "meta_bid_changed": "The bid strategy was changed on Meta; ask Marketing Guru to propose the old one back.",
+    "meta_adset_copied": "The copy exists on Meta (paused); delete it in Ads Manager if you don't want it.",
 }
 
 

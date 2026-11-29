@@ -124,7 +124,7 @@ async def fetch_ad_status(ad_id: str, token: str) -> Optional[str]:
 # --- wizard reads ----------------------------------------------------------
 
 ADSET_FIELDS = ("id,name,status,effective_status,campaign{id,name,objective},"
-                "optimization_goal,promoted_object,destination_type")
+                "optimization_goal,promoted_object,destination_type,learning_stage_info,issues_info")
 
 _ACCEPTED_OBJECTIVES = {
     "lead_form": ("OUTCOME_LEADS",),

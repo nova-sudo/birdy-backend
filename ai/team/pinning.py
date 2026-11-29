@@ -140,10 +140,9 @@ async def _adsets(db, user_id, gid, group, args, mongo_client=None, **_):
         rows = await reads.account_adsets(db, mongo_client, user_id, act, destination)
     except reads.ReadError as e:
         return {"error": e.message}
-    return {"adsets": [{
-        "id": a.get("id"), "name": a.get("name"), "status": a.get("effective_status") or a.get("status"),
-        "campaign": (a.get("campaign") or {}).get("name"), "compatible": a["compatible"],
-        "reason": a["reason"]} for a in rows if a.get("owning_client_group_id") == gid]}
+    from ai.tools.creative_tools import DELIVERY_NOTE, adset_row
+    return {"adsets": [adset_row(a) for a in rows if a.get("owning_client_group_id") == gid],
+            "delivery_note": DELIVERY_NOTE}
 
 
 # ── creative tests ────────────────────────────────────────────────────────────

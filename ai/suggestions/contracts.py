@@ -38,6 +38,13 @@ ACTION_ENABLE_ADS = "enable_ads"
 ACTION_SCALE_CREATIVE = "scale_creative"
 ACTION_RETRY_CREATIVE_POST = "retry_creative_post"
 ACTION_ADOPT_CREATIVE_AD = "adopt_creative_ad"
+# Owner-approved Meta changes Marketing Guru proposes in chat (ai/team/buyer_proposals.py), applied by
+# ai/tools/buyer_apply.py through the same guardrails. Not suggestion actions: no suggestion carries them.
+ACTION_BUDGET_CHANGE = "budget_change"
+ACTION_SHIFT_BUDGET = "shift_budget"
+ACTION_BID_STRATEGY = "bid_strategy_change"
+ACTION_DUPLICATE_ADSET = "duplicate_adset"
+BUDGET_ACTIONS = (ACTION_BUDGET_CHANGE, ACTION_SHIFT_BUDGET, ACTION_BID_STRATEGY)
 
 
 @dataclass

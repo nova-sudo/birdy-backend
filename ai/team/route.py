@@ -371,6 +371,7 @@ class Frame:
     sub: object = None          # the SubAgent record, for "sub:<id>" frames
     parent_main: Optional[str] = None   # for a sub-agent: its main agent's key
     helper: bool = False        # a one-off helper (delegation.use_helper): reads only, asks and proposes nothing
+    window: Optional[dict] = None   # {"start_date", "end_date"} this run was asked about (delegation, QA M9)
 
     def parent_is_birdy(self) -> bool:
         """Asked directly by Birdy (the chain ends ..., birdy, this agent)."""

@@ -55,8 +55,6 @@ TOOL_LABELS = {
     "scale_creative_test": "Scale a creative test",
     "pause_creative_ads": "Pause test ads",
     "update_creative_targets": "Change test targets",
-
-
     "get_call_transcripts": "Read transcribed calls",
     "get_call_analyses": "Calls analysed before",
     "get_rep_stats": "Calls per rep",
@@ -67,6 +65,13 @@ TOOL_LABELS = {
     "get_call_grades": "Call grades",
     "get_call_rubric": "Call rubric",
     "grade_calls": "Grade calls (uses its credit budget)",
+    "get_budget_pacing": "Budget pacing",
+    "get_budgets": "Budgets and bid strategy",
+    "get_ad_daily_series": "Ad trend and fatigue",
+    "get_breakdowns": "Age, gender and placement split",
+    "get_account_health": "Account health",
+    "get_lead_quality_by_ad": "Lead quality and booked calls by ad",
+    "get_cpl_targets": "CPL targets",
 }
 
 

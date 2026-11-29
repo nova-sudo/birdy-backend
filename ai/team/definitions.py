@@ -27,6 +27,8 @@ from ai.prompts.dates import date_line
 from ai.prompts.media_buying import get_media_buying_module
 from ai.prompts.rich_output import with_rich_output
 from ai.tools.attribution_tools import TOOL_NAME as CLOSES_BY_AD_TOOL
+from ai.tools.buyer_tools import APPLY_TOOL as META_CHANGE_TOOL
+from ai.tools.buyer_tools import READ_TOOLS as BUYER_READ_TOOLS
 from ai.tools.creative_tools import CREATIVE_READ_TOOLS, CREATIVE_WRITE_TOOLS
 from ai.tools.render_ui_tools import RENDER_UI_TOOL_NAME
 
@@ -70,6 +72,8 @@ WRITE_TOOLS = frozenset({
     # Sales Coach: grading costs credits (the owner's yes, or a sub-agent's approved budget); the rubric, the
     # follow-up drafts (a suggestion, never sent) and the call alert thresholds are saved settings
     "grade_calls", "set_call_rubric", "draft_follow_ups", "create_call_alert", "delete_call_alert",
+    # an owner-approved budget / bid / ad set copy change on Meta (ai/tools/buyer_apply.py)
+    META_CHANGE_TOOL,
 })
 
 # ── Tool lists ─────────────────────────────────────────────────────────────────
@@ -90,8 +94,13 @@ MEDIA_BUYER_READ = (
     CLOSES_BY_AD_TOOL, "get_tag_rollup_by_campaign", "get_alerts",
     *CREATIVE_READ_TOOLS,
     "list_lessons", *REPORT_READ,
+    # QA 2026-11-29: pacing and budgets (M3), CPL targets (M4), ad-level daily series and fatigue (M11),
+    # breakdowns (M12), lead quality per ad (M13), account health (M15). ai/tools/buyer_tools.py
+    *BUYER_READ_TOOLS,
 )
-MEDIA_BUYER_WRITE = (*CREATIVE_WRITE_TOOLS, "save_lesson", "edit_lesson", "remove_lesson")
+MEDIA_BUYER_WRITE = (*CREATIVE_WRITE_TOOLS, "save_lesson", "edit_lesson", "remove_lesson",
+                     # applies only a proposal the owner approved (M14); refuses anything else
+                     META_CHANGE_TOOL)
 # Marketing Guru's own reports besides its Slack reports: the stock agent's morning and weekly messages.
 MEDIA_BUYER_REPORT_WRITE = (*REPORT_WRITE, "send_test_agent_report")
 # One stock agent card's tools: offered to Marketing Guru's own chat only for the turn that applies an
