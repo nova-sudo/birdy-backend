@@ -31,6 +31,7 @@ from ai import conversation_log
 from services.query_classifier import classify_query
 from services import capabilities_service
 from ai.team import definitions as team_defs
+from ai.team import user_turn as team_user_turn
 from ai.team import delegation
 from ai.team import lesson_tools as team_lesson_tools
 from ai.team import pinning as team_pinning
@@ -218,13 +219,17 @@ _CLIENT_PINNED_GROUP_IDS_TOOLS = {"get_daily_metrics", CLOSES_BY_AD_TOOL}
 # client-filtered read the same way, so an ask about one client can only read
 # that client (design section 8). Plain page chats keep the four tools above.
 _AGENT_PINNED_GROUP_TOOLS = _CLIENT_PINNED_GROUP_TOOLS | {
-    "get_ghl_opp_stats_windowed", "get_ghl_opp_stats_monthly"}
+    "get_ghl_opp_stats_windowed", "get_ghl_opp_stats_monthly",
+    # Sales Coach's cached-call tools (ai/tools/call_analysis_tools.py, coach_tools.py)
+    "get_call_transcripts", "get_call_analyses", "get_uncalled_leads", "draft_follow_ups",
+    "get_objection_patterns", "grade_calls", "get_call_grades", "create_call_alert"}
 _AGENT_PINNED_GROUP_IDS_TOOLS = _CLIENT_PINNED_GROUP_IDS_TOOLS | {
     "get_campaign_insights", "get_adset_insights", "get_ad_insights", "get_facebook_leads",
     "get_ghl_contacts", "get_ghl_opportunity_stats", "get_ghl_tag_breakdown", "get_tag_rollup_by_campaign",
     "get_account_summary", "compare_periods", "get_meta_insights_live", "get_meta_insights_monthly",
     "get_meta_leads_live", "compute_custom_metric", "get_unified_leads", "get_unified_lead_stats",
-    "get_metrics_by_day_windows", "get_call_center_stats", "get_call_trend", SALES_OUTCOMES_TOOL}
+    "get_metrics_by_day_windows", "get_call_center_stats", "get_call_trend", SALES_OUTCOMES_TOOL,
+    "get_rep_stats", "get_lead_reach", "get_bookings_by_rep_and_ad"}
 # Client lists in a one-client agent run are cut down to that client.
 _AGENT_FILTERED_CLIENT_LISTS = {"get_client_groups"}
 
@@ -429,12 +434,13 @@ You help the user understand call performance — and, uniquely on this page, yo
 - `get_call_center_stats` — numeric call KPIs per client (totals, connect rate, talk time). Use for "how many / what rate" questions.
 - `get_call_recordings_summary` — Step 1 of recording analysis: counts calls with recordings in a window (per agent, per direction, total minutes). Cheap, touches no audio.
 - `analyze_call_recordings` — Step 2: transcribes recordings with Whisper and returns a condensed summary + outcome per call. Slow and costs credits.
+- `get_call_transcripts` / `get_call_analyses` — calls already transcribed or analysed (in any chat). Free: use them first, and only them when the user says to use what is already transcribed.
 
 ## Recording analysis — MANDATORY confirmation flow
 When the user asks anything that requires listening to calls ("why aren't my calls converting?", "what's wrong with agent X's calls?", "analyze my calls"):
 1. Resolve the client (ask, or use get_client_groups) and call `get_call_recordings_summary` with the relevant window/filters.
-2. Report the scope in one short line (e.g. "38 recorded calls, ~2.1h, across 3 agents in the last 7 days") and ask HOW MANY calls to analyze, with a :::ui radio block. Offer sensible batch sizes (e.g. 5 / 10 / 15 — never more than 15 per run). If the focus is unclear, ask what to look for in the same message.
-3. ONLY after the user explicitly confirms a number, call `analyze_call_recordings` with confirmed=true, limit=their number, and a focus sentence describing what they want diagnosed. Never set confirmed=true without that explicit user confirmation — the tool refuses anyway.
+2. Report the scope in one short line (e.g. "38 recorded calls, ~2.1h, across 3 agents in the last 7 days"), say it costs credits, and ask HOW MANY calls to analyze, with a :::ui radio block whose id is "call_count" and with "confirm": true (the user presses a button; it never sends on its own). Offer sensible batch sizes (e.g. 5 / 10 / 15 — never more than 15 per run). If the focus is unclear, ask what to look for in the same message.
+3. ONLY after the user's answer with a number arrives, call `analyze_call_recordings` with confirmed=true, limit=their number, and a focus sentence describing what they want diagnosed. The server checks that the user's latest message chose a number and refuses otherwise.
 4. Diagnose from the per-call summaries: lead with the pattern you found (e.g. "6 of 10 calls went to voicemail — this is a contact-timing problem, not an agent problem"), cite 2-3 specific calls as evidence, then give a concrete recommendation. If calls remain in the window, offer to analyze the next batch.
 
 ## Rules
@@ -445,7 +451,7 @@ When the user asks anything that requires listening to calls ("why aren't my cal
 
 ## Example :::ui block (step 2)
 :::ui
-[{"id":"call_count","type":"radio","label":"How many of the 38 recorded calls should I analyze?","options":[{"value":"5","label":"5 calls (quick look)"},{"value":"10","label":"10 calls (recommended)"},{"value":"15","label":"15 calls (deepest single run)"}]}]
+[{"id":"call_count","type":"radio","confirm":true,"label":"How many of the 38 recorded calls should I analyze? (uses credits)","options":[{"value":"5","label":"5 calls (quick look)"},{"value":"10","label":"10 calls (recommended)"},{"value":"15","label":"15 calls (deepest single run)"}]}]
 :::
 """
 
@@ -756,6 +762,14 @@ def _mcp_caller(frame) -> dict:
     return {"agent": agent} if agent else {}
 
 
+def _budgeted_in_sub(frame, name: str) -> bool:
+    """A paid tool a sub-agent holds with an approved credit budget: allowed in its (nested) run."""
+    if frame.sub is None or frame.sub.credit_budget <= 0:
+        return False
+    from ai.agents.sub_agents.tools import budgeted_tools
+    return name in budgeted_tools(frame.parent_main)
+
+
 def _agent_tool_names(frame, page=None) -> list:
     """The registry/MCP tools one agent run may use. A sub-agent's list is cut to its main
     agent's read tools: never more than the main agent has, never a write. The setup chat gets
@@ -764,7 +778,10 @@ def _agent_tool_names(frame, page=None) -> list:
         return ["get_client_groups", *team_setup_chat.TOOL_NAMES]
     if frame.sub is not None:
         parent = set(team_defs.tool_names(frame.parent_main, nested=True, one_client=bool(frame.client_group_id)))
-        from ai.agents.sub_agents.tools import NOT_FOR_SUB_AGENTS
+        from ai.agents.sub_agents.tools import NOT_FOR_SUB_AGENTS, budgeted_tools
+        if frame.sub.credit_budget > 0:
+            # Paid tools the owner gave it a per-run credit budget for (they spend from it, ai/team/user_turn.py).
+            parent |= budgeted_tools(frame.parent_main)
         return [n for n in frame.sub.tools if n in parent and n not in NOT_FOR_SUB_AGENTS]
     names = team_defs.tool_names(frame.agent, nested=team_propose_only.restricted(frame),
                                  one_client=bool(frame.client_group_id))
@@ -885,6 +902,11 @@ async def run_chat(
     history_message = f"{message}\n{_attachment_summary(attachments, first_attachment_index)}" if attachments else message
     history.append({"role": "user", "content": history_message})
     turn_index = len(history) - 1
+    # What the owner sent this turn, for the paid call tools' own check (ai/team/user_turn.py). A delegated
+    # run's message is another agent's question, never the owner's yes.
+    team_user_turn.set_message(None if nested else message)
+    # A sub-agent's per-run credit budget for paid tools, as the owner approved it on its card; none otherwise.
+    team_user_turn.set_budget(frame.sub.credit_budget if frame is not None and frame.sub is not None else None)
     turn_parts = (_vision_parts(history_message, attachments)
                   if attachments and getattr(provider, "supports_vision", False) else None)
 
@@ -1270,7 +1292,8 @@ async def run_chat(
                     result = result_shaping.repeat_refusal(tc.name, call_counts[call_key] - 1)
                 elif frame is not None and (tc.name not in offered
                                             or (team_propose_only.restricted(frame)
-                                                and tc.name in team_defs.WRITE_TOOLS)):
+                                                and tc.name in team_defs.WRITE_TOOLS
+                                                and not _budgeted_in_sub(frame, tc.name))):
                     result = json.dumps({"error": (
                         f"{tc.name} isn't available to {team_defs.NAMES.get(frame.agent, 'this agent')} "
                         "here. Use only the tools you were given.")})

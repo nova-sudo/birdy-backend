@@ -59,7 +59,9 @@ LESSON_KIND = "lesson"
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
-PATCH_FIELDS = ("name", "purpose", "instructions", "tools", "clients", "schedule")
+PATCH_FIELDS = ("name", "purpose", "instructions", "tools", "clients", "schedule", "credit_budget")
+# The most credits one run of a sub-agent may spend on paid tools (sub_tools.BUDGETED_TOOLS), approved on its card.
+CREDIT_BUDGET_MAX = 50
 
 # A proposal nobody approved within this long has lapsed: it no longer holds its name and is left out of
 # every list. Checked lazily on read and on the name check; no job deletes it.
@@ -133,8 +135,18 @@ def clean_instructions(instructions) -> str:
     return instructions
 
 
-def clean_tools(parent: str, tools) -> list[str]:
-    """At least one tool, every one known to Birdy and held by the parent. Order kept, repeats dropped."""
+def clean_credit_budget(budget) -> float | None:
+    """None (no paid tools), or the credits one run may spend, 0 < budget <= CREDIT_BUDGET_MAX."""
+    if budget in (None, 0, "", False):
+        return None
+    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 0 < budget <= CREDIT_BUDGET_MAX:
+        raise _bad("bad_credit_budget", f"credit_budget is the credits one run may spend, 1 to {CREDIT_BUDGET_MAX}")
+    return round(float(budget), 1)
+
+
+def clean_tools(parent: str, tools, credit_budget: float | None = None) -> list[str]:
+    """At least one tool, every one known to Birdy and held by the parent (or a paid tool the parent has, with a
+    credit budget). Order kept, repeats dropped."""
     if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
         raise _bad("bad_tools", "tools must be a list of tool names")
     names = list(dict.fromkeys(t.strip() for t in tools if t.strip()))
@@ -146,6 +158,11 @@ def clean_tools(parent: str, tools) -> list[str]:
     if unknown:
         raise _bad("unknown_tool", f"Unknown tool(s): {unknown}")
     allowed = parent_tool_names(parent)
+    paid = [t for t in names if t in sub_tools.budgeted_tools(parent)]
+    if paid and not credit_budget:
+        raise _bad("needs_credit_budget", f"{paid} cost credits: give the sub-agent a credit_budget per run "
+                                          f"(at most {CREDIT_BUDGET_MAX}) for the owner to approve, or leave them out")
+    allowed = allowed | set(paid)
     outside = [t for t in names if t not in allowed]
     if outside:
         writes = [t for t in outside if sub_tools.is_write_tool(t)]
@@ -348,7 +365,7 @@ async def _specialist_or_raise(db, user_id: str, sub_agent_id: str) -> dict:
 async def propose_sub_agent(db, user_id: str, *, parent: str, name: str, purpose: str,
                             instructions: str, tools: list[str], clients="all",
                             schedule: dict | None = None, created_by: str | None = None,
-                            source: dict | None = None) -> dict:
+                            source: dict | None = None, credit_budget=None) -> dict:
     """A main agent proposes a sub-agent. It is stored as "proposed" and does nothing until the
     owner approves it. Returns the new sub-agent (get_sub_agent's shape).
 
@@ -365,10 +382,12 @@ async def propose_sub_agent(db, user_id: str, *, parent: str, name: str, purpose
     if created_by != parent:
         raise _bad("bad_creator", "A main agent can only propose its own sub-agents")
     name = clean_name(name)
+    budget = clean_credit_budget(credit_budget)
     doc_fields = {
         "purpose": clean_purpose(purpose),
         "instructions": clean_instructions(instructions),
-        "tools": clean_tools(parent, tools),
+        "tools": clean_tools(parent, tools, budget),
+        "credit_budget": budget,
         "clients": await clean_clients(db, user_id, clients),
         "schedule": clean_schedule(schedule),
     }
@@ -471,8 +490,11 @@ async def update_sub_agent(db, user_id: str, sub_agent_id: str, patch: dict) -> 
         updates["purpose"] = clean_purpose(patch["purpose"])
     if "instructions" in patch:
         updates["instructions"] = clean_instructions(patch["instructions"])
-    if "tools" in patch:
-        updates["tools"] = clean_tools(parent, patch["tools"])
+    budget = clean_credit_budget(patch["credit_budget"]) if "credit_budget" in patch else doc.get("credit_budget")
+    if "credit_budget" in patch:
+        updates["credit_budget"] = budget
+    if "tools" in patch or "credit_budget" in patch:
+        updates["tools"] = clean_tools(parent, patch.get("tools", doc.get("tools") or []), budget)
     if "clients" in patch:
         updates["clients"] = await clean_clients(db, user_id, patch["clients"])
     if "schedule" in patch:
@@ -587,6 +609,7 @@ def _to_api(sub: dict, names: dict) -> dict:
         "clients": ALL_CLIENTS if clients == ALL_CLIENTS
         else [{"id": c, "name": names.get(c)} for c in clients or []],
         "schedule": sub.get("schedule"),
+        "credit_budget": sub.get("credit_budget"),
         "status": sub["status"],
         "created_by": sub.get("created_by"),
         "created_at": sub.get("created_at"),

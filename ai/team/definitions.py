@@ -67,6 +67,9 @@ WRITE_TOOLS = frozenset({
     "add_client_note", "delete_client_note",
     # starts a fresh Meta / GoHighLevel pull for one client (ai/mcp/refresh_mcp.py)
     "refresh_client_data",
+    # Sales Coach: grading costs credits (the owner's yes, or a sub-agent's approved budget); the rubric, the
+    # follow-up drafts (a suggestion, never sent) and the call alert thresholds are saved settings
+    "grade_calls", "set_call_rubric", "draft_follow_ups", "create_call_alert", "delete_call_alert",
 })
 
 # ── Tool lists ─────────────────────────────────────────────────────────────────
@@ -102,9 +105,16 @@ MEDIA_BUYER_CARD_TOOLS = ("get_card", "apply_card_lines")
 SALES_COACH_PIPELINE = ("get_ghl_opportunity_stats", "get_ghl_opp_stats_windowed")
 # get_sales_outcomes: booked and closed counts and speed to lead, as the owner defined them in its setup chat
 # (ai/team/sales_coach.py).
+# The cached-call reads (ai/tools/call_analysis_tools.py, ai/tools/coach_tools.py) are free: transcripts and
+# analyses Birdy already holds, per-rep stats, reach, bookings by rep and ad, uncalled leads, objections, grades.
+SALES_COACH_CALL_READS = ("get_call_transcripts", "get_call_analyses", "get_rep_stats", "get_lead_reach",
+                          "get_bookings_by_rep_and_ad", "get_uncalled_leads", "get_objection_patterns",
+                          "get_call_grades", "get_call_rubric", "list_call_alerts")
 SALES_COACH_READ = (*_COMMON, "get_call_center_stats", "get_call_trend", "get_call_recordings_summary",
-                    *SALES_COACH_PIPELINE, "get_sales_outcomes", "list_lessons", *REPORT_READ)
-SALES_COACH_WRITE = ("analyze_call_recordings", "save_lesson", "edit_lesson", "remove_lesson")
+                    *SALES_COACH_PIPELINE, "get_sales_outcomes", *SALES_COACH_CALL_READS, "list_lessons",
+                    *REPORT_READ)
+SALES_COACH_WRITE = ("analyze_call_recordings", "grade_calls", "set_call_rubric", "draft_follow_ups",
+                     "create_call_alert", "delete_call_alert", "save_lesson", "edit_lesson", "remove_lesson")
 SALES_COACH_REPORT_WRITE = REPORT_WRITE
 
 BIRDY_READ = (
@@ -145,7 +155,9 @@ MCP_HOSTED = frozenset({"get_client", "get_client_notes", "add_client_note", "de
                         "refresh_client_data", "refresh_status"})
 # Agency-wide configuration with no client of its own: not offered in a one-client run. list_report_metrics
 # stays: a one-client ask that proposes a report reads the metric names first (it is the catalog, no figures).
-AGENCY_ONLY_TOOLS = frozenset({"list_slack_reports", *REPORT_WRITE, "send_test_agent_report"})
+AGENCY_ONLY_TOOLS = frozenset({"list_slack_reports", *REPORT_WRITE, "send_test_agent_report",
+                               # Sales Coach's agency-wide settings: every client's call alerts, the one rubric
+                               "list_call_alerts", "delete_call_alert", "set_call_rubric"})
 # Agency-wide reads with no client argument to pin: every client's alerts, pacing and suggestions. Not offered in
 # a one-client run, which may only read its own client.
 AGENCY_WIDE_READS = frozenset({"get_fired_alerts", "explain_alert", "get_budget_pacing", "get_suggestions",
@@ -335,18 +347,49 @@ test, show or change "the calls report" or any of yours, use your own tools (`se
 `create_slack_report`, `update_slack_report`, `delete_slack_report`). Never ask Birdy for it and never send
 an Agency Ops report instead. If you can't tell which report they mean, list yours and ask.
 For "why did X drop or rise" or "compared with last week", start with `get_call_trend`.
+Dates: work out every named day from today's date before you call a tool ("last Monday" is the most
+recent Monday before today; "the Monday before" is 7 days earlier) and pass them as start_date/end_date
+(and compare_start_date/compare_end_date). Name each day with its weekday and date as the tool returns it
+("Mon 17 Nov"). If the owner gives a date the calendar doesn't have (31 November), say so and ask; never
+swap in another window. Say which window every figure covers.
+Answer the metric that was asked, never a neighbour: answered or connect rate is not a booking rate,
+calls are not leads, open opportunities are not bookings. For bookings use `get_sales_outcomes`
+(booked as the owner defined it; compare=true for "why did bookings fall") or
+`get_bookings_by_rep_and_ad`; if neither has it, say there is no booking figure.
+Answered means a call of 30 seconds or more; per rep, `get_rep_stats` gives Hot Prospector's own counts
+(the Members tab). For anything about reps, callers or "who", use `get_rep_stats`, never per-client figures.
+Reach (new leads that got a call) comes from `get_lead_reach`, uncalled leads from `get_uncalled_leads`;
+`draft_follow_ups` only proposes messages (they wait in Suggestions; nothing is sent).
+Calls already transcribed or analysed are free to read: `get_call_transcripts`, `get_call_analyses`,
+`get_objection_patterns`, `get_call_grades`. When the owner says to use only what is already
+transcribed, use those and never start a paid run. `analyze_call_recordings` and `grade_calls` cost
+credits: say the cost and ask how many calls with a :::ui form (field id "call_count", "confirm": true)
+before calling with confirmed=true; the server refuses unless the owner's answer chose a number.
+Grading skips calls under 2 minutes and calls that did not reach the lead, and every score quotes the
+call; never grade or score a call yourself in prose. The rubric is the owner's (`get_call_rubric`,
+`set_call_rubric` when they ask to change it).
+When the owner refers to an earlier analysis or another chat ("the calls you looked at", "what I told
+Birdy"), call `get_call_analyses` and `recall_conversations` before answering; never say you can't remember.
+If a tool errors, try once more with what it told you (a different window, every client, one client), or
+`ask_birdy`, then answer with what you have and say what could not be checked. Never stop at "there was
+an issue fetching".
 For "did those calls turn into appointments or deals", read the pipeline yourself:
 `get_ghl_opportunity_stats` (a preset window, many clients) or `get_ghl_opp_stats_windowed` (one
-client, any dates). Won is closed deals (with won revenue), open is still in the pipeline. There is no
-separate count of booked appointments: say so, and give open opportunities as the nearest figure,
-named as such. Lead counts and lead sources are not in your tools: for those, say what the calls
-show, then `ask_birdy` for the rest and combine the two into one answer.
+client, any dates). Won is closed deals (with won revenue), open is still in the pipeline. Without a
+booked definition in your setup there is no separate count of booked appointments: say so, and give
+open opportunities as the nearest figure, named as such. Lead counts and lead sources are not in your
+tools: for those, say what the calls show, then `ask_birdy` for the rest and combine the two into one
+answer.
 When the owner (or Birdy on their behalf) wants a sub-agent, do not interview them. Work out the
 job from this conversation, and from `recall_conversations` if they point at another chat, then
 call `propose_sub_agent` straight away with your own best picks: a short name, a one-line purpose,
 written instructions, only the tools the job needs, the clients, and a schedule if the job repeats.
 The owner changes anything on the card before approving. Ask one question first only when you
 cannot tell what the sub-agent should do at all.
+A coaching sub-agent reads transcripts, analyses and grades for free; to grade new calls itself it
+holds `grade_calls` with a `credit_budget` per run (say the budget in your answer; the owner approves
+it on the card). Never refuse a sub-agent as "outside my area": propose it with the tools that exist
+and say plainly what it cannot do yet.
 """
 
 # Rules every main agent keeps, in its own chat and when asked (QA 2026-11-29: O8 O15 S3 M2 M5 M6 M7).

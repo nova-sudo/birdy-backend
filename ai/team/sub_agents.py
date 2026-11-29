@@ -41,6 +41,7 @@ class SubAgent:
     status: str = "active"
     parent: str = ""
     purpose: str = ""      # its one-line job, as the owner approved it
+    credit_budget: float = 0.0   # credits one run may spend on paid tools, as approved on its card
 
     @property
     def key(self) -> str:
@@ -79,7 +80,15 @@ def coerce(rec, parent: str) -> SubAgent | None:
         status=str(_get(rec, "status") or "active"),
         parent=parent,
         purpose=" ".join(str(_get(rec, "purpose") or "").split()),
+        credit_budget=_budget(_get(rec, "credit_budget")),
     )
+
+
+def _budget(v) -> float:
+    try:
+        return max(0.0, float(v or 0))
+    except (TypeError, ValueError):
+        return 0.0
 
 
 async def list_sub_agents(db, parent: str, user_id: str) -> list[SubAgent]:

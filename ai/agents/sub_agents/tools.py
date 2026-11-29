@@ -55,7 +55,28 @@ TOOL_LABELS = {
     "scale_creative_test": "Scale a creative test",
     "pause_creative_ads": "Pause test ads",
     "update_creative_targets": "Change test targets",
+
+
+    "get_call_transcripts": "Read transcribed calls",
+    "get_call_analyses": "Calls analysed before",
+    "get_rep_stats": "Calls per rep",
+    "get_lead_reach": "Leads reached",
+    "get_bookings_by_rep_and_ad": "Booked by rep and ad",
+    "get_uncalled_leads": "Uncalled leads",
+    "get_objection_patterns": "Objections",
+    "get_call_grades": "Call grades",
+    "get_call_rubric": "Call rubric",
+    "grade_calls": "Grade calls (uses its credit budget)",
 }
+
+
+# Paid tools a sub-agent may hold only with a per-run credit budget the owner approved on its card. They check
+# the budget themselves (ai/team/user_turn.paid_budget); without one they refuse.
+BUDGETED_TOOLS = {SALES_COACH: frozenset({"grade_calls"}), MEDIA_BUYER: frozenset()}
+
+
+def budgeted_tools(parent: str) -> frozenset:
+    return BUDGETED_TOOLS.get(parent, frozenset())
 
 
 # A main agent's own lessons are private to it (design section 8): its sub-agents get their own.

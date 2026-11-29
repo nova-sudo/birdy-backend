@@ -845,6 +845,23 @@ async def suggestions_weekly(authorization: str | None = Header(default=None)):
     return {"ok": True, "result": result, "elapsed_seconds": round(time.monotonic() - tick_start, 2)}
 
 
+@router.get("/call-suggestions-daily")
+async def call_suggestions_daily(authorization: str | None = Header(default=None)):
+    """Daily: Sales Coach's call check (call volume, reach, speed to lead, reps) into its Suggestions."""
+    _verify_cron_auth(authorization)
+
+    from jobs.ai_suggestion_jobs import run_daily_call_suggestions
+
+    tick_start = time.monotonic()
+    result = None
+    try:
+        result = await run_daily_call_suggestions()
+    except Exception as e:
+        logger.error(f"[call-suggestions-daily] raised: {e}", exc_info=True)
+
+    return {"ok": True, "result": result, "elapsed_seconds": round(time.monotonic() - tick_start, 2)}
+
+
 @router.get("/agents-tick")
 async def agents_tick(authorization: str | None = Header(default=None)):
     """Every 15 minutes: runs each BirdyHub agent that is due in its own timezone."""

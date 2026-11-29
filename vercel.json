@@ -58,6 +58,10 @@
       "schedule": "0 6 * * 1"
     },
     {
+      "path": "/api/cron/call-suggestions-daily",
+      "schedule": "30 6 * * *"
+    },
+    {
       "path": "/api/cron/suggestions-monthly",
       "schedule": "0 6 1 * *"
     },

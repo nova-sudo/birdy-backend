@@ -661,7 +661,7 @@ async def test_sales_outcomes_say_no_data_when_nothing_is_cached(mock_db):
     assert row["client_group_id"] == G1 and row["coached"] is True
     assert row["booked"]["count"] is None and row["booked"]["note"].startswith("no data")
     assert row["closed"]["count"] is None and row["closed"]["note"].startswith("no data")
-    assert row["speed_to_lead"]["calls"] == 0 and row["speed_to_lead"]["note"].startswith("no data")
+    assert row["speed_to_lead"]["leads_measured"] == 0 and row["speed_to_lead"]["note"].startswith("no data")
     assert "error" in await sc.get_sales_outcomes(mock_db, U, preset="forever")
 
 
@@ -683,16 +683,20 @@ async def test_sales_outcomes_count_from_the_caches(mock_db):
             {"pipelineStageId": "st-new"}]}},
     ])
     await mock_db["hotprospector_leads"].insert_one({"user_id": U, "ghl_location_id": "loc-1", "lead_data": {
-        "call_logs": [{"call_time_iso": today + "T10:05:00", "speed_to_lead": 120},
-                      {"call_time_iso": today + "T11:30:00", "speed_to_lead": 600},
-                      {"call_time_iso": today + "T12:00:00", "speed_to_lead": 0},        # not measured
-                      {"call_time_iso": "2020-01-01T10:00:00", "speed_to_lead": 30}]}})   # outside the period
+        "call_logs": [{"lead_id": "L1", "call_time_iso": today + "T10:05:00", "speed_to_lead": 120},
+                      {"lead_id": "L1", "call_time_iso": today + "T11:30:00", "speed_to_lead": 600},
+                      {"lead_id": "L1", "call_time_iso": today + "T12:00:00", "speed_to_lead": 0},   # not measured
+                      {"lead_id": "L2", "call_time_iso": today + "T09:00:00", "speed_to_lead": 60,
+                       "call_status": "inbound"},                                    # the lead rang in
+                      {"lead_id": "L0", "call_time_iso": "2020-01-01T10:00:00", "speed_to_lead": 30}]}})  # outside
     out = await sc.get_sales_outcomes(mock_db, U, preset="last_30d")
     row = out["clients"][0]
     assert row["booked"] == {"count": 7}         # the tag, matched without case
     assert row["closed"] == {"count": 2}
-    assert row["speed_to_lead"] == {"calls": 2, "average_minutes": 6.0, "target_minutes": 5, "within_target": 1,
-                                    "within_target_pct": 50.0, "meets_target": False}
+    # Per lead, its first outbound call (the 600s follow-up is not a second lead); one lead is too few to judge.
+    speed = row["speed_to_lead"]
+    assert speed["leads_measured"] == 1 and speed["median_minutes"] == 2.0 and speed["median"] == "2 min"
+    assert speed["within_target"] == 1 and speed["meets_target"] is None and "n=1" in speed["note"]
     assert out["definitions"]["booked"]["label"] == "Booked Call" and "never estimate" in out["basis"]
 
 

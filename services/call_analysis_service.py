@@ -80,11 +80,17 @@ async def _resolve_group(db, user_id: str, group_id: str) -> dict:
 
 
 def _window_bounds(preset: str | None, start_date: str | None, end_date: str | None):
-    """(start_dt, end_dt, label) — explicit dates win over the preset."""
+    """(start_dt, end_dt, label) — explicit dates win over the preset. A date the calendar doesn't have
+    ("2026-11-31") or a window that ends before it starts raises ValueError with what is wrong."""
     if start_date or end_date:
-        s = datetime.fromisoformat(start_date) if start_date else None
-        e = datetime.fromisoformat(end_date) + timedelta(days=1) if end_date else None
-        return s, e, f"{start_date or '…'} → {end_date or 'today'}"
+        from ai.tools.date_args import parse_day, describe
+        s_day = parse_day(start_date, "start_date") if start_date else None
+        e_day = parse_day(end_date, "end_date") if end_date else None
+        if s_day and e_day and e_day < s_day:
+            raise ValueError(f"end_date {e_day.isoformat()} is before start_date {s_day.isoformat()}")
+        s = datetime.combine(s_day, datetime.min.time()) if s_day else None
+        e = datetime.combine(e_day, datetime.min.time()) + timedelta(days=1) if e_day else None
+        return s, e, f"{describe(s_day) if s_day else '…'} → {describe(e_day) if e_day else 'today'}"
     resolved = PRESET_ALIAS.get(preset or "last_7d", "last_7d")
     s_iso, e_iso = ghl_date_bounds(resolved)
     s = datetime.fromisoformat(s_iso) if s_iso else None
@@ -176,6 +182,20 @@ async def summarize_analyzable_calls(
         {"$group": {"_id": {"$ifNull": ["$direction", "unknown"]}, "calls": {"$sum": 1}}},
     ]).to_list(None)
 
+    min_dur = DEFAULT_MIN_DURATION_SECONDS if min_duration_seconds is None else min_duration_seconds
+    dialler = await _dialler_total(db, user_id, group_id, start_dt, end_dt) if not (direction or agent_name) else None
+    counts_note = (f"matching_calls are calls in the call log of at least {min_dur}s"
+                   f"{' (' + direction + ')' if direction else ''}{' by ' + agent_name if agent_name else ''}; "
+                   "with_recording are the recorded ones. Call them 'recorded calls', never 'calls'. "
+                   "For call totals use get_call_center_stats or get_call_trend (the dashboard's figures).")
+    gap = None
+    if dialler is not None and dialler > 0:
+        gap_pct = round((dialler - total) / dialler * 100, 1)
+        if abs(gap_pct) > 10:
+            gap = (f"The dashboard counts {dialler} calls in this window; this scope covers {total} "
+                   f"({gap_pct}% fewer): short calls (under {min_dur}s) and calls not yet in the call log are "
+                   "left out. Say both figures and what each counts.")
+
     return {
         "group_id": group["id"],
         "group_name": group.get("name"),
@@ -195,7 +215,22 @@ async def summarize_analyzable_calls(
         ],
         "by_direction": {d["_id"]: d["calls"] for d in by_direction},
         "max_calls_per_analysis": CALL_ANALYSIS_MAX_CALLS,
+        "dashboard_total_calls": dialler,
+        "counts_note": counts_note,
+        **({"gap_note": gap} if gap else {}),
     }
+
+
+async def _dialler_total(db, user_id: str, group_id: str, start_dt, end_dt) -> int | None:
+    """Every call the dashboard counts for this client in the window (its per-day rows, `hp_daily_calls`), or
+    None when there are no rows."""
+    g = await db["client_groups"].find_one({"id": group_id, "user_id": user_id}, {"hp_daily_calls": 1})
+    rows = (g or {}).get("hp_daily_calls")
+    if not isinstance(rows, list) or not rows:
+        return None
+    since = start_dt.date().isoformat() if start_dt else ""
+    until = (end_dt - timedelta(days=1)).date().isoformat() if end_dt else "9999-12-31"
+    return int(sum((r.get("calls") or 0) for r in rows if isinstance(r, dict) and since <= (r.get("date") or "") <= until))
 
 
 # ---------------------------------------------------------------------------
@@ -270,8 +305,57 @@ _SUMMARY_SYSTEM = (
     "happened on the call, focused on the analyst's question. Then a final line: "
     "OUTCOME: one of connected | voicemail | no_answer | wrong_number | "
     "callback_promised | appointment_set | not_interested | other. "
+    "Then a last line: OBJECTIONS: the lead's objections as short lowercase labels separated by '; ' "
+    "(e.g. price; too far away; needs to ask partner), each followed by the lead's own words in quotes, "
+    "or OBJECTIONS: none. "
     "Be concrete (objections raised, what the agent said/missed). Never invent detail."
 )
+
+OUTCOMES = ("connected", "voicemail", "no_answer", "wrong_number", "callback_promised", "appointment_set",
+            "not_interested", "other")
+NOT_REACHED = frozenset({"voicemail", "no_answer", "wrong_number"})
+
+
+def parse_summary(text: str) -> dict:
+    """{summary, outcome, objections: [{label, quote}]} from a condensed summary's OUTCOME/OBJECTIONS lines."""
+    import re
+    summary_lines, outcome, objections = [], None, []
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        upper = stripped.upper()
+        if upper.startswith("OUTCOME:"):
+            word = stripped.split(":", 1)[1].strip().lower().split()[0:1]
+            outcome = word[0].strip(".,") if word else None
+            if outcome not in OUTCOMES:
+                outcome = "other" if outcome else None
+        elif upper.startswith("OBJECTIONS:"):
+            rest = stripped.split(":", 1)[1].strip()
+            if rest.lower().strip(". ") in ("", "none", "n/a"):
+                continue
+            for part in rest.split(";"):
+                part = part.strip()
+                if not part:
+                    continue
+                m = re.search(r'["“](.+?)["”]', part)
+                label = re.sub(r'["“].*?["”]', "", part).strip(" -:,").lower()
+                if label:
+                    objections.append({"label": label[:60], "quote": (m.group(1).strip()[:200] if m else None)})
+        elif stripped:
+            summary_lines.append(stripped)
+    return {"summary": " ".join(summary_lines), "outcome": outcome, "objections": objections[:5]}
+
+
+async def store_call_analysis(coll, doc_id, summary_text: str, focus: str, session_id: str | None) -> dict:
+    """Keep one call's condensed analysis on its call_logs row (`batch_analysis`), so later chats can read
+    it back (get_call_analyses) without paying again. Returns the parsed analysis."""
+    parsed = parse_summary(summary_text)
+    if doc_id is not None:
+        try:
+            await coll.update_one({"_id": doc_id}, {"$set": {"batch_analysis": {
+                **parsed, "focus": focus, "analyzed_at": datetime.utcnow(), "session_id": session_id}}})
+        except Exception:
+            logger.warning("could not store the analysis of call %s", doc_id, exc_info=True)
+    return parsed
 
 
 async def _summarize_one(openai_client, transcript: str, focus: str, meta: dict) -> tuple[str, int, int]:
@@ -290,7 +374,7 @@ async def _summarize_one(openai_client, transcript: str, focus: str, meta: dict)
             {"role": "user", "content": header + transcript[:MAX_TRANSCRIPT_CHARS_FOR_SUMMARY]},
         ],
         temperature=0.2,
-        max_tokens=160,
+        max_tokens=220,
     )
     u = getattr(resp, "usage", None)
     return (
@@ -514,7 +598,9 @@ async def analyze_calls(
             summary, tin, tout = await _summarize_one(openai_client, t["transcript"], focus, meta)
             tok_in_total += tin
             tok_out_total += tout
-            return {**meta, "summary": summary}
+            parsed = await store_call_analysis(coll, doc.get("_id"), summary, focus, session_id)
+            return {**meta, "summary": summary, "outcome": parsed["outcome"],
+                    "objections": [o["label"] for o in parsed["objections"]]}
 
     rows: list[dict] = []
     pending_count = 0
@@ -579,7 +665,8 @@ async def analyze_calls(
             "remaining_in_window": max(0, eligible_total - len(docs)),
         },
         "note": (
-            "Summaries are condensed per call — base your diagnosis only on them. "
+            "Summaries are condensed per call — base your diagnosis only on them. Each analysis is kept: "
+            "get_call_analyses reads it back later, in any chat, for free. "
             "If remaining_in_window > 0 you may offer the user another batch. "
             "Calls listed with an error or not finished in time were NOT analyzed; "
             "never guess their content."
@@ -721,6 +808,7 @@ async def analyze_member_calls(
             summary, tin, tout = await _summarize_one(openai_client, t["transcript"], focus, meta)
             tok_in_total += tin
             tok_out_total += tout
+            await store_call_analysis(coll, doc.get("_id"), summary, focus, session_id)
             return {**meta, "summary": summary}
 
     rows: list[dict] = []

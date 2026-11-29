@@ -389,8 +389,23 @@ async def handle(name: str, args: dict, frame: rt.Frame, ctx: dict) -> str:
                              "know and tell the owner what you could not check."))
 
     turn.asks += 1
+    if defs.SALES_COACH in (key, frame.agent) and sub is None:
+        # An ask to or from Sales Coach carries what booked and closed mean for this owner, so neither side
+        # reads "booked" as won opportunities (QA S14).
+        question = await _with_booked_note(db, user_id, question)
     return await _run_nested(frame, ctx, key=key, display=display, question=question, gid=gid, gname=gname,
                              sub=sub, scope_note=scope_note)
+
+
+async def _with_booked_note(db, user_id: str, question: str) -> str:
+    try:
+        from ai.team import setup as team_setup
+        from ai.team.sales_coach import booked_note
+        note = booked_note(await team_setup.sales_coach_settings(db, user_id))
+    except Exception:
+        logger.warning("booked definition for an ask could not be read", exc_info=True)
+        return question
+    return f"{question}\n{note}" if note and note not in question else question
 
 
 async def _use_helper(args: dict, frame: rt.Frame, ctx: dict) -> str:
