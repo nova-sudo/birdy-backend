@@ -497,7 +497,7 @@ async def test_m15_account_health_flags(mock_db, meta):
     assert "Learning Limited" in issues and not c["healthy"]
     assert c["ads_needing_attention"][0]["review_feedback"] == ["Personal attributes: Ad implies..."]
     assert [s["id"] for s in c["adsets_with_issues"]] == ["s1"] and c["account"]["funding"] == "Visa *1234"
-    assert out["token"]["valid"] is True and out["token"]["flags"][0]["issue"].startswith("Meta connection expires")
+    assert out["owner_login"]["valid"] is True and out["owner_login"]["flags"][0]["issue"].startswith("Meta connection expires")
 
 
 async def test_m15_disabled_account_and_dead_token(mock_db, meta):
@@ -505,7 +505,7 @@ async def test_m15_disabled_account_and_dead_token(mock_db, meta):
     meta.objects[ACT] = {"account_status": 2, "disable_reason": 3, "currency": "GBP"}
     meta.fail["me"] = mb.MetaError("expired", code=190)
     out = await bt.get_account_health(mock_db, U)
-    assert out["token"]["valid"] is False
+    assert out["owner_login"]["valid"] is False
     assert any("DISABLED (RISK_PAYMENT)" in f["issue"] for f in out["clients"][0]["flags"])
 
 

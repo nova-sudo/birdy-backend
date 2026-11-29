@@ -806,15 +806,71 @@ async def _token_state(mongo_client, user_id, token) -> dict:
     return out
 
 
+STALE_REFRESH_HOURS = 26
+_ACCESS_ERRORS = ("#200", "(#10)", "code\":190", "auth/permission", "not grant", "expired", "reconnect")
+
+
+def _short_error(text) -> str | None:
+    if not text:
+        return None
+    t = str(text)
+    if "NOT grant" in t or "#200" in t:
+        return "Birdy's Meta login no longer has ads_read on this ad account (the account owner removed access)"
+    if "190" in t or "expired" in t.lower():
+        return "Meta token for this ad account expired: reconnect Meta"
+    return t[:140]
+
+
+async def connection_health(db, user_id, group_ids=None) -> dict:
+    """Per-client Meta connection from each client's own sync state (QA2 D5): the owner's login can be valid
+    till January while four ad accounts have lost access. One row per client with an ad account, active or
+    not: ok, no_access (the last refresh failed on permissions or a token error) or stale (no good refresh
+    in STALE_REFRESH_HOURS). No Meta call."""
+    q = {"user_id": user_id, "meta_ad_account_id": {"$nin": [None, ""]}}
+    if group_ids:
+        q["id"] = {"$in": list(group_ids)}
+    now = datetime.utcnow()
+    rows = []
+    async for g in db["client_groups"].find(q, {"_id": 0, "id": 1, "name": 1, "client_status": 1,
+                                                 "meta_token_error": 1, "meta_token_error_at": 1,
+                                                 "meta_refresh_status": 1, "meta_refresh_error": 1,
+                                                 "last_meta_refresh": 1}):
+        err = g.get("meta_refresh_error") if g.get("meta_refresh_status") in ("error", "failed") else None
+        last = g.get("last_meta_refresh")
+        last = last if isinstance(last, datetime) else None
+        if g.get("meta_token_error") or (err and any(k in str(err) for k in _ACCESS_ERRORS)):
+            state = "no_access"
+        elif last is None or (now - last) > timedelta(hours=STALE_REFRESH_HOURS) or err:
+            state = "stale"
+        else:
+            state = "ok"
+        row = {"client": _client(g), "state": state, "active": g.get("client_status") != "Inactive",
+               "last_refresh": last.isoformat(timespec="minutes") if last else None}
+        if state != "ok":
+            row["issue"] = _short_error(err) or ("No Meta refresh since " + row["last_refresh"] if last else
+                                                 "Never refreshed")
+            if g.get("meta_token_error_at"):
+                row["since"] = str(g["meta_token_error_at"])[:16]
+        rows.append(row)
+    rows.sort(key=lambda r: ({"no_access": 0, "stale": 1, "ok": 2}[r["state"]], not r["active"],
+                             (r["client"]["name"] or "").lower()))
+    counts = {k: sum(1 for r in rows if r["state"] == k) for k in ("no_access", "stale", "ok")}
+    return {"counts": counts, "clients": [r for r in rows if r["state"] != "ok"],
+            "ok_clients": counts["ok"],
+            "basis": ("Each client's own Meta sync: no_access = its last refresh failed on permissions or an "
+                      "expired token, stale = no good refresh in the last day. Covers inactive clients too.")}
+
+
 async def get_account_health(db, user_id, mongo_client=None, group_ids=None, **_):
+    connections = await connection_health(db, user_id, group_ids)
     groups, note = await _accounts(db, user_id, group_ids)
     if not groups:
-        return _fail("No client with a Meta ad account matches.")
+        return _fail("No client with a Meta ad account matches.", connections=connections)
     mongo_client = mongo_client or db.client
     try:
         token = await mb.token_for(mongo_client, user_id)
     except mb.MetaError as e:
-        return _fail(e.message, token={"valid": False})
+        return _fail(e.message, token={"valid": False}, connections=connections)
     tok = await _token_state(mongo_client, user_id, token)
     token_flags = []
     if tok["valid"] is False:
@@ -827,7 +883,7 @@ async def get_account_health(db, user_id, mongo_client=None, group_ids=None, **_
         try:
             acc = await mb.graph_get(g["act"], {"fields": _ACCOUNT_FIELDS}, token)
         except mb.MetaError as e:
-            errors.append({"client": _client(g), "error": e.message})
+            errors.append({"client": _client(g), "error": _short_error(e.message) or e.message})
             continue
         cur = acc.get("currency") or cur
         summary, flags = account_flags(acc, cur)
@@ -863,11 +919,16 @@ async def get_account_health(db, user_id, mongo_client=None, group_ids=None, **_
                     "flags": flags, "ads_needing_attention": ads[:MAX_ROWS], "adsets_with_issues": adsets[:MAX_ROWS],
                     "healthy": not any(f["severity"] in ("critical", "warning") for f in flags)})
     out.sort(key=lambda c: (c["healthy"], -len(c["flags"])))
-    return {"ok": True, "checked_at": mb.now_iso(), "token": {**tok, "flags": token_flags}, "clients": out,
-            "errors": errors, "note": note,
+    return {"ok": True, "checked_at": mb.now_iso(),
+            "connections": connections,
+            "owner_login": {**tok, "flags": token_flags,
+                            "note": ("The owner's own Meta login only. Whether Birdy can still read each client's "
+                                     "ad account is in connections: never say every client is connected from "
+                                     "this alone.")},
+            "clients": out, "errors": errors, "note": note,
             "basis": ("Live from Meta: account status and disable reason, spend cap used, payment method, ads in "
                       "review / rejected / with issues (with Meta's review feedback), ad sets with delivery issues "
-                      "or Learning Limited, and whether the Meta connection works.")}
+                      "or Learning Limited. connections: each client's own sync state, every client.")}
 
 
 # ── M13: lead quality and cost per booked call by ad ─────────────────────────
@@ -1119,10 +1180,11 @@ def register_buyer_tools(reg=registry):
                  get_breakdowns)
     reg.register("get_account_health",
                  "Ad account health and delivery diagnostics, live from Meta: account status and disable reason, "
-                 "spend cap used, payment method and balance due, whether the Meta connection works and when it "
-                 "expires, ads rejected / in review / with issues (with Meta's review feedback), and ad sets with "
-                 "delivery issues or Learning Limited. Use for 'why is nothing spending', 'any rejected ads', "
-                 "'account problems'.",
+                 "spend cap used, payment method and balance due, ads rejected / in review / with issues (with "
+                 "Meta's review feedback), and ad sets with delivery issues or Learning Limited. connections gives "
+                 "every client's own Meta connection (ok / no_access / stale, from its last sync, inactive clients "
+                 "included); owner_login is only the owner's own login. Use for 'why is nothing spending', 'any "
+                 "rejected ads', 'account problems', 'are all accounts connected'.",
                  {"type": "object", "properties": {"group_ids": GROUP_IDS}}, get_account_health)
     reg.register("get_lead_quality_by_ad",
                  "Lead quality per ad (or ad set / campaign): leads, how many Hot Prospector called and connected "

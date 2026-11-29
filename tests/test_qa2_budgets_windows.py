@@ -104,3 +104,30 @@ async def test_d6_budgets_across_clients_are_brief(mock_db, meta):
     assert len(cl["adsets"]) == bt.BUDGET_ROWS_MULTI and cl["adsets"][0]["spend"] == 8.0
     assert cl["adsets"][0]["learning"] == "LEARNING" and "optimization_goal" not in cl["adsets"][0]
     assert cl["more_rows"] == {"rows": 4, "spend": 6.0}
+
+
+# ── D5: per-client connection health ─────────────────────────────────────────
+
+async def test_d5_connections_come_from_each_clients_own_sync(mock_db, meta):
+    from datetime import timedelta
+    now = datetime.utcnow()
+    perm = ('maximum: Facebook auth/permission error for account act_2: {"error":{"message":"(#200) Ad account '
+            'owner has NOT grant ads_management or ads_read permission"}}')
+    await mock_db["client_groups"].insert_many([
+        {"user_id": U, "id": "ok", "name": "Aura", "meta_ad_account_id": "act_1", "ad_account_currency": "GBP",
+         "meta_refresh_status": "complete", "last_meta_refresh": now},
+        {"user_id": U, "id": "cbb", "name": "Contoured Body Bedford", "meta_ad_account_id": "act_2",
+         "meta_refresh_status": "error", "meta_token_error": True, "meta_refresh_error": perm,
+         "last_meta_refresh": now - timedelta(days=8)},
+        {"user_id": U, "id": "bbl", "name": "BBL Lanarkshire", "client_status": "Inactive",
+         "meta_ad_account_id": "act_3", "meta_refresh_status": "error", "meta_refresh_error": perm,
+         "last_meta_refresh": now - timedelta(days=8)},
+    ])
+    meta.objects["act_1"] = {"account_status": 1, "currency": "GBP"}
+    meta.fail["act_2"] = __import__("services.meta_buyer", fromlist=["MetaError"]).MetaError(perm, code=200)
+    out = await bt.get_account_health(mock_db, U)
+    con = out["connections"]
+    assert con["counts"] == {"no_access": 2, "stale": 0, "ok": 1}
+    assert [c["client"]["name"] for c in con["clients"]] == ["Contoured Body Bedford", "BBL Lanarkshire"]
+    assert "ads_read" in con["clients"][0]["issue"] and con["clients"][1]["active"] is False
+    assert "token" not in out and "connections" in out["owner_login"]["note"]
