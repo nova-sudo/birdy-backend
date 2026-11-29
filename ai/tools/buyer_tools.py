@@ -391,6 +391,13 @@ _BUCKET_LABELS = (("kill_candidate", "Kill"), ("scale_candidate", "Scale"), ("ho
                   ("too_early", "Too early"), ("no_target", "No target"))
 
 
+def _bucket_line(counts: dict) -> str:
+    """The answer format's bucket line for ads, with every ad that spent: act = kill, watch = hold or no
+    target, fine = scale, and too early apart."""
+    return (f"Act · {counts['kill_candidate']} (kill) / Watch · {counts['hold'] + counts['no_target']} / "
+            f"Fine · {counts['scale_candidate']} (scale) / Too early · {counts['too_early']}")
+
+
 def _pct_text(ch: dict | None, key: str) -> str:
     if ch is None:
         return "n/a"
@@ -469,6 +476,7 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
         # The answer's table and buckets, ready to copy: ad rows (never client totals), real counts.
         "table": _ad_table(rows),
         "buckets": {label: counts[s] for s, label in _BUCKET_LABELS if counts[s]},
+        "bucket_line": _bucket_line(counts),
         "ads": shown, "ads_with_spend": len(rows), "shown": len(shown), "sorted_by": "spend",
         "counts": {k: v for k, v in counts.items() if v}, "stopped_since_previous": stopped,
         "kill_candidates": [f"{x['ad']} · {x['client']}" for x in rows if x["signal"] == "kill_candidate"][:8],
@@ -481,7 +489,7 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
                   f"{SCALE_CPL_RISE_PCT}%; hold = in between; no_target = no CPL target or band to judge against. "
                   "target_cpl is the client's own target, else the top of its derived band (get_cpl_targets). "
                   "Counts cover every ad with spend in the window. `table` is the answer's table (one row per ad, "
-                  "kill then scale) and `buckets` its bucket line, under these names; quote only these figures."),
+                  "kill then scale) and `bucket_line` its bucket line, word for word; quote only these figures."),
     }
     if errors or before_errors:
         out["errors"] = [*errors, *before_errors][:5]

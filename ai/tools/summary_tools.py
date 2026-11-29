@@ -287,6 +287,7 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         extra = {
             "previous_window": previous,
             "buckets": buckets,
+            "bucket_line": " / ".join(f"{k.title()} · {buckets.get(k, {}).get('count', 0)}" for k in ("act", "watch", "fine")),
             "bucket_rule": BUCKET_RULE,
             "note": ("change compares each client's window with previous_window (the same number of days just "
                      "before; the previous month for a month). Quote only these change fields as percents; "

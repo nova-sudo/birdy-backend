@@ -113,6 +113,7 @@ async def test_account_summary_vs_previous_gives_changes_and_real_bucket_counts(
     assert out["buckets"]["act"] == {"count": 2, "clients": ["Falling", "Stopped"]}
     assert out["buckets"]["fine"]["count"] == 1 and out["buckets"]["idle"]["count"] == 1
     assert out["groups"][0]["group_name"] == "Falling"  # biggest move in leads first
+    assert out["bucket_line"] == "Act · 2 / Watch · 0 / Fine · 1"
     assert "change" in out["note"]
 
 
@@ -209,6 +210,7 @@ async def test_ad_changes_rows_signals_and_counts(mock_db, no_live):
     assert out["counts"] == {"kill_candidate": 1, "scale_candidate": 2, "too_early": 1}
     assert out["stopped_since_previous"] == 1
     assert out["buckets"] == {"Kill": 1, "Scale": 2, "Too early": 1}
+    assert out["bucket_line"] == "Act · 1 (kill) / Watch · 0 / Fine · 2 (scale) / Too early · 1"
     assert out["table"][0] == {"ad": "Ad kill · Acme", "call": "kill", "leads": "-50%", "cpl": "+200%",
                                "spend": "+50%", "cpl_now": 30.0, "target_cpl": 5.0}
     assert {r["call"] for r in out["table"]} == {"kill", "scale"}
