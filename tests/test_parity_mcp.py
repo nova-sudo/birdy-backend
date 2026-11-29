@@ -250,7 +250,7 @@ async def test_scale_issues_no_code_for_draft_or_open_needs(mock_db, alice, enqu
 async def test_other_users_data_is_invisible(mock_db, set_current_user, enqueue):
     from ai.mcp import creatives_mcp, hp_mcp
     await mock_db["client_groups"].insert_one({"id": "g1", "user_id": ALICE, "name": "Acme",
-                                               "hotprospector_call_cache": {"last_7d": {"total_calls": 4}}})
+                                               "hp_daily_calls": [{"date": (__import__("datetime").date.today() - __import__("datetime").timedelta(days=1)).isoformat(), "calls": 4}]})
     test = await _draft(mock_db)
     set_current_user(ALICE)
     assert (await hp_mcp.get_call_center_stats.fn())["total"] == 1
@@ -264,7 +264,7 @@ async def test_other_users_data_is_invisible(mock_db, set_current_user, enqueue)
 
 async def test_user_comes_from_the_token_through_the_server(mcp_call, mock_db):
     await mock_db["client_groups"].insert_one({"id": "g1", "user_id": ALICE, "name": "Acme",
-                                               "hotprospector_call_cache": {"last_7d": {"total_calls": 4}}})
+                                               "hp_daily_calls": [{"date": (__import__("datetime").date.today() - __import__("datetime").timedelta(days=1)).isoformat(), "calls": 4}]})
     res = await mcp_call("get_call_center_stats", {}, user=ALICE, scope="birdy.read", token_type="mcp")
     assert not res.is_error and "Acme" in res.text
     res = await mcp_call("get_call_center_stats", {}, user=BOB, scope="birdy.read", token_type="mcp")
@@ -316,7 +316,7 @@ async def test_draft_records_created_via_mcp(mock_db, alice):
 async def _seed_alice(db):
     await db["client_groups"].insert_one({
         "id": "g1", "user_id": ALICE, "name": "Acme", "meta_ad_account_id": "act_1", "ghl_location_id": "loc1",
-        "hotprospector_call_cache": {"last_7d": {"total_calls": 4}}})
+        "hp_daily_calls": [{"date": (__import__("datetime").date.today() - __import__("datetime").timedelta(days=1)).isoformat(), "calls": 4}]})
     await db["call_logs"].insert_one({"user_id": ALICE, "location_id": "loc1", "direction": "inbound", "duration_seconds": 90,
                                       "recording_url": "http://x/r.mp3", "started_at": __import__("datetime").datetime.utcnow()})
     await db["meta_cache"].insert_one({"user_id": ALICE, "id": "ad1", "name": "Spring"})

@@ -56,7 +56,9 @@ async def test_leads_called_rate_only_where_both_sides_cover_the_same_period(moc
     stats = {"total_calls": 251, "answered_calls": 249, "leads_with_calls": 47, "total_leads": 915}
     await mock_db["client_groups"].insert_one({
         "id": "g1", "user_id": ALICE, "name": "Acme",
-        "hotprospector_call_cache": {"last_7d": stats, "maximum": {**stats, "leads_with_calls": 761}},
+        "hotprospector_call_cache": {"last_7d": stats, "maximum": {**stats, "leads_with_calls": 761},
+                                     "updated_at": __import__("datetime").datetime.utcnow().isoformat()},
+        "hp_daily_calls": [{"date": (__import__("datetime").date.today() - __import__("datetime").timedelta(days=1)).isoformat(), "calls": 251, "answered": 249}],
     })
     week = (await hp_tools.get_call_center_stats(mock_db, ALICE, preset="last_7d"))["call_center"][0]
     assert week["leads_with_calls"] == 47
@@ -64,6 +66,11 @@ async def test_leads_called_rate_only_where_both_sides_cover_the_same_period(moc
     assert week["leads_called_rate"] is None
     ever = (await hp_tools.get_call_center_stats(mock_db, ALICE, preset="maximum"))["call_center"][0]
     assert ever["leads_called_rate"] == 83.2
+    # A cache computed on an earlier day has the wrong window: its distinct lead count is not served.
+    await mock_db["client_groups"].update_one({"id": "g1"}, {"$set": {"hotprospector_call_cache.updated_at":
+                                                                     "2026-01-01T01:00:00"}})
+    stale = (await hp_tools.get_call_center_stats(mock_db, ALICE, preset="last_7d"))["call_center"][0]
+    assert stale["leads_with_calls"] is None and stale["total_calls"] == 251
 
 
 # ── get_client_groups: hotprospector_group_id is the old link, empty on every newer client ──
