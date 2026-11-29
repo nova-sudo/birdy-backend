@@ -67,6 +67,7 @@ TOOL_LABELS = {
     "recall_conversations": "Earlier chats",
     "recent_changes": "Recent changes",
     "funnel": "Funnel",
+    "check_targets": "Targets check",
     "get_fired_alerts": "Alerts that fired",
     "explain_alert": "Why an alert fired",
     "get_budget_pacing": "Budget pacing",

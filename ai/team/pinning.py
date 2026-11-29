@@ -34,7 +34,8 @@ PINNED_TOOLS = frozenset({"get_alerts", "find_ads", "list_ad_accounts", "list_ad
 
 # Tools whose `client` argument names the client (an id or a name): pinned to the run's client id.
 CLIENT_ARG_TOOLS = frozenset({"get_client", "get_client_notes", "add_client_note", "delete_client_note",
-                              "set_client_target", "funnel", "refresh_client_data", "refresh_status"})
+                              "set_client_target", "funnel", "refresh_client_data", "refresh_status",
+                              "check_targets"})
 
 
 def _dump(value) -> str:

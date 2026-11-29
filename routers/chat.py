@@ -34,6 +34,7 @@ from ai.tools.render_ui_tools import register_render_ui_tools
 from ai.tools.page_view_tools import register_page_view_tools
 from ai.tools.attribution_tools import register_attribution_tools
 from ai.tools.buyer_tools import register_buyer_tools
+from ai.tools.target_check_tools import register_target_check_tools
 from ai.orchestrator import run_chat
 from ai.team import definitions as team_defs
 from ai.team import proposals as team_proposals
@@ -77,6 +78,7 @@ register_render_ui_tools()
 register_page_view_tools()
 register_attribution_tools()
 register_buyer_tools()
+register_target_check_tools()
 register_sales_coach_tools()
 register_setup_chat_tools()
 

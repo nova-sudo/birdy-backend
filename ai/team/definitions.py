@@ -97,6 +97,7 @@ MEDIA_BUYER_READ = (
     # QA 2026-11-29: pacing and budgets (M3), CPL targets (M4), ad-level daily series and fatigue (M11),
     # breakdowns (M12), lead quality per ad (M13), account health (M15). ai/tools/buyer_tools.py
     *BUYER_READ_TOOLS,
+    "check_targets",
 )
 MEDIA_BUYER_WRITE = (*CREATIVE_WRITE_TOOLS, "save_lesson", "edit_lesson", "remove_lesson",
                      # applies only a proposal the owner approved (M14); refuses anything else
@@ -141,6 +142,8 @@ BIRDY_READ = (
     "get_fired_alerts", "explain_alert", "get_budget_pacing", "get_suggestions", "refresh_status",
     # what saved views and dashboard widgets can be built from
     "list_view_columns", "catalog_search",
+    # "is X on track": every target the client has, judged here (ai/tools/target_check_tools.py, QA2 A2)
+    "check_targets",
 )
 # Agency-level settings, in Birdy's own (top-level) chat only, each with its tool's own confirm flow:
 # alerts, custom metrics, Slack reports, client notes, client targets. Ads changes stay Marketing Guru's
@@ -489,7 +492,10 @@ _SHARED_RULES = """
   (from its notes or targets; 30 days when unknown). 0 closes in 7 days says nothing on its own.
 - "Which ads" is answered per ad (ad, client, campaign) from ad-level data, never with client totals.
 - Check every target the client has (CPL, monthly wins, booked calls, monthly spend), not only CPL, and say
-  which are off. Question a target that looks implausible (a default the owner never set, or far from what
+  which are off. "On track" or "hitting targets" is `check_targets` (where you have it): answer with its
+  `verdict_line` and figures; it has the wins.
+- A question (or part of one) outside the agency's data (the weather, news, anything no tool reads) gets one line:
+  "That's outside what I can see." Never skip it silently. Question a target that looks implausible (a default the owner never set, or far from what
   the client achieves, like a 50 CPL target where CPL runs at 5) before calling the client fine against it.
 """
 

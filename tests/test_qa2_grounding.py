@@ -87,3 +87,30 @@ async def test_only_the_first_question_can_scope_a_thread(mock_db):
     await log_message(mock_db, user_id="u1", session_id="s1", source="birdy", role="user", content="And Casey?")
     # the follow-up naming Casey is a question about Casey, not a move of the all-clients thread to it
     assert not await _first_question(mock_db, "u1", "s1")
+
+
+# ── A2: check_targets judges every target ────────────────────────────────────
+
+async def test_check_targets_judges_every_target(mock_db, monkeypatch):
+    from ai.tools import ghl_tools, summary_tools
+    from ai.tools import target_check_tools as tc
+    await mock_db["client_groups"].insert_one({"user_id": "u1", "id": "g1", "name": "Lizzie Jayne's Beauty",
+                                               "ghl_location_id": "loc", "ad_account_currency": "GBP",
+                                               "targets": {"cpl": 5, "monthly_wins": 13, "conversion_rate": 0.1}})
+
+    async def summary(db, user_id, preset=None, group_ids=None, **_):
+        return {"groups": [{"spend": 863.98, "leads": 224, "cpl": 3.86, "currency": "GBP"}],
+                "window": {"start": "2026-11-01", "end": "2026-11-28"}}
+
+    async def opps(db, user_id, group_id, start_date=None, end_date=None):
+        return {"ok": True, "stats": {"won": 4, "won_revenue": 1396.0}}
+    monkeypatch.setattr(summary_tools, "get_account_summary", summary)
+    monkeypatch.setattr(ghl_tools, "get_ghl_opp_stats_windowed", opps)
+    out = await tc.check_targets(mock_db, "u1", client="Lizzie", month="2026-11")
+    by = {r["target"]: r for r in out["targets"]}
+    assert out["overall"] == "off_track"
+    assert by["cpl"]["status"] == "on_track" and by["monthly_wins"]["status"] == "off_track"
+    assert by["conversion_rate"]["status"] == "off_track"          # 4 wins / 224 leads is 1.8%, not 10%
+    assert "off track on 2 of 3" in out["verdict_line"] and "monthly wins 4 vs target 13" in out["verdict_line"]
+    await mock_db["client_groups"].insert_one({"user_id": "u1", "id": "g2", "name": "Bare", "targets": {}})
+    assert (await tc.check_targets(mock_db, "u1", client="g2"))["overall"] == "no_targets"
