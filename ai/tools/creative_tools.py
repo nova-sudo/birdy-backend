@@ -92,10 +92,41 @@ async def list_adsets(db, user_id, mongo_client=None, ad_account_id=None, destin
         rows = await reads.account_adsets(db, mongo_client, user_id, ad_account_id, destination)
     except reads.ReadError as e:
         return _fail(e.message)
-    return {"adsets": [{
+    return {"adsets": [adset_row(a) for a in rows], "delivery_note": DELIVERY_NOTE}
+
+
+DELIVERY_NOTE = ("learning is Meta's learning phase (LEARNING, SUCCESS = exited, FAIL = Learning Limited) or "
+                 "null when Meta returned none; issues are Meta's delivery issues on the ad set. State a learning "
+                 "or delivery status only from these fields.")
+
+
+def _learning(info) -> dict | None:
+    """Meta's learning_stage_info, kept to what a media buyer reads (QA M7). None when Meta sent none."""
+    if not isinstance(info, dict) or not info.get("status"):
+        return None
+    out = {"status": info.get("status"), "learning_limited": info.get("status") == "FAIL"}
+    if info.get("conversions") is not None:
+        out["conversions_since_last_edit"] = info.get("conversions")
+    if info.get("last_sig_edit_ts"):
+        try:
+            out["last_significant_edit"] = datetime.utcfromtimestamp(int(info["last_sig_edit_ts"])).date().isoformat()
+        except (TypeError, ValueError, OSError):
+            pass
+    return out
+
+
+def _issues(raw) -> list[dict]:
+    return [{k: i.get(k) for k in ("level", "error_code", "error_summary", "error_message", "error_type") if i.get(k)}
+            for i in raw or [] if isinstance(i, dict)]
+
+
+def adset_row(a: dict) -> dict:
+    """One ad set for list_adsets: identity, delivery status, learning phase and issues, and creative-test fit."""
+    return {
         "id": a.get("id"), "name": a.get("name"), "status": a.get("effective_status") or a.get("status"),
         "campaign": (a.get("campaign") or {}).get("name"), "compatible": a["compatible"],
-        "reason": a["reason"]} for a in rows]}
+        "reason": a["reason"], "learning": _learning(a.get("learning_stage_info")),
+        "issues": _issues(a.get("issues_info"))}
 
 
 async def list_creative_tests(db, user_id, mongo_client=None, status=None, **_):
