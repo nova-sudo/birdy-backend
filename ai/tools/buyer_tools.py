@@ -31,6 +31,7 @@ Every live result says which window it covers (`window`), so an answer can state
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from datetime import date, datetime, timedelta, timezone
 
@@ -458,6 +459,20 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
 
     zero = pw.totals({})
     days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+    # An ad made inside the window has only the days since it was made (QA2 A7: a 2-day-old ad was a kill).
+    created = {}
+    ad_ids = [str(r.get("id")) for r in now_rows.values() if r.get("id")]
+    if ad_ids:
+        async for st in db["meta_ad_state"].find({"user_id": user_id, "ad_id": {"$in": ad_ids}},
+                                                 {"_id": 0, "ad_id": 1, "created_time": 1}):
+            with contextlib.suppress(TypeError, ValueError):
+                created[st["ad_id"]] = date.fromisoformat(str(st.get("created_time"))[:10])
+    end_day = date.fromisoformat(end)
+
+    def live_days(ad_id) -> int:
+        made = created.get(str(ad_id))
+        return max(1, min(days, (end_day - made).days + 1)) if made else days
+
     rows, stopped = [], 0
     for key, r in now_rows.items():
         now = pw.totals(r)
@@ -473,7 +488,8 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
                      "status": r.get("status"),
                      "now": {k: now[k] for k in ("spend", "leads", "cpl", "impressions")},
                      "before": {k: before[k] for k in ("spend", "leads", "cpl")} if before else None,
-                     "change": ch, "target_cpl": target, "signal": ad_signal(now, target, ch, days)})
+                     "days_live": live_days(r.get("id")),
+                     "change": ch, "target_cpl": target, "signal": ad_signal(now, target, ch, live_days(r.get("id")))})
     for key, r in before_rows.items():
         if pw.totals(r)["spend"] > 0 and pw.totals(now_rows.get(key) or {})["spend"] <= 0:
             stopped += 1

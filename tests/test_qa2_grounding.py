@@ -250,3 +250,20 @@ def test_report_preview_note_matches_the_window():
     assert what == "the last 7 days' figures (Sun 22 Nov to Sat 28 Nov)"
     _, note = figures_window({"frequency": "daily"}, {"type": "event", "event": "alert_fired"}, today)
     assert "event details are a sample" in note
+
+
+from tests.test_period_changes import no_live  # noqa: E402,F401
+
+
+async def test_an_ad_made_two_days_ago_is_too_early(mock_db, no_live):  # noqa: F811
+    from datetime import date, timedelta
+    from ai.tools import buyer_tools
+    from tests.test_period_changes import U, _ad, _group, _ins
+    ads7 = [_ad("kill", 60, 2, 4000), _ad("fresh", 60, 2, 4000)]
+    await mock_db["client_groups"].insert_one(_group("g1", "Acme", _ins(1, 1), _ins(2, 2), ads7, list(ads7), target=5))
+    made = (date.today() - timedelta(days=2)).isoformat() + "T10:00:00"
+    await mock_db["meta_ad_state"].insert_one({"user_id": U, "ad_id": "fresh", "created_time": made})
+    out = await buyer_tools.get_ad_changes(mock_db, U)
+    by = {a["ad_id"]: a for a in out["ads"]}
+    assert by["kill"]["signal"] == "kill_candidate" and by["kill"]["days_live"] == 7
+    assert by["fresh"]["signal"] == "too_early" and by["fresh"]["days_live"] == 2
