@@ -367,7 +367,7 @@ async def handle(name: str, args: dict, frame: rt.Frame, ctx: dict) -> str:
         return _result(False, error=why)
 
     db, user_id = ctx["db"], ctx["user_id"]
-    extra = window_text(window) + await booked_text(db, user_id, key, question)
+    extra = window_text(window) + change_text(window, question) + await booked_text(db, user_id, key, question)
     ok, gid, gname, scope_note = await _resolve_client(db, user_id, frame, args.get("client"))
     if not ok:
         return _result(False, error=scope_note)
@@ -536,6 +536,26 @@ def ask_window(args: dict, frame: rt.Frame) -> tuple[dict | None, str | None]:
     if bad:
         return None, bad
     return {"start_date": start, "end_date": end}, None
+
+
+_CHANGE_WORDS = ("fell", "fall", "drop", "dropped", "down", "rose", "rise", "up ", "why", "change", "changed",
+                 "worse", "better", "declin", "increas", "decreas", "halv", "doubl")
+
+
+def change_text(window: dict | None, question: str) -> str:
+    """For a "why did it fall / what changed" ask with a window: the same-length window just before it, and the
+    tool that compares the two, so the asked agent's figures hold real changes (QA O8)."""
+    q = f" {question.lower()} "
+    if not window or not any(w in q for w in _CHANGE_WORDS):
+        return ""
+    from datetime import date, timedelta
+    s, e = date.fromisoformat(window["start_date"]), date.fromisoformat(window["end_date"])
+    days = (e - s).days + 1
+    ps, pe = s - timedelta(days=days), s - timedelta(days=1)
+    return (f"\n\nThis asks about a change: compare {s.isoformat()}..{e.isoformat()} with the {days} days before "
+            f"({ps.isoformat()}..{pe.isoformat()}) using compare_periods(start_a={ps.isoformat()}, "
+            f"end_a={pe.isoformat()}, start_b={s.isoformat()}, end_b={e.isoformat()}), and give the % changes it "
+            "returns. Never write a level as a change.")
 
 
 def window_text(window: dict | None) -> str:

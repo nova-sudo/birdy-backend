@@ -795,6 +795,25 @@ def _agent_tool_names(frame, page=None) -> list:
     return names
 
 
+# An Act · n / Watch · n / Fine · n line (the answer format's buckets), bulleted or bold or not.
+_BUCKET_LINE = re.compile(r"(?im)^[\s>*\-•#]*\**\s*(act|watch|fine)\s*\**\s*·\s*\**\s*\d+")
+
+
+def strip_ungrounded_buckets(reply: str) -> str:
+    """Drop the format's Act/Watch/Fine count lines when no tool this turn returned real counts (QA O3/O8):
+    gpt-4o copies the format's example counts. A heading left with nothing under it goes too."""
+    if not _BUCKET_LINE.search(reply or ""):
+        return reply
+    lines = [ln for ln in reply.split("\n") if not _BUCKET_LINE.match(ln)]
+    out = []
+    for i, ln in enumerate(lines):
+        nxt = next((x for x in lines[i + 1:] if x.strip()), "")
+        if re.match(r"^\s*#{1,6}\s*summary\s*$", ln, re.I) and (not nxt or nxt.lstrip().startswith("#")):
+            continue
+        out.append(ln)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
 async def run_chat(
     provider: BaseLLMProvider,
     tool_registry: ToolRegistry,
@@ -933,6 +952,7 @@ async def run_chat(
         )
 
     tools_used = []
+    grounded_buckets = [False]   # a tool result this turn carried real Act/Watch/Fine counts (bucket_line)
     # (tool name + arguments) -> calls this reply; the third identical call is refused (O3)
     call_counts: dict = {}
     # Every distinct group id the model passes to a tool this turn. This is
@@ -1050,6 +1070,8 @@ async def run_chat(
 
     async def _finish(reply: str) -> dict:
         """Save, archive, debit and answer — or, for a delegated run, only answer."""
+        if frame is not None and not grounded_buckets[0]:
+            reply = strip_ungrounded_buckets(reply)
         if nested:
             return {"reply": reply, "tools_used": tools_used}
         history.append({"role": "assistant", "content": reply})
@@ -1395,6 +1417,8 @@ async def run_chat(
                 if not bad_args:
                     _add_ui_block(agent_changes, len(agent_changes) > changes_before, tc.name, result)
 
+                if "bucket_line" in str(result) or _BUCKET_LINE.search(str(result)):
+                    grounded_buckets[0] = True
                 history.append({
                     "role": "tool",
                     "tool_call_id": tc.id,
