@@ -111,7 +111,7 @@ async def gather_pair(db, user_id, preset_a=None, preset_b=None, group_ids=None,
         header = {"window_a": window_a, "window_b": window_b}
         from ai.tools import window_check
         info = window_check.check(b[0], b[1])
-        if info and info.get("warning"):  # the later window looks like a wrongly worked-out "last N days" (W1)
+        if info and (info.get("warning") or info.get("clamped")):  # a wrong "last N days" (W1) or clamped (W14)
             header["window_check"] = info
         if errors:
             header["errors"] = errors

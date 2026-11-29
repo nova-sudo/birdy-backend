@@ -16,6 +16,7 @@ Two fixes, both here:
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from datetime import date, timedelta
 
 LAST_N_PRESETS = {"last_7d": 7, "last_14d": 14, "last_30d": 30}
@@ -32,10 +33,49 @@ PRESET_PARAM = {
 }
 
 
+CLAMP_NOTE = "Ends yesterday (today isn't complete)"
+# The last clamp in this task: {"end": served end, "note": ...}, read back by check() and date_args.window_info.
+_CLAMPED: ContextVar = ContextVar("window_clamped", default=None)
+
+
+def clamp(start, end, today: date | None = None) -> tuple:
+    """(start, end, note or None, error or None) for an explicit window (QA3 W14: the model passed 22-29 Nov on
+    29 Nov, so the funnel counted half of today). An end of today or later becomes yesterday, with a note; a
+    window that starts today or later is refused, since only the "today" preset may include today. Dates keep
+    their type (str or date)."""
+    _CLAMPED.set(None)
+    if not end:
+        return start, end, None, None
+    try:
+        e = end if isinstance(end, date) else date.fromisoformat(str(end)[:10])
+        s = None if not start else (start if isinstance(start, date) else date.fromisoformat(str(start)[:10]))
+    except ValueError:
+        return start, end, None, None
+    today = today or date.today()
+    yesterday = today - timedelta(days=1)
+    if e < today:
+        return start, end, None, None
+    if s is not None and s > yesterday:
+        return start, end, None, (f"{s.isoformat()} to {e.isoformat()} has no complete day (today, "
+                                  f"{today.isoformat()}, isn't complete). Use preset 'today' for today so far, or a "
+                                  f"window ending {yesterday.isoformat()}.")
+    note = f"{CLAMP_NOTE}: asked to {e.isoformat()}, served to {yesterday.isoformat()}."
+    _CLAMPED.set({"end": yesterday.isoformat(), "note": note})
+    return start, (yesterday if isinstance(end, date) else yesterday.isoformat()), note, None
+
+
+def clamp_note(end) -> str | None:
+    """The clamp note when `end` is the end the last clamp served."""
+    c = _CLAMPED.get()
+    return c["note"] if c and end is not None and str(end)[:10] == c["end"] else None
+
+
 def resolve(preset, start_date, end_date) -> tuple:
-    """(start, end, preset or None, error or None). A preset wins over dates."""
+    """(start, end, preset or None, error or None). A preset wins over dates; explicit dates are clamped to end
+    yesterday (clamp)."""
     if not preset:
-        return start_date, end_date, None, None
+        start_date, end_date, _, err = clamp(start_date, end_date)
+        return start_date, end_date, None, err
     from core.constants import check_preset, ghl_date_bounds
     canonical, err = check_preset(preset)
     if err or canonical not in WINDOW_PRESETS:
@@ -57,6 +97,8 @@ def check(start: str | None, end: str | None, today: date | None = None) -> dict
     yesterday = today - timedelta(days=1)
     days = (e - s).days + 1
     out = {"since": s.isoformat(), "until": e.isoformat(), "days": days, "yesterday": yesterday.isoformat()}
+    if note := clamp_note(e):
+        out["clamped"] = note
     for preset, n in LAST_N_PRESETS.items():
         ps, pe = ghl_date_bounds(preset, today)
         if (s.isoformat(), e.isoformat()) == (ps, pe):

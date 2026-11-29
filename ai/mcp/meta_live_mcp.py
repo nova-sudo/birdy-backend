@@ -375,6 +375,10 @@ async def get_meta_insights_live(
         group_ids: Filter to specific group IDs. Omit for all groups.
         level: Granularity: 'campaign' (default), 'adset', or 'ad'.
     """
+    from ai.tools import window_check as _wc
+    start_date, end_date, _, _clamp_err = _wc.clamp(start_date, end_date)   # ends yesterday at the latest (W14)
+    if _clamp_err:
+        return {"error": _clamp_err}
     user_id = _current_user_id()
     db = get_db(get_shared_mongo_client())
 

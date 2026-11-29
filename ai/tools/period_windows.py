@@ -357,6 +357,14 @@ def check_windows(start_a, end_a, start_b, end_b):
         return None, None, "start_a, end_a, start_b and end_b must all be YYYY-MM-DD."
     if a[0] > a[1] or b[0] > b[1]:
         return None, None, "Each window's start must be on or before its end."
+    # Each ends yesterday at the latest (QA3 W14); the later window's note is kept for the header.
+    from ai.tools.window_check import clamp
+    a0, a1, _, err_a = clamp(a[0], a[1])
+    b0, b1, _, err_b = clamp(b[0], b[1])
+    if err_a or err_b:
+        return None, None, err_a or err_b
+    a, b = (a0, a1), (b0, b1)
+    start_a, end_a, start_b, end_b = a0.isoformat(), a1.isoformat(), b0.isoformat(), b1.isoformat()
     if a[0] <= b[1] and b[0] <= a[1]:
         prev = previous_window(start_b, end_b)
         return None, None, (f"The windows overlap ({start_a}..{end_a} and {start_b}..{end_b}), so the change would "

@@ -96,11 +96,12 @@ async def test_leads_by_ad_end_date_is_inclusive(mock_db, alice):
 async def test_funnel_happy_path(mock_db, alice):
     await _group(mock_db)
     await _seed_tracking(mock_db)
-    out = await t.funnel.fn(client="g1", start_date="2026-11-01", end_date="2026-11-30")
+    # A window that has ended on any run date: one ending today or later is served through yesterday (QA3 W14).
+    out = await t.funnel.fn(client="g1", start_date="2026-11-01", end_date="2026-11-20")
     assert out["applicable"] is True
     page = out["landing_page"]
     assert page["totals"]["opt_ins"] == 2 and page["totals"]["form_starts"] == 4
-    assert out["start"] == "2026-11-01" and out["end"] == "2026-11-30"
+    assert out["start"] == "2026-11-01" and out["end"] == "2026-11-20"
 
 
 async def test_funnel_not_applicable_for_instant_form(mock_db, alice):
