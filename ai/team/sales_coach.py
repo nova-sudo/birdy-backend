@@ -11,8 +11,8 @@ Sales Coach's own settings in use (set in its setup chat, ai/team/setup.py):
                       tag    client_group_tag_cache (contacts added in the period that carry the tag)
                       stage  ghl_contacts' cached opportunities (contacts added in the period whose
                              opportunity is now in that stage)
-                      speed  HotProspector call rows stored on hotprospector_leads (calls in the period
-                             with a speed to lead HotProspector measured, in seconds)
+                      speed  per lead added in the period (GoHighLevel contacts), the time to its first
+                             outbound HotProspector call; leads called and not called, median and p90
                     Where the cache holds nothing it says "no data". It never estimates.
   prompt_block      the coached clients, the definitions and the target, for Sales Coach's prompt.
 """
@@ -126,43 +126,96 @@ async def _stage_count(db, user_id: str, gid: str, stage_id: str, start, end) ->
     return {"count": n}
 
 
-async def speed_seconds(db, user_id: str, location: str, start, end) -> list[float]:
-    """The measured speed to lead, in seconds, of each call in the window. The Slack reports'
-    speed_to_lead metrics (services/report_sales.py) read it too."""
+# Speed to lead (QA round 2, C1). HotProspector's own `speed_to_lead` cannot be used: it is in MINUTES (it was read
+# as seconds, so every median came out "0 min"), and it is measured from when the lead reached HotProspector, which
+# for most leads is the moment of the first call, so it reads 1 on calls made 12 hours after the lead arrived. Speed
+# is measured instead from the CRM: per lead added in the window (GoHighLevel's dateAdded, UTC), the time to the
+# first OUTBOUND call at or after it arrived (HotProspector's call_time, the account's local time). Leads with no
+# such call are "not called", and the share within target is out of every lead, not only the called ones.
+HP_TZ = "Europe/London"          # HotProspector shows call times in the agency's local time
+EARLY_TOLERANCE_SECONDS = 120    # call times are to the minute; a call a minute "before" arrival is the first call
+
+
+def _utc(value):
+    from datetime import datetime, timezone
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _hp_time(value, tz=None):
+    """A HotProspector call_time_iso (naive, local time) as an aware UTC datetime."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    tz = tz or HP_TZ
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ZoneInfo(tz))
+    return dt.astimezone(timezone.utc)
+
+
+async def lead_speeds(db, user_id: str, group: dict, start, end) -> dict:
+    """{"leads": n, "seconds": [s, ...]} for one client: n = contacts added in the window; one entry in seconds per
+    lead that got an outbound call after it arrived (the wait to that first call). start/end are YYYY-MM-DD or
+    None (all time)."""
+    q = {"user_id": user_id, "client_group_id": group["id"]}
+    rng = {}
+    if start:
+        rng["$gte"] = str(start)[:10]
+    if end:
+        rng["$lt"] = str(end)[:10] + "~"          # every timestamp on the end day sorts below "~"
+    if rng:
+        q["contact_data.dateAdded"] = rng
+    contacts = await db["ghl_contacts"].find(q, {"_id": 0, "match_keys": 1, "contact_data.dateAdded": 1}
+                                             ).to_list(length=None)
+    leads = [(c.get("match_keys") or [], _utc((c.get("contact_data") or {}).get("dateAdded"))) for c in contacts]
+    leads = [(k, t) for k, t in leads if t is not None and _in_window(t.date().isoformat(), start, end)]
+    keys = sorted({k for ks, _ in leads for k in ks})
+    calls: dict = {}   # match key -> outbound call times (UTC)
+    if keys and group.get("ghl_location_id"):
+        async for doc in db["hotprospector_leads"].find(
+                {"user_id": user_id, "ghl_location_id": group["ghl_location_id"], "match_keys": {"$in": keys}},
+                {"_id": 0, "match_keys": 1, "lead_data.call_logs.call_status": 1,
+                 "lead_data.call_logs.call_time_iso": 1}):
+            times = [t for t in (_hp_time(c.get("call_time_iso")) for c in (doc.get("lead_data") or {}).get(
+                "call_logs") or [] if isinstance(c, dict) and str(c.get("call_status") or "outbound").lower() == "outbound")
+                if t is not None]
+            for k in doc.get("match_keys") or []:
+                calls.setdefault(k, []).extend(times)
     seconds = []
-    async for doc in db["hotprospector_leads"].find({"user_id": user_id, "ghl_location_id": location},
-                                                     {"lead_data.call_logs": 1}):
-        for call in (doc.get("lead_data") or {}).get("call_logs") or []:
-            s = (call or {}).get("speed_to_lead")
-            if isinstance(s, (int, float)) and not isinstance(s, bool) and s > 0 \
-                    and _in_window(call.get("call_time_iso") or call.get("call_time"), start, end):
-                seconds.append(float(s))
-    return seconds
+    for ks, added in leads:
+        after = [(t - added).total_seconds() for k in ks for t in calls.get(k, [])]
+        after = [s for s in after if s >= -EARLY_TOLERANCE_SECONDS]
+        if after:
+            seconds.append(max(0.0, min(after)))
+    return {"leads": len(leads), "seconds": seconds}
 
 
-MIN_SPEED_SAMPLE = 5   # fewer measured leads than this is too few to call it met or missed
+async def speed_seconds(db, user_id: str, location: str, start, end, group_id: str | None = None) -> list[float]:
+    """Per lead called, the seconds to its first outbound call (lead_speeds). The Slack reports' speed_to_lead
+    metrics (services/report_sales.py) read it too."""
+    if not group_id:
+        g = await db["client_groups"].find_one({"user_id": user_id, "ghl_location_id": location}, {"id": 1})
+        group_id = (g or {}).get("id")
+    if not group_id:
+        return []
+    return (await lead_speeds(db, user_id, {"id": group_id, "ghl_location_id": location}, start, end))["seconds"]
 
 
-async def first_touch_seconds(db, user_id: str, location: str, start, end) -> list[float]:
-    """Speed to lead as the owner means it: per lead, the seconds from the lead arriving to its FIRST outbound
-    call, for leads whose first call fell in the window. Inbound calls (the lead ringing in) and later
-    follow-up calls are left out; HotProspector stamps every call with its time since the lead arrived, so the
-    first call is the smallest measured value."""
-    first: dict = {}
-    async for doc in db["hotprospector_leads"].find({"user_id": user_id, "ghl_location_id": location},
-                                                     {"lead_data.call_logs": 1}):
-        for call in (doc.get("lead_data") or {}).get("call_logs") or []:
-            call = call or {}
-            if str(call.get("call_status") or "outbound").lower() == "inbound":
-                continue
-            s = call.get("speed_to_lead")
-            if not isinstance(s, (int, float)) or isinstance(s, bool) or s <= 0:
-                continue
-            lead = str(call.get("lead_id") or call.get("matched_lead_id") or doc.get("_id"))
-            when = call.get("call_time_iso") or call.get("call_time")
-            if lead not in first or s < first[lead][0]:
-                first[lead] = (float(s), when)
-    return [s for s, when in first.values() if _in_window(when, start, end)]
+MIN_SPEED_SAMPLE = 5   # fewer called leads than this is too few to call it met or missed
+
+
+async def first_touch_seconds(db, user_id: str, group: dict, start, end) -> list[float]:
+    """Speed to lead as the owner means it: per lead added in the window, the seconds to its FIRST outbound call
+    (lead_speeds)."""
+    return (await lead_speeds(db, user_id, group, start, end))["seconds"]
 
 
 def _hm(minutes: float) -> str:
@@ -187,24 +240,30 @@ def _quantile(values: list[float], q: float) -> float:
 
 
 async def _speed(db, user_id: str, group: dict, target_minutes, start, end) -> dict:
-    location = group.get("ghl_location_id")
-    if not location:
-        return {"leads_measured": 0, "note": f"{NO_DATA}: this client has no call centre linked"}
-    seconds = await first_touch_seconds(db, user_id, location, start, end)
+    from services.call_centre import has_call_centre
+    if not group.get("ghl_location_id") or not has_call_centre(group):
+        return {"leads": None, "note": f"{NO_DATA}: this client has no call centre linked"}
+    m = await lead_speeds(db, user_id, group, start, end)
+    leads, seconds = m["leads"], m["seconds"]
+    out = {"leads": leads, "leads_called": len(seconds), "leads_not_called": leads - len(seconds),
+           "called_pct": round(100 * len(seconds) / leads, 1) if leads else None}
+    if not leads:
+        return {**out, "note": f"{NO_DATA}: no lead was added in this period"}
     if not seconds:
-        return {"leads_measured": 0, "note": f"{NO_DATA}: no lead's first call in this period has a measured "
-                                             "speed to lead"}
+        if target_minutes:
+            out.update(target_minutes=target_minutes, within_target=0, within_target_pct=0.0, meets_target=False)
+        return {**out, "note": f"none of the {leads} leads added in this period has had an outbound call yet"}
     median, p90 = _quantile(seconds, 0.5) / 60, _quantile(seconds, 0.9) / 60
-    out = {"leads_measured": len(seconds), "median": _hm(median), "median_minutes": round(median, 1),
-           "p90": _hm(p90), "p90_minutes": round(p90, 1)}
+    out.update({"median": _hm(median), "median_minutes": round(median, 1), "p90": _hm(p90),
+                "p90_minutes": round(p90, 1), "n": len(seconds)})
     enough = len(seconds) >= MIN_SPEED_SAMPLE
     if not enough:
-        out["note"] = (f"too few to judge: n={len(seconds)} (at least {MIN_SPEED_SAMPLE} leads are needed to say "
-                       "the target was met or missed)")
+        out["note"] = (f"too few to judge: n={len(seconds)} called leads (at least {MIN_SPEED_SAMPLE} are needed to "
+                       "say the target was met or missed)")
     if target_minutes:
         within = sum(1 for s in seconds if s <= target_minutes * 60)
         out.update(target_minutes=target_minutes, within_target=within,
-                   within_target_pct=round(100 * within / len(seconds), 1),
+                   within_target_pct=round(100 * within / leads, 1),
                    meets_target=(median <= target_minutes) if enough else None)
     return out
 
@@ -288,7 +347,8 @@ async def get_sales_outcomes(db, user_id, group_ids=None, preset=DEFAULT_PRESET,
     else:
         ids = coached
     groups = await db["client_groups"].find({"user_id": user_id, "id": {"$in": ids}},
-                                            {"_id": 0, "id": 1, "name": 1, "ghl_location_id": 1}).to_list(length=None)
+                                            {"_id": 0, "id": 1, "name": 1, "ghl_location_id": 1,
+                                             "call_log_provider": 1}).to_list(length=None)
     if not groups:
         return {"error": "None of those clients exist. Call get_client_groups and pass the client's id."}
     by_dates = explicit or compare
@@ -327,8 +387,10 @@ async def get_sales_outcomes(db, user_id, group_ids=None, preset=DEFAULT_PRESET,
         "clients": rows,
         "basis": ("Counts come from Birdy's cached data only: a tag counts contacts added in the period that carry "
                   "it; a stage counts contacts added in the period whose opportunity is now in that stage; speed to "
-                  "lead is per lead, the time to its first outbound call (median and p90, n = leads measured; "
-                  f"under {MIN_SPEED_SAMPLE} leads is too few to judge). 'no data' means the cache holds nothing "
+                  "lead is per lead added in the period, the time from arriving in the CRM to its first outbound "
+                  "call: leads, leads_called and leads_not_called, median and p90 over the called ones (n), and "
+                  f"within_target_pct out of ALL leads (an uncalled lead is not within target); under "
+                  f"{MIN_SPEED_SAMPLE} called leads is too few to judge. 'no data' means the cache holds nothing "
                   "to count: say so and never estimate. Booked is never won opportunities."),
     }
 

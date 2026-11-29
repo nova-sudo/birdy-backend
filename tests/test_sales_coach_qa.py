@@ -267,16 +267,35 @@ async def test_sales_outcomes_compare_and_explicit_dates(mock_db):
 # ── S9: speed to lead: first outbound call, median and p90, enough leads ───────
 
 async def test_speed_is_per_lead_median_and_p90(mock_db):
+    """QA round 2, C1: HotProspector's speed_to_lead is in minutes and reads 1 when the lead reached it at the
+    first call, so the median came out "0 min". Speed is from the CRM's dateAdded to the first outbound call."""
     from ai.team import sales_coach as sc
-    iso = datetime.utcnow().replace(microsecond=0).isoformat()
-    calls = [{"lead_id": f"L{i}", "call_time_iso": iso, "speed_to_lead": s, "call_status": "outbound"}
-             for i, s in enumerate((60, 120, 180, 240, 300, 649_104))]          # one lead waited 7.5 days
-    calls.append({"lead_id": "L0", "call_time_iso": iso, "speed_to_lead": 90_000, "call_status": "outbound"})
-    await mock_db["hotprospector_leads"].insert_one({"user_id": U, "ghl_location_id": "loc1",
-                                                     "lead_data": {"call_logs": calls}})
-    out = await sc._speed(mock_db, U, {"ghl_location_id": "loc1"}, 5, _d(1), _d(0))
-    assert out["leads_measured"] == 6 and out["median_minutes"] == 3.5 and out["median"] == "4 min"
+    from zoneinfo import ZoneInfo
+    added = datetime(TODAY.year, TODAY.month, TODAY.day, 8, 0) - timedelta(days=1)
+    waits = (60, 120, 180, 240, 300, 649_104)                       # seconds; one lead waited 7.5 days
+    contacts, hp = [], []
+    for i, w in enumerate(waits + (None, None)):                    # two more leads nobody called
+        contacts.append({"user_id": U, "client_group_id": G1, "match_keys": [f"phone:{i}"],
+                         "contact_data": {"dateAdded": added.isoformat() + "Z"}})
+        if w is None:
+            continue
+        local = (added + timedelta(seconds=w)).replace(tzinfo=__import__("datetime").timezone.utc).astimezone(
+            ZoneInfo(sc.HP_TZ)).replace(tzinfo=None)
+        hp.append({"user_id": U, "ghl_location_id": "loc1", "match_keys": [f"phone:{i}"], "lead_data": {"call_logs": [
+            {"call_time_iso": local.isoformat(), "speed_to_lead": 1, "call_status": "outbound"},
+            {"call_time_iso": (local + timedelta(days=1)).isoformat(), "speed_to_lead": 1440, "call_status": "outbound"},
+        ]}})
+    await mock_db["ghl_contacts"].insert_many(contacts)
+    await mock_db["hotprospector_leads"].insert_many(hp)
+    out = await sc._speed(mock_db, U, {"id": G1, "ghl_location_id": "loc1"}, 5, _d(1), _d(0))
+    assert out["leads"] == 8 and out["leads_called"] == 6 and out["leads_not_called"] == 2 and out["n"] == 6
+    assert out["median_minutes"] == 3.5 and out["median"] == "4 min"
     assert out["p90_minutes"] > 60 * 24 and "d" in out["p90"] and out["meets_target"] is True
+    assert out["within_target"] == 5 and out["within_target_pct"] == 62.5      # of all 8 leads, not the 6 called
+    # A client set to "no call centre" has no speed at all.
+    none = await sc._speed(mock_db, U, {"id": G1, "ghl_location_id": "loc1", "call_log_provider": "none"}, 5,
+                           _d(1), _d(0))
+    assert none["leads"] is None and "no call centre" in none["note"]
 
 
 # ── S4: per rep ───────────────────────────────────────────────────────────────

@@ -624,6 +624,13 @@ async def test_setup_tools_only_for_the_setup_chat():
 # Sales Coach's settings in use
 # ---------------------------------------------------------------------------
 
+def _hp_local(day: str, hhmm: str) -> str:
+    """A UTC time as Hot Prospector writes it: naive, in the agency's local time."""
+    from zoneinfo import ZoneInfo
+    utc = datetime.fromisoformat(f"{day}T{hhmm}:00").replace(tzinfo=__import__("datetime").timezone.utc)
+    return utc.astimezone(ZoneInfo(sc.HP_TZ)).replace(tzinfo=None).isoformat()
+
+
 async def _coached(db, clients=(G1,)):
     await db[TEAM_AGENTS].insert_one({"_id": f"sales_coach:{U}", "user_id": U, "key": "sales_coach", "settings": {
         "client_group_ids": list(clients), "outcomes": SC_ANSWERS[1][1], "speed_minutes": 5}})
@@ -661,7 +668,7 @@ async def test_sales_outcomes_say_no_data_when_nothing_is_cached(mock_db):
     assert row["client_group_id"] == G1 and row["coached"] is True
     assert row["booked"]["count"] is None and row["booked"]["note"].startswith("no data")
     assert row["closed"]["count"] is None and row["closed"]["note"].startswith("no data")
-    assert row["speed_to_lead"]["leads_measured"] == 0 and row["speed_to_lead"]["note"].startswith("no data")
+    assert row["speed_to_lead"]["leads"] == 0 and row["speed_to_lead"]["note"].startswith("no data")
     assert "error" in await sc.get_sales_outcomes(mock_db, U, preset="forever")
 
 
@@ -673,30 +680,36 @@ async def test_sales_outcomes_count_from_the_caches(mock_db):
     await mock_db[sc.TAG_CACHE].insert_one({"user_id": U, "group_id": G1, "preset": "last_30d",
                                             "tags": {"booked call": 7, "new lead": 30}})
     await mock_db["ghl_contacts"].insert_many([
-        {"user_id": U, "client_group_id": G1, "contact_data": {"dateAdded": today + "T10:00:00Z", "opportunities": [
-            {"pipelineStageId": "st-won", "status": "won"}]}},
-        {"user_id": U, "client_group_id": G1, "contact_data": {"dateAdded": today + "T11:00:00Z", "opportunities": [
-            {"pipeline_stage_id": "st-won"}, {"pipeline_stage_id": "st-new"}]}},
+        {"user_id": U, "client_group_id": G1, "match_keys": ["phone:1"], "contact_data": {
+            "dateAdded": today + "T10:00:00Z", "opportunities": [{"pipelineStageId": "st-won", "status": "won"}]}},
+        {"user_id": U, "client_group_id": G1, "match_keys": ["phone:2"], "contact_data": {
+            "dateAdded": today + "T11:00:00Z", "opportunities": [
+                {"pipeline_stage_id": "st-won"}, {"pipeline_stage_id": "st-new"}]}},
         {"user_id": U, "client_group_id": G1, "contact_data": {"dateAdded": "2020-01-01T10:00:00Z", "opportunities": [
             {"pipelineStageId": "st-won"}]}},   # outside the period
         {"user_id": U, "client_group_id": G1, "contact_data": {"dateAdded": today, "opportunities": [
             {"pipelineStageId": "st-new"}]}},
     ])
-    await mock_db["hotprospector_leads"].insert_one({"user_id": U, "ghl_location_id": "loc-1", "lead_data": {
-        "call_logs": [{"lead_id": "L1", "call_time_iso": today + "T10:05:00", "speed_to_lead": 120},
-                      {"lead_id": "L1", "call_time_iso": today + "T11:30:00", "speed_to_lead": 600},
-                      {"lead_id": "L1", "call_time_iso": today + "T12:00:00", "speed_to_lead": 0},   # not measured
-                      {"lead_id": "L2", "call_time_iso": today + "T09:00:00", "speed_to_lead": 60,
-                       "call_status": "inbound"},                                    # the lead rang in
-                      {"lead_id": "L0", "call_time_iso": "2020-01-01T10:00:00", "speed_to_lead": 30}]}})  # outside
+    local = lambda hhmm: _hp_local(today, hhmm)  # noqa: E731
+    await mock_db["hotprospector_leads"].insert_many([
+        {"user_id": U, "ghl_location_id": "loc-1", "match_keys": ["phone:1"], "lead_data": {"call_logs": [
+            {"call_time_iso": local("09:00"), "call_status": "outbound"},     # before the lead arrived: an old enquiry
+            {"call_time_iso": local("10:02"), "call_status": "outbound", "speed_to_lead": 1},   # HP's 1 is ignored
+            {"call_time_iso": local("11:30"), "call_status": "outbound"}]}},  # a follow-up, not a second lead
+        {"user_id": U, "ghl_location_id": "loc-1", "match_keys": ["phone:2"], "lead_data": {"call_logs": [
+            {"call_time_iso": local("11:10"), "call_status": "inbound"}]}},   # the lead rang in: not called
+    ])
     out = await sc.get_sales_outcomes(mock_db, U, preset="last_30d")
     row = out["clients"][0]
     assert row["booked"] == {"count": 7}         # the tag, matched without case
     assert row["closed"] == {"count": 2}
-    # Per lead, its first outbound call (the 600s follow-up is not a second lead); one lead is too few to judge.
+    # Per lead added in the period, the wait to its first outbound call after it arrived; one called lead is too
+    # few to judge, and the share within target is out of all 3 new leads, not the 1 called.
     speed = row["speed_to_lead"]
-    assert speed["leads_measured"] == 1 and speed["median_minutes"] == 2.0 and speed["median"] == "2 min"
-    assert speed["within_target"] == 1 and speed["meets_target"] is None and "n=1" in speed["note"]
+    assert speed["leads"] == 3 and speed["leads_called"] == 1 and speed["leads_not_called"] == 2
+    assert speed["median_minutes"] == 2.0 and speed["median"] == "2 min" and speed["n"] == 1
+    assert speed["within_target"] == 1 and speed["within_target_pct"] == 33.3
+    assert speed["meets_target"] is None and "n=1" in speed["note"]
     assert out["definitions"]["booked"]["label"] == "Booked Call" and "never estimate" in out["basis"]
 
 
