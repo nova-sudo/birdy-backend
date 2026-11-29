@@ -199,9 +199,9 @@ def test_gfm_table_in_prose_becomes_native_table_block():
     ]
     assert table["rows"][1][0] == {"type": "raw_text", "text": "Aura"}
     assert table["rows"][1][1] == {"type": "raw_number", "text": "120"}
-    # numeric column right-aligned, text column left-aligned
+    # every column left-aligned, numbers included
     assert table["column_settings"][0]["align"] == "left"
-    assert table["column_settings"][1]["align"] == "right"
+    assert table["column_settings"][1]["align"] == "left"
     # surrounding prose still renders
     texts = [b["text"]["text"] for b in blocks if b["type"] == "section"]
     assert any("breakdown" in t for t in texts)
