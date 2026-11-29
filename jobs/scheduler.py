@@ -72,6 +72,16 @@ def start_background_jobs():
         max_instances=1,
     )
 
+    # Sales Coach's daily call check (06:30 UTC), after the night's call refresh.
+    from jobs.ai_suggestion_jobs import run_daily_call_suggestions
+    scheduler.add_job(
+        run_daily_call_suggestions,
+        CronTrigger(hour=6, minute=30, timezone='UTC'),
+        id='ai_call_suggestions_daily',
+        replace_existing=True,
+        max_instances=1,
+    )
+
     # BirdyHub agents: every 15 minutes, runs the agents that are due.
     from jobs.agent_jobs import run_agents_tick
     scheduler.add_job(

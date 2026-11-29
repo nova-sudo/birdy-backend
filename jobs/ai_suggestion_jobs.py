@@ -34,3 +34,13 @@ async def run_monthly_suggestions(budget_seconds: float = 240.0) -> dict:
         result = await run_pass_all_users(mongo_client, WINDOW_MONTHLY, budget_seconds=budget_seconds)
     logger.info("[ai-suggestions] monthly pass: %s", result)
     return result
+
+
+async def run_daily_call_suggestions(budget_seconds: float = 240.0) -> dict:
+    """Sales Coach's daily call check (ai/suggestions/call_findings.py): call suggestions for every user with a
+    call centre."""
+    from ai.suggestions.call_findings import run_all_users
+    async with get_mongo_client() as mongo_client:
+        result = await run_all_users(mongo_client, budget_seconds=budget_seconds)
+    logger.info("[ai-suggestions] daily call check: %s", result)
+    return result
