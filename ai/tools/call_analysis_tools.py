@@ -231,6 +231,25 @@ async def get_call_transcripts(db, user_id, group_id, preset=None, start_date=No
     }
 
 
+def checked_analysis(doc: dict) -> dict:
+    """A stored batch_analysis with its summary and outcome re-read: OUTCOME/OBJECTIONS run into the summary text
+    are split out, and the outcome is checked against the call's transcript and duration (voicemail only when the
+    call sounds like one). Rows stored before that check are corrected on read; nothing is rewritten."""
+    s = call_analysis_service
+    a = dict(doc.get("batch_analysis") or {})
+    if not a:
+        return a
+    raw = a.get("summary") or ""
+    if "OUTCOME" in raw.upper() or "OBJECTIONS" in raw.upper():
+        p = s.parse_summary(raw)
+        a["summary"] = p["summary"]
+        a["outcome"] = a.get("outcome") or p["outcome"]
+        a["objections"] = a.get("objections") or p["objections"]
+    a["outcome"] = s.classify_outcome(a.get("outcome"), doc.get("transcript"), doc.get("duration_seconds"),
+                                      summary=a.get("summary") or "", objections=a.get("objections") or [])
+    return a
+
+
 async def get_call_analyses(db, user_id, group_id=None, preset=None, start_date=None, end_date=None,
                             direction=None, agent_name=None, outcome=None, limit=15, **_):
     """The analyses Birdy already ran on calls (in any chat, or from the Sales Hub), newest first: summary,
@@ -240,13 +259,23 @@ async def get_call_analyses(db, user_id, group_id=None, preset=None, start_date=
                                               end_date=end_date, direction=direction, agent_name=agent_name,
                                               min_duration_seconds=0)
     match["$or"] = [{"batch_analysis": {"$exists": True}}, {"ai_analysis": {"$exists": True, "$nin": [None, ""]}}]
-    if outcome:
-        match["batch_analysis.outcome"] = str(outcome).strip().lower()
+    want = str(outcome).strip().lower() if outcome else None
     coll = db["call_logs"]
-    total = await coll.count_documents(match)
-    docs = await coll.find(match, {"started_at": 1, "direction": 1, "duration_seconds": 1, "batch_analysis": 1,
-                                   "ai_analysis": 1, "raw_payload.caller_name": 1, "raw_payload.lead_name": 1}
-                           ).sort("started_at", -1).limit(limit).to_list(limit)
+    proj = {"started_at": 1, "direction": 1, "duration_seconds": 1, "batch_analysis": 1, "transcript": 1,
+            "ai_analysis": 1, "raw_payload.caller_name": 1, "raw_payload.lead_name": 1}
+    # Outcomes are re-checked against the transcript on read (QA round 2, C4), so an outcome filter is applied
+    # after that check, over a bounded scan.
+    found = await coll.find(match, proj).sort("started_at", -1).limit(limit if not want else 500).to_list(None)
+    docs = []
+    for d in found:
+        a = d.get("batch_analysis")
+        if a:
+            d["batch_analysis"] = checked_analysis(d)
+        if want and (d.get("batch_analysis") or {}).get("outcome") != want:
+            continue
+        docs.append(d)
+    total = len(docs) if want else await coll.count_documents(match)
+    docs = docs[:limit]
     rows, outcomes = [], {}
     for d in docs:
         a = d.get("batch_analysis") or {}

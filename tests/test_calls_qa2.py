@@ -178,3 +178,48 @@ async def test_follow_up_suggestion_for_one_lead_reads_right(mock_db):
     quoted = sug["description"].split("“", 1)[1].rstrip("”")
     assert quoted.endswith("…") and len(quoted) <= ct.PREVIEW_MAX
     assert out["drafts"][0]["message"].startswith("Hi Mary,") and not out["drafts"][0]["message"].endswith("…")
+
+
+# ── C4: voicemail is decided from the transcript and duration ─────────────────
+
+KARLA = ("Hi Carrier, it's Nania, just calling about the body sculpting from Guerlain and Beauty. Oh, I did reply to "
+         "one of the messages, I'm no longer interested. Oh, what seems to be the issue? Is it the pricing or "
+         "something? No, no, no, I wanted to do it for my wedding but it was like too close to the wedding.")
+VOICEMAIL = ("Hi, you've reached Sam. I can't take your call right now, please leave a message after the tone. "
+             "Hi Sam, it's Alex from Cloud Nine about the voucher, give us a call back when you can.")
+
+
+def test_outcome_comes_from_the_transcript_not_a_default():
+    from services import call_analysis_service as cas
+    assert cas.classify_outcome("voicemail", KARLA, 39) == "not_interested"
+    assert cas.classify_outcome("voicemail", "Hi Topeka. Yeah. Hi, it's Alex about the voucher. Sorry, what's it "
+                                "about? Okay, I'll think about it, thanks.", 73) == "connected"
+    assert cas.classify_outcome("connected", VOICEMAIL, 25) == "voicemail"
+    assert cas.classify_outcome("voicemail", "Hello?", 4) == "voicemail"          # nothing said: not reached
+    assert cas.classify_outcome("connected", "", 3) == "no_answer"
+    assert cas.classify_outcome("voicemail", None, 40) == "voicemail"           # nothing to check against
+
+
+def test_outcome_run_into_the_summary_is_still_read():
+    from services import call_analysis_service as cas
+    p = cas.parse_summary('Topeka did not remember the form and declined. OUTCOME: voicemail. OBJECTIONS: '
+                          'not interested "No, no, no treatments"')
+    assert p["outcome"] == "voicemail" and p["summary"].endswith("declined.") and "OUTCOME" not in p["summary"]
+    assert p["objections"] == [{"label": "not interested", "quote": "No, no, no treatments"}]
+
+
+async def test_stored_voicemail_tags_are_corrected_on_read(mock_db):
+    from ai.tools import call_analysis_tools as cat
+    await mock_db["client_groups"].insert_one({"user_id": U, "id": "a", "name": "Aura", "ghl_location_id": "la"})
+    now = datetime.utcnow() - timedelta(days=2)       # inside last_7d, which ends yesterday
+    await mock_db["call_logs"].insert_many([
+        {"user_id": U, "location_id": "la", "started_at": now, "duration_seconds": 39, "transcript": KARLA,
+         "raw_payload": {"lead_name": "Karla"}, "batch_analysis": {"summary": "No longer interested.",
+                                                                   "outcome": "voicemail", "objections": []}},
+        {"user_id": U, "location_id": "la", "started_at": now, "duration_seconds": 25, "transcript": VOICEMAIL,
+         "raw_payload": {"lead_name": "Sam"}, "batch_analysis": {"summary": "Left a message.", "outcome": "other"}},
+    ])
+    out = await cat.get_call_analyses(mock_db, U, group_id="a")
+    assert {c["lead_name"]: c["outcome"] for c in out["calls"]} == {"Karla": "not_interested", "Sam": "voicemail"}
+    vm = await cat.get_call_analyses(mock_db, U, group_id="a", outcome="voicemail")
+    assert [c["lead_name"] for c in vm["calls"]] == ["Sam"] and vm["total"] == 1

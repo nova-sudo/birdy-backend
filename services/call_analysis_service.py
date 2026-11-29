@@ -316,39 +316,94 @@ OUTCOMES = ("connected", "voicemail", "no_answer", "wrong_number", "callback_pro
 NOT_REACHED = frozenset({"voicemail", "no_answer", "wrong_number"})
 
 
+# Voicemail is decided from what was said (QA round 2, C4), never taken from the summary model alone: it tagged
+# Karla Dibia ("I'm no longer interested... it was too close to the wedding") and Topeka ("I don't remember...
+# no treatments") as voicemail. A voicemail is a greeting or the rep's message after one, and nothing back.
+VOICEMAIL_MARKERS = (
+    "leave a message", "leave your message", "leave me a message", "after the tone", "after the beep",
+    "can't take your call", "cannot take your call", "unable to take your call", "can't come to the phone",
+    "not available to take", "is not available", "isn't available", "voicemail", "voice mail", "mailbox",
+    "record your message", "please record", "the number you have dialled", "the number you have dialed",
+    "the person you are calling", "the person you have called",
+)
+VOICEMAIL_MAX_WORDS_AFTER = 45   # the rep's own message after the greeting
+NO_SPEECH_WORDS = 3
+_NOT_INTERESTED = ("not interested", "no longer interested", "not_interested", "declin", "no interest")
+
+
+def _words(text: str) -> list[str]:
+    return str(text or "").split()
+
+
+def looks_like_voicemail(transcript: str) -> bool:
+    """A voicemail greeting, with at most a short message from the rep after it."""
+    low = " ".join(str(transcript or "").lower().split())
+    hits = [low.rfind(m) for m in VOICEMAIL_MARKERS if m in low]
+    if not hits:
+        return False
+    return len(_words(low[max(hits):])) <= VOICEMAIL_MAX_WORDS_AFTER
+
+
+def classify_outcome(model_outcome, transcript=None, duration_seconds=None, *, summary: str = "",
+                     objections=()) -> str | None:
+    """The call's outcome: the model's word, checked against the transcript and duration.
+
+    No transcript to check (an old row) keeps the model's word. Otherwise: nothing said is no_answer; a
+    voicemail greeting with little after it is voicemail whatever the model said; and "voicemail" for a call
+    with a conversation and no greeting is replaced by not_interested (when the lead said so) or connected."""
+    outcome = model_outcome if model_outcome in OUTCOMES else (None if model_outcome is None else "other")
+    if transcript is None:
+        return outcome
+    words = len(_words(transcript))
+    if words <= NO_SPEECH_WORDS and (duration_seconds or 0) < 20:
+        return outcome if outcome in NOT_REACHED else "no_answer"
+    if looks_like_voicemail(transcript):
+        return "voicemail"
+    if outcome == "voicemail":
+        said = " ".join([str(summary or "").lower(), str(transcript).lower(),
+                         *[str((o or {}).get("label") or o).lower() for o in objections or []]])
+        return "not_interested" if any(k in said for k in _NOT_INTERESTED) else "connected"
+    return outcome
+
+
 def parse_summary(text: str) -> dict:
-    """{summary, outcome, objections: [{label, quote}]} from a condensed summary's OUTCOME/OBJECTIONS lines."""
+    """{summary, outcome, objections: [{label, quote}]} from a condensed summary's OUTCOME/OBJECTIONS parts, found
+    anywhere in the text (the model sometimes runs them into the last sentence: "...declined. OUTCOME: voicemail.
+    OBJECTIONS: ..."), not only at the start of a line."""
     import re
-    summary_lines, outcome, objections = [], None, []
-    for line in (text or "").splitlines():
-        stripped = line.strip()
-        upper = stripped.upper()
-        if upper.startswith("OUTCOME:"):
-            word = stripped.split(":", 1)[1].strip().lower().split()[0:1]
-            outcome = word[0].strip(".,") if word else None
-            if outcome not in OUTCOMES:
-                outcome = "other" if outcome else None
-        elif upper.startswith("OBJECTIONS:"):
-            rest = stripped.split(":", 1)[1].strip()
-            if rest.lower().strip(". ") in ("", "none", "n/a"):
-                continue
+    text = text or ""
+    outcome, objections = None, []
+    m_out = re.search(r"OUTCOME\s*:\s*([A-Za-z_]+)", text, re.I)
+    m_obj = re.search(r"OBJECTIONS\s*:\s*(.*?)(?=OUTCOME\s*:|$)", text, re.I | re.S)
+    cuts = [m.start() for m in (m_out, m_obj) if m]
+    body = text[:min(cuts)] if cuts else text
+    if m_out:
+        outcome = m_out.group(1).strip(".,").lower()
+        if outcome not in OUTCOMES:
+            outcome = "other"
+    if m_obj:
+        rest = " ".join(m_obj.group(1).split())
+        if rest.lower().strip(". ") not in ("", "none", "n/a"):
             for part in rest.split(";"):
                 part = part.strip()
                 if not part:
                     continue
                 m = re.search(r'["“](.+?)["”]', part)
-                label = re.sub(r'["“].*?["”]', "", part).strip(" -:,").lower()
+                label = re.sub(r'["“].*?["”]', "", part).strip(" -:,.").lower()
                 if label:
                     objections.append({"label": label[:60], "quote": (m.group(1).strip()[:200] if m else None)})
-        elif stripped:
-            summary_lines.append(stripped)
-    return {"summary": " ".join(summary_lines), "outcome": outcome, "objections": objections[:5]}
+    summary = " ".join(line.strip() for line in body.splitlines() if line.strip())
+    return {"summary": summary, "outcome": outcome, "objections": objections[:5]}
 
 
-async def store_call_analysis(coll, doc_id, summary_text: str, focus: str, session_id: str | None) -> dict:
+async def store_call_analysis(coll, doc_id, summary_text: str, focus: str, session_id: str | None, *,
+                              transcript: str | None = None, duration_seconds=None) -> dict:
     """Keep one call's condensed analysis on its call_logs row (`batch_analysis`), so later chats can read
-    it back (get_call_analyses) without paying again. Returns the parsed analysis."""
+    it back (get_call_analyses) without paying again. Returns the parsed analysis, its outcome checked against
+    the transcript (classify_outcome)."""
     parsed = parse_summary(summary_text)
+    parsed["outcome"] = classify_outcome(parsed["outcome"], transcript, duration_seconds,
+                                         summary=parsed["summary"], objections=parsed["objections"])
     if doc_id is not None:
         try:
             await coll.update_one({"_id": doc_id}, {"$set": {"batch_analysis": {
@@ -598,7 +653,8 @@ async def analyze_calls(
             summary, tin, tout = await _summarize_one(openai_client, t["transcript"], focus, meta)
             tok_in_total += tin
             tok_out_total += tout
-            parsed = await store_call_analysis(coll, doc.get("_id"), summary, focus, session_id)
+            parsed = await store_call_analysis(coll, doc.get("_id"), summary, focus, session_id,
+                                               transcript=t["transcript"], duration_seconds=doc.get("duration_seconds"))
             return {**meta, "summary": summary, "outcome": parsed["outcome"],
                     "objections": [o["label"] for o in parsed["objections"]]}
 
@@ -808,7 +864,8 @@ async def analyze_member_calls(
             summary, tin, tout = await _summarize_one(openai_client, t["transcript"], focus, meta)
             tok_in_total += tin
             tok_out_total += tout
-            await store_call_analysis(coll, doc.get("_id"), summary, focus, session_id)
+            await store_call_analysis(coll, doc.get("_id"), summary, focus, session_id,
+                                      transcript=t["transcript"], duration_seconds=doc.get("duration_seconds"))
             return {**meta, "summary": summary}
 
     rows: list[dict] = []
