@@ -145,7 +145,10 @@ async def compute_custom_metric(db, user_id, metric_id, preset="last_7d", group_
     All metric resolution + formula evaluation is delegated to
     services.metric_orchestrator so the AI, alerts, and frontend agree.
     """
-    resolved = resolve_preset(preset or "last_7d")
+    from core.constants import check_preset
+    resolved, err = check_preset(preset, default="last_7d")
+    if err:
+        return {"error": err}
 
     # Look up the metric definition
     user_doc = await db["users"].find_one({"user_id": user_id}, {"custom_metrics": 1})

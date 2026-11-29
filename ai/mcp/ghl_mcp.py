@@ -105,7 +105,9 @@ _GET_GHL_OPPORTUNITY_STATS_DESCRIPTION = (
     "Supports 13 date presets (maximum, today, last_7d, last_30d, this_month, last_month, etc.).\n\n"
     "Args:\n"
     f"    preset: Date range preset. Valid values: {_PRESET_LIST}. Default: maximum (lifetime).\n"
-    "    group_ids: List of client group IDs to filter by. Omit for all groups."
+    "    group_ids: List of client group IDs to filter by. Omit for all groups.\n"
+    "    sort_by: Rank clients by won (default), won_revenue, conversion_rate, total_opportunities, open, lost "
+    "or abandoned, highest first. The top 20 are returned; shown and total say how many."
 )
 
 
@@ -113,84 +115,17 @@ _GET_GHL_OPPORTUNITY_STATS_DESCRIPTION = (
 async def get_ghl_opportunity_stats(
     preset: str = "maximum",
     group_ids: list[str] | None = None,
+    sort_by: str = "won",
 ) -> dict:
     """
     Get GHL opportunity stats (won, lost, open, abandoned counts + won revenue)
-    per client group for a given date preset.
+    per client group for a given date preset, ranked by `sort_by`.
 
-    Reads from the pre-cached ghl_opp_cache.<preset> field which is populated
-    from the GHL Opportunities Search API (not from embedded contact data).
+    The logic is ai/tools/ghl_tools.get_ghl_opportunity_stats (one copy).
     """
     user_id = _current_user_id()
     db = get_db(get_shared_mongo_client())
-
-    from core.constants import PRESET_ALIAS
-    resolved = PRESET_ALIAS.get(preset or "maximum", "maximum")
-
-    query = {"user_id": user_id, "ghl_location_id": {"$exists": True, "$ne": None}}
-    if group_ids:
-        query["id"] = {"$in": group_ids}
-
-    groups = await db["client_groups"].find(
-        query,
-        {
-            "id": 1, "name": 1, "ghl_location_id": 1,
-            f"ghl_opp_cache.{resolved}": 1,
-            "ghl_opp_cache.maximum": 1,
-            "gohighlevel_cache.metrics.opportunity_stats": 1,
-            "_id": 0,
-        },
-    ).to_list(None)
-
-    results = []
-    totals = {
-        "won": 0, "lost": 0, "open": 0, "abandoned": 0,
-        "total_opportunities": 0, "won_revenue": 0.0,
-    }
-
-    for g in groups:
-        opp_cache = g.get("ghl_opp_cache") or {}
-        # Prefer the requested preset, fall back to "maximum", then to legacy cache
-        stats = opp_cache.get(resolved) or opp_cache.get("maximum") or \
-                (g.get("gohighlevel_cache", {}).get("metrics", {}).get("opportunity_stats") or {})
-
-        won = stats.get("won", 0)
-        lost = stats.get("lost", 0)
-        opened = stats.get("open", 0)
-        abandoned = stats.get("abandoned", 0)
-        total_opps = stats.get("total_opportunities", won + lost + opened + abandoned)
-        won_rev = float(stats.get("won_revenue", 0) or 0)
-        conversion = (won / total_opps * 100) if total_opps > 0 else 0
-
-        results.append({
-            "group_id": g.get("id"),
-            "group_name": g.get("name"),
-            "won": won,
-            "lost": lost,
-            "open": opened,
-            "abandoned": abandoned,
-            "total_opportunities": total_opps,
-            "won_revenue": round(won_rev, 2),
-            "conversion_rate": round(conversion, 2),
-        })
-
-        totals["won"] += won
-        totals["lost"] += lost
-        totals["open"] += opened
-        totals["abandoned"] += abandoned
-        totals["total_opportunities"] += total_opps
-        totals["won_revenue"] += won_rev
-
-    overall_conv = (totals["won"] / totals["total_opportunities"] * 100) if totals["total_opportunities"] > 0 else 0
-    totals["conversion_rate"] = round(overall_conv, 2)
-    totals["won_revenue"] = round(totals["won_revenue"], 2)
-
-    return {
-        "overall": totals,
-        "groups": results[:MAX_RESULT_ITEMS],
-        "preset": resolved,
-        "total_groups": len(results),
-    }
+    return await ghl_tools.get_ghl_opportunity_stats(db, user_id, preset=preset, group_ids=group_ids, sort_by=sort_by)
 
 
 _GET_GHL_TAG_BREAKDOWN_DESCRIPTION = (

@@ -306,7 +306,7 @@ def unknown_preset_error(preset) -> str:
             "takes start_date and end_date (get_meta_insights_live, get_meta_insights_monthly).")
 
 
-def resolve_preset(preset, default: str = "maximum"):
+def check_preset(preset, default: str = "maximum"):
     """(canonical preset, None) for a known preset or alias, else (None, error text). An empty value is
     `default`. Unknown values used to fall through to a cache miss and read as zeros (O2)."""
     if preset is None or (isinstance(preset, str) and not preset.strip()):

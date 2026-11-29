@@ -30,14 +30,16 @@ _PRESET_LIST = (
 _GET_ACCOUNT_SUMMARY_DESCRIPTION = (
     "Get a high-level dashboard summary across all or selected client groups. "
     "Returns aggregated spend, leads, CPL, conversion rate, frequency, and GHL contact counts. "
-    "results is Meta's lead count and cpl is spend / results, the same CPL every other tool gives; "
-    "total_leads is the leads Birdy collected, which can differ by a few. "
+    "leads (= results) is Meta's lead count and cpl is spend / leads, computed by the tool: the same CPL every "
+    "other tool gives. Spend and CPL are totalled per currency (totals_by_currency), never across currencies. "
+    "window gives the exact dates. "
     "Use this for overview questions like 'how am I doing overall' or 'total spend this month'."
 )
 
 
 @mcp.tool(description=_GET_ACCOUNT_SUMMARY_DESCRIPTION, **READ, meta=card("summary"))
-async def get_account_summary(preset: str = "last_7d", group_ids: list[str] | None = None) -> dict:
+async def get_account_summary(preset: str = "last_7d", group_ids: list[str] | None = None,
+                              sort_by: str = "spend", min_spend: float | None = None) -> dict:
     """
     High-level dashboard summary across all or selected client groups.
     Reads pre-aggregated metrics from facebook_cache and gohighlevel_cache.
@@ -45,9 +47,14 @@ async def get_account_summary(preset: str = "last_7d", group_ids: list[str] | No
     Args:
         preset: Date range preset. Valid values: maximum, today, yesterday, this_week_mon_today,
             last_7d, last_14d, last_30d, this_month, last_month, this_quarter, last_quarter,
-            this_year, last_year. Default: last_7d.
+            this_year, last_year, or a calendar month as YYYY-MM (e.g. 2026-10). Default: last_7d
+            (the 7 complete days ending yesterday). An unknown preset is an error.
         group_ids: Filter to specific group IDs. Omit for all groups.
+        sort_by: spend (default), leads, ctr, cpm (highest first) or cpl (lowest first, among clients
+            with spend >= min_spend). Use cpl for "top performers".
+        min_spend: Leave out clients below this spend (default 20 when sort_by is cpl).
     """
     user_id = _current_user_id()
     db = get_db(get_shared_mongo_client())
-    return await summary_tools.get_account_summary(db, user_id, preset=preset, group_ids=group_ids)
+    return await summary_tools.get_account_summary(db, user_id, preset=preset, group_ids=group_ids,
+                                                   sort_by=sort_by, min_spend=min_spend)

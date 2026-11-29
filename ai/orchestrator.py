@@ -6,6 +6,7 @@ from typing import Optional
 from ai.config import MAX_TOOL_ITERATIONS, DEFAULT_TEMPERATURE
 from ai.providers.base import BaseLLMProvider
 from ai.tools.registry import ToolRegistry
+from ai.tools import result_shaping
 from ai.prompts.birdy import get_system_prompt
 from ai.prompts.media_buying import get_media_buying_module
 from ai.prompts import agent_training as agent_training_prompt
@@ -877,6 +878,8 @@ async def run_chat(
         )
 
     tools_used = []
+    # (tool name + arguments) -> calls this reply; the third identical call is refused (O3)
+    call_counts: dict = {}
     # Every distinct group id the model passes to a tool this turn. This is
     # what scope auto-detection reads: the model already resolves "Aura" to a
     # group id via get_client_groups before querying, so the ids it filters by
@@ -1219,11 +1222,18 @@ async def run_chat(
 
                 logger.info(f"Tool call: {tc.name} | Args: {args}")
                 groups_touched.update(_group_ids_in_args(args))
+                call_key = result_shaping.call_key(tc.name, args)
+                call_counts[call_key] = call_counts.get(call_key, 0) + 1
+                repeated = (not bad_args and tc.name not in delegation.TOOL_NAMES
+                            and call_counts[call_key] > result_shaping.MAX_IDENTICAL_CALLS)
 
                 if frame is not None and frame.turn.must_answer():
                     result = json.dumps({"error": (
                         "No time is left in this reply to run more tools. Answer with what you have "
                         "and say what you could not check.")})
+                elif repeated:
+                    logger.info(f"Refusing repeat call {call_counts[call_key]} of {tc.name} with the same arguments")
+                    result = result_shaping.repeat_refusal(tc.name, call_counts[call_key] - 1)
                 elif frame is not None and (tc.name not in offered
                                             or (team_propose_only.restricted(frame)
                                                 and tc.name in team_defs.WRITE_TOOLS)):
