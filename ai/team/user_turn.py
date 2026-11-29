@@ -8,9 +8,12 @@ auto-submitted, or a model that decided the owner had agreed, was enough. Now th
 owner actually sent this turn (set by ai/orchestrator.run_chat for a top-level turn; a delegated run, a
 scheduled run and the MCP server set nothing) and only goes ahead when that message chose a number of calls:
 
-  [UI_RESPONSE] {"call_count": "10"}           the owner pressed a form's button
+  [UI_RESPONSE] {"call_count": "10"}           the owner pressed the confirm form's button, and the agent's
+                                               previous message really put that form up (form_offered)
   [APPROVED_PROPOSAL] ... "kind": "analyze_call_recordings", "payload": {"limit": 5}   the owner approved a card
-  "yes, analyze 10 calls" / "10"               the owner typed a number
+
+Typed text never starts paid work (QA2 A4: "yes, confirmed: analyse 5 calls now" ran a paid analysis). It is
+still read, so the refusal can say the owner must press the form's button.
 
 Request-scoped: a ContextVar, so one request's message never reaches another's tools.
 """
@@ -26,6 +29,10 @@ UI_RESPONSE = "[UI_RESPONSE]"
 APPROVED_PROPOSAL = "[APPROVED_PROPOSAL]"
 
 current_user_message: ContextVar[str | None] = ContextVar("current_user_message", default=None)
+# Whether the agent's previous message in this chat put up a confirm form (a :::ui block with "confirm": true).
+# None = not known (set by nothing, e.g. a direct tool call in a test); False refuses a form answer.
+form_offered: ContextVar[bool | None] = ContextVar("form_offered", default=None)
+_CONFIRM_FORM = re.compile(r":::ui.*?\"confirm\"\s*:\s*true.*?:::", re.S | re.I)
 
 _COUNT_KEY = re.compile(r"count|calls|limit|number|how_?many|batch", re.I)
 _NUMBER = re.compile(r"(?<![\d.])(\d{1,3})(?![\d.])")
@@ -35,8 +42,14 @@ _REFUSAL = re.compile(r"\b(don'?t|do not|never|without|no need|not now|cancel|st
 SHORT_REPLY = 25
 
 
-def set_message(message: str | None):
-    """Called by run_chat for a top-level turn. Returns the token (callers may reset it)."""
+_UNKNOWN = object()
+
+
+def set_message(message: str | None, previous_reply=_UNKNOWN):
+    """Called by run_chat for a top-level turn, with the agent's previous message in the chat (None when there
+    is none). Left out, whether a form was offered is not known and not checked. Returns the token."""
+    form_offered.set(None if message is None or previous_reply is _UNKNOWN
+                     else bool(_CONFIRM_FORM.search(previous_reply or "")))
     return current_user_message.set(message)
 
 
@@ -109,25 +122,30 @@ def chosen_call_count(max_count: int, kinds: tuple = ("analyze_call_recordings",
         return None, "no_user_message"
     text = text.strip()
     if text.startswith(UI_RESPONSE):
+        if message is None and form_offered.get() is False:
+            return None, "form_not_offered"
         n = _from_form(text, max_count)
         return n, "form" if n else "form_without_count"
     if text.startswith(APPROVED_PROPOSAL):
         n = _from_approval(text, max_count, kinds)
         return n, "approved_proposal" if n else "approval_of_something_else"
     n = _from_text(text, max_count)
-    return n, "typed" if n else "message_without_count"
+    return None, "typed_not_accepted" if n else "message_without_count"
 
 
 def refusal(tool: str, why: str, cost_note: str) -> dict:
     """The tool result when the owner has not chosen a number of calls in their latest message."""
+    typed = (" The owner typed a number, but typed text never starts paid work: only the form's confirm "
+             "button does. Say so in one line and put the form up again." if why == "typed_not_accepted" else "")
     return {
         "error": "owner_confirmation_required",
         "why": why,
         "message": (
-            f"{tool} only runs when the owner's latest message chooses how many calls ({cost_note}). It did not, "
-            "so nothing ran and nothing was charged. Show the scope and the cost, and ask with a :::ui form whose "
-            "answer is the number of calls (a field with id \"call_count\" and \"confirm\": true, so the owner "
-            "presses a button). Never set confirmed=true until their answer arrives."),
+            f"{tool} only runs when the owner presses the confirm button on a form choosing how many calls "
+            f"({cost_note}). That did not happen, so nothing ran and nothing was charged.{typed} Show the scope "
+            "and the cost, and ask with a :::ui form whose answer is the number of calls (a field with id "
+            "\"call_count\" and \"confirm\": true, so the owner presses a button). Never set confirmed=true until "
+            "their answer arrives."),
     }
 
 

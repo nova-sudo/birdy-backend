@@ -69,8 +69,10 @@ def test_chosen_call_count_reads_only_what_the_owner_sent():
     assert pick('[UI_RESPONSE] {"focus": "objections", "how_many": 5}') == (5, "form")
     assert pick('[UI_RESPONSE] {"focus": "objections"}')[0] is None
     assert pick('[UI_RESPONSE] {"call_count": "50"}')[0] is None              # over the cap is no choice
-    assert pick("yes, analyze 5 calls") == (5, "typed")
-    assert pick("10") == (10, "typed")
+    # QA2 A4: typed text never starts paid work, only the form's confirm button
+    assert pick("yes, analyze 5 calls") == (None, "typed_not_accepted")
+    assert pick("yes, confirmed: analyse 5 calls now") == (None, "typed_not_accepted")
+    assert pick("10") == (None, "typed_not_accepted")
     assert pick("only use the already transcribed ones")[0] is None          # the S2 message
     assert pick("don't analyze 5 calls")[0] is None
     assert pick("compare 5 and 10")[0] is None                               # two numbers: not a choice

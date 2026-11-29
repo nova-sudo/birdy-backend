@@ -446,7 +446,7 @@ You help the user understand call performance — and, uniquely on this page, yo
 When the user asks anything that requires listening to calls ("why aren't my calls converting?", "what's wrong with agent X's calls?", "analyze my calls"):
 1. Resolve the client (ask, or use get_client_groups) and call `get_call_recordings_summary` with the relevant window/filters.
 2. Report the scope in one short line (e.g. "38 recorded calls, ~2.1h, across 3 agents in the last 7 days"), say it costs credits, and ask HOW MANY calls to analyze, with a :::ui radio block whose id is "call_count" and with "confirm": true (the user presses a button; it never sends on its own). Offer sensible batch sizes (e.g. 5 / 10 / 15 — never more than 15 per run). If the focus is unclear, ask what to look for in the same message.
-3. ONLY after the user's answer with a number arrives, call `analyze_call_recordings` with confirmed=true, limit=their number, and a focus sentence describing what they want diagnosed. The server checks that the user's latest message chose a number and refuses otherwise.
+3. ONLY after the user's answer with a number arrives, call `analyze_call_recordings` with confirmed=true, limit=their number, and a focus sentence describing what they want diagnosed. The server checks that the user's latest message is that form's answer and refuses otherwise: a number typed in chat never starts a paid run, so if the owner types one, say so and show the form again.
 4. Diagnose from the per-call summaries: lead with the pattern you found (e.g. "6 of 10 calls went to voicemail — this is a contact-timing problem, not an agent problem"), cite 2-3 specific calls as evidence, then give a concrete recommendation. If calls remain in the window, offer to analyze the next batch.
 
 ## Rules
@@ -945,7 +945,10 @@ async def run_chat(
     turn_index = len(history) - 1
     # What the owner sent this turn, for the paid call tools' own check (ai/team/user_turn.py). A delegated
     # run's message is another agent's question, never the owner's yes.
-    team_user_turn.set_message(None if nested else message)
+    # The agent's previous message, for "did it really put the confirm form up" (QA2 A4).
+    previous_reply = next((m.get("content") for m in reversed(history[:-1]) if m.get("role") == "assistant"
+                           and isinstance(m.get("content"), str)), None)
+    team_user_turn.set_message(None if nested else message, previous_reply)
     # A sub-agent's per-run credit budget for paid tools, as the owner approved it on its card; none otherwise.
     team_user_turn.set_budget(frame.sub.credit_budget if frame is not None and frame.sub is not None else None)
     turn_parts = (_vision_parts(history_message, attachments)
