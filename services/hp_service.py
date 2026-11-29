@@ -380,15 +380,18 @@ async def apply_answered_rule(groups: list, mongo_client) -> list:
         if rebuilt is None:
             continue
         rows, presets = rebuilt
-        if "hp_daily_calls" in g:
-            g["hp_daily_calls"] = rows
+        # Only `answered` is re-counted, capped at the stored calls: the call counts stay the ones every page
+        # already shows (the stored log can hold a few calls logged after the cache was written).
+        by_day = {r["date"]: r.get("answered") or 0 for r in rows}
+        if isinstance(g.get("hp_daily_calls"), list):
+            g["hp_daily_calls"] = [{**r, "answered": min(r.get("calls") or 0, by_day.get(r.get("date"), 0))}
+                                   if isinstance(r, dict) else r for r in g["hp_daily_calls"]]
         cache = g.get("hotprospector_call_cache")
         if isinstance(cache, dict):
             for p in list(cache):
-                if p in presets:
-                    # leads_with_calls / total_leads keep their stored values: they don't depend on the rule.
-                    cache[p] = {**cache[p], **{k: v for k, v in presets[p].items()
-                                               if k not in ("leads_with_calls", "total_leads")}}
+                if p in presets and isinstance(cache[p], dict):
+                    cache[p] = {**cache[p], "answered_calls": min(cache[p].get("total_calls") or 0,
+                                                                  presets[p].get("answered_calls") or 0)}
         g["answered_rule_rebuilt"] = True
     return groups
 

@@ -106,6 +106,11 @@ DEFAULT_CLIENT_HEALTH = "Healthy"
 # read as a group id.
 
 
+def _client_counts(groups: list) -> dict:
+    from services.call_centre import CLIENT_COUNTS_NOTE, client_counts
+    return {**client_counts(groups), "note": CLIENT_COUNTS_NOTE}
+
+
 def _fresh_call_stats(call_cache: dict, stats: dict, daily_calls, preset: str) -> dict:
     """The preset's call stats, rebuilt from the per-day rows when the cache was not computed today (its
     rolling windows are then the wrong days). leads_with_calls is a distinct count the day rows cannot sum, so
@@ -595,6 +600,8 @@ async def get_client_groups(
                         1 for g in result
                         if g.get("hotprospector", {}).get("metrics", {}).get("total_leads", 0) > 0
                     ),
+                    # One set of client counts for every surface (QA3 W5).
+                    "client_counts": _client_counts(client_groups),
                 },
                 "message": f"Successfully fetched {len(result)} client groups from cache",
             }

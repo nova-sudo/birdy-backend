@@ -232,3 +232,49 @@ async def test_last_week_is_monday_to_sunday_not_last_7d(mock_db, live):
     # On a Monday last week is last_7d (and the fresh bucket is right); any other day it is read for Mon-Sun.
     assert out["groups"][0]["spend"] == (99.0 if date.today().weekday() == 0 else 49.0)
     assert summary_tools.last_week_window(date(2026, 11, 29)) == ("2026-11-16", "2026-11-22")
+
+
+# ── W3 / W4 / W5 / W6: one client set for calls, reps reconciled, counts, speed for every client ──
+
+async def _call_clients(mock_db):
+    day = "2026-11-24"
+    def g(gid, calls, status="Active", provider="hotprospector"):
+        return {"id": gid, "user_id": U, "name": gid, "client_status": status, "call_log_provider": provider,
+                "hp_daily_calls_rule": "duration>=30s",
+                "hp_daily_calls": [{"date": day, "calls": calls, "answered": 1, "inbound": 0, "outbound": calls}]}
+    await mock_db["client_groups"].insert_many([
+        g("a", 100), g("b", 0), g("lizzie", 9, provider="none"), g("paused", 1, status="Inactive")])
+    return day
+
+
+async def test_call_totals_count_active_clients_with_a_call_centre_and_list_the_rest(mock_db):
+    from ai.tools import hp_tools
+    day = await _call_clients(mock_db)
+    out = await hp_tools.get_call_center_stats(mock_db, U, start_date=day, end_date=day)
+    assert out["totals"]["total_calls"] == 100
+    assert out["totals"]["clients_counted"] == 2 and out["totals"]["clients_with_calls"] == 1
+    assert out["not_counted"] == [
+        {"client": "lizzie", "client_group_id": "lizzie", "calls": 9, "reason": "no call centre linked"},
+        {"client": "paused", "client_group_id": "paused", "calls": 1, "reason": "paused"}]
+    assert out["client_counts"] == {"clients": 4, "active": 3, "active_with_call_centre": 2,
+                                    "active_no_call_centre": 1, "paused": 1}
+
+
+async def test_rep_calls_reconcile_with_the_agency_total(mock_db):
+    from ai.tools import coach_tools
+    day = date.fromisoformat(await _call_clients(mock_db))
+    r = await coach_tools.rep_reconcile(mock_db, U, day, day, rep_calls=150, rep_hangups=30)
+    assert (r["agency_calls"], r["not_counted_calls"], r["gap"]) == (100, 10, 40)
+    assert "Reps logged 150 calls; the agency total is 100" in r["line"] and "The other 40" in r["line"]
+
+
+def test_speed_summary_covers_every_active_client_with_a_call_centre():
+    from ai.team.sales_coach import speed_summary
+    groups = [{"id": "a", "ghl_location_id": "l", "call_log_provider": "hotprospector"},
+              {"id": "n", "ghl_location_id": "l", "call_log_provider": "none"}]
+    rows = [{"client_group_id": "a", "name": "A", "speed_to_lead": {"leads": 10, "leads_called": 4,
+                                                                   "within_target": 2, "within_target_pct": 20.0}},
+            {"client_group_id": "n", "name": "N", "speed_to_lead": {"leads": None}}]
+    out, totals = speed_summary(rows, groups)
+    assert [r["client"] for r in out] == ["A"]
+    assert totals == {"clients": 1, "leads": 10, "called": 4, "within_target": 2, "within_target_pct": 20.0}

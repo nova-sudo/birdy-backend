@@ -29,8 +29,9 @@ ANSWERED_NOTE = (f"answered_calls are calls of at least {ANSWERED_MIN_SECONDS}s 
                  "get_rep_stats gives HotProspector's own answered count, as the Members tab shows it.")
 
 
-CLIENT_SET_NOTE = ("Clients counted: active clients with a call centre (Bird's Eye and the Dashboard count the same "
-                   "set); a client set to 'no call centre' or inactive is left out unless named in group_ids. "
+CLIENT_SET_NOTE = ("Clients counted: active clients with a call centre linked (Bird's Eye and the Dashboard count "
+                   "the same set); a client set to 'no call centre' or paused is left out unless named in group_ids, "
+                   "and `not_counted` lists those that still logged calls in the window. "
                    "Counts are summed from the per-day call rows, the same rows Bird's Eye and the Dashboard draw; "
                    "quote totals from `totals`, never add the rows up yourself.")
 
@@ -98,7 +99,29 @@ async def _stats_for_window(db, user_id, since: str | None, until: str | None, g
     totals["total_talk_min"] = round(sum(r["total_talk_min"] for r in results), 1)
     totals["connect_rate"] = (round(totals["answered_calls"] / totals["total_calls"] * 100, 1)
                               if totals["total_calls"] else 0.0)
+    totals["clients_counted"] = len(results)
+    totals["clients_with_calls"] = sum(1 for r in results if r["total_calls"])
     return results, totals
+
+
+async def not_counted(db, user_id, since: str | None, until: str | None, group_ids=None) -> list[dict]:
+    """Clients left out of the call totals that still logged calls in the window (QA3 W3): set to "no call
+    centre" or paused, with their calls, so nothing disappears silently. Empty when group_ids names clients."""
+    if group_ids:
+        return []
+    from services.call_centre import has_call_centre, is_active
+    lo, hi = since or "", until or "9999-12-31"
+    out = []
+    async for g in db["client_groups"].find({"user_id": user_id}, {"_id": 0, "id": 1, "name": 1, "client_status": 1,
+                                                                   "call_log_provider": 1, "hp_daily_calls": 1}):
+        if has_call_centre(g) and is_active(g):
+            continue
+        rows = g.get("hp_daily_calls")
+        calls = sum(r.get("calls") or 0 for r in rows if lo <= (r.get("date") or "") <= hi) if isinstance(rows, list) else 0
+        if calls:
+            out.append({"client": g.get("name"), "client_group_id": g.get("id"), "calls": calls,
+                        "reason": "no call centre linked" if not has_call_centre(g) else "paused"})
+    return sorted(out, key=lambda r: -r["calls"])
 
 
 async def _stats_for_dates(db, user_id, start_date, end_date, group_ids):
@@ -109,9 +132,16 @@ async def _stats_for_dates(db, user_id, start_date, end_date, group_ids):
     except DateArgError as e:
         return {"error": str(e)}
     results, totals = await _stats_for_window(db, user_id, start.isoformat(), end.isoformat(), group_ids)
-    return {"call_center": results[:MAX_RESULT_ITEMS], "total": len(results),
-            "shown": min(len(results), MAX_RESULT_ITEMS), "window": window_info(start, end), "totals": totals,
-            "note": f"{CLIENT_SET_NOTE} {ANSWERED_NOTE}"}
+    out = {"call_center": results[:MAX_RESULT_ITEMS], "total": len(results),
+           "shown": min(len(results), MAX_RESULT_ITEMS), "window": window_info(start, end), "totals": totals,
+           "note": f"{CLIENT_SET_NOTE} {ANSWERED_NOTE}"}
+    left_out = await not_counted(db, user_id, start.isoformat(), end.isoformat(), group_ids)
+    if left_out:
+        out["not_counted"] = left_out
+    if not group_ids:
+        from services.call_centre import client_counts_for
+        out["client_counts"] = await client_counts_for(db, user_id)
+    return out
 
 
 async def get_call_center_stats(db, user_id, preset="last_7d", group_ids=None, start_date=None, end_date=None, **_):
@@ -137,6 +167,12 @@ async def get_call_center_stats(db, user_id, preset="last_7d", group_ids=None, s
                     f"{CLIENT_SET_NOTE} {ANSWERED_NOTE}")}
     if since and until:
         out["window"] = window_info(date.fromisoformat(since), date.fromisoformat(until))
+    left_out = await not_counted(db, user_id, since, until, group_ids)
+    if left_out:
+        out["not_counted"] = left_out
+    if not group_ids:
+        from services.call_centre import client_counts_for
+        out["client_counts"] = await client_counts_for(db, user_id)
     return out
 
 
