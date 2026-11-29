@@ -223,3 +223,24 @@ async def test_stored_voicemail_tags_are_corrected_on_read(mock_db):
     assert {c["lead_name"]: c["outcome"] for c in out["calls"]} == {"Karla": "not_interested", "Sam": "voicemail"}
     vm = await cat.get_call_analyses(mock_db, U, group_id="a", outcome="voicemail")
     assert [c["lead_name"] for c in vm["calls"]] == ["Sam"] and vm["total"] == 1
+
+
+# ── C5: one sentence holds every recording count and what it counts ───────────
+
+async def test_recordings_summary_says_what_each_count_is(mock_db):
+    from ai.tools import call_analysis_tools as cat
+    await mock_db["client_groups"].insert_one({"user_id": U, "id": "a", "name": "Aura", "ghl_location_id": "la",
+                                               "call_log_provider": "hotprospector",
+                                               "hp_daily_calls": [{"date": _d(2), "calls": 30}]})
+    at = datetime.utcnow() - timedelta(days=2)
+    await mock_db["call_logs"].insert_many(
+        [{"user_id": U, "location_id": "la", "started_at": at, "duration_seconds": 60,
+          **({"recording_url": f"https://rec/{i}.mp3"} if i < 12 else {})} for i in range(14)]
+        + [{"user_id": U, "location_id": "la", "started_at": at, "duration_seconds": 5} for _ in range(3)])
+    one = await cat.get_call_recordings_summary(mock_db, U, "a", preset="last_7d")
+    assert (one["matching_calls"], one["with_recording"]) == (14, 12)
+    assert one["counts_line"] == ("14 calls of 20s or more are in the call log for this window; 12 of them have a "
+                                  "recording and 0 of those are already transcribed. The dashboard counts 30 calls "
+                                  "in all (every length).")
+    every = await cat.get_call_recordings_summary(mock_db, U, preset="last_7d")
+    assert "12 of them have a recording" in every["counts_line"]

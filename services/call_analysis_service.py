@@ -184,9 +184,17 @@ async def summarize_analyzable_calls(
 
     min_dur = DEFAULT_MIN_DURATION_SECONDS if min_duration_seconds is None else min_duration_seconds
     dialler = await _dialler_total(db, user_id, group_id, start_dt, end_dt) if not (direction or agent_name) else None
-    counts_note = (f"matching_calls are calls in the call log of at least {min_dur}s"
-                   f"{' (' + direction + ')' if direction else ''}{' by ' + agent_name if agent_name else ''}; "
-                   "with_recording are the recorded ones. Call them 'recorded calls', never 'calls'. "
+    scope_words = (f"{' ' + direction if direction else ''} calls of {min_dur}s or more"
+                   f"{' by ' + agent_name if agent_name else ''}")
+    # One sentence that holds every count and what each one counts (QA round 2, C5: "120 calls have recordings"
+    # and "the summary covers 141" were both quoted as the number of calls).
+    counts_line = (f"{total}{scope_words} are in the call log for this window; {with_recording} of them have a "
+                   f"recording and {already_transcribed} of those are already transcribed"
+                   + (f". The dashboard counts {dialler} calls in all (every length)" if dialler is not None else "")
+                   + ".")
+    counts_note = (f"Quote counts_line as it is. matching_calls ({total}) are calls in the call log of at least "
+                   f"{min_dur}s; with_recording ({with_recording}) is the subset with a recording, the only calls an "
+                   "analysis can cover. Call those 'recorded calls', never 'calls'. "
                    "For call totals use get_call_center_stats or get_call_trend (the dashboard's figures).")
     gap = None
     if dialler is not None and dialler > 0:
@@ -216,6 +224,7 @@ async def summarize_analyzable_calls(
         "by_direction": {d["_id"]: d["calls"] for d in by_direction},
         "max_calls_per_analysis": CALL_ANALYSIS_MAX_CALLS,
         "dashboard_total_calls": dialler,
+        "counts_line": counts_line,
         "counts_note": counts_note,
         **({"gap_note": gap} if gap else {}),
     }

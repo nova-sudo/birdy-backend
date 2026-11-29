@@ -46,8 +46,15 @@ async def _summary_all_clients(db, user_id, group_ids, **scope) -> dict:
         "shown_clients": min(len(rows), SUMMARY_CLIENTS_MAX),
         "totals": {k: round(sum(r.get(k) or 0 for r in rows), 1)
                    for k in ("matching_calls", "with_recording", "already_transcribed", "total_recorded_minutes")},
-        "counts_note": ("Recorded calls (call log rows of at least the minimum duration), not every call. For call "
-                        "totals use get_call_center_stats or get_call_trend. Analysis itself is one client at a time."),
+        "counts_line": (lambda t: f"{t['matching_calls']:g} calls of the minimum length or more are in the call log "
+                                  f"across {len(rows)} clients; {t['with_recording']:g} of them have a recording and "
+                                  f"{t['already_transcribed']:g} of those are transcribed.")(
+            {k: round(sum(r.get(k) or 0 for r in rows), 1)
+             for k in ("matching_calls", "with_recording", "already_transcribed")}),
+        "counts_note": ("Quote counts_line as it is: matching_calls are call log rows of at least the minimum "
+                        "duration and with_recording the subset with a recording ('recorded calls'), not every "
+                        "call. For call totals use get_call_center_stats or get_call_trend. Analysis itself is one "
+                        "client at a time."),
         **({"errors": errors[:5]} if errors else {}),
     }
 
