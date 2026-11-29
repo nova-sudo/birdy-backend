@@ -146,7 +146,7 @@ def _propose_schema(owner: str) -> dict:
         "description": ("Propose one change for the owner to approve later. Nothing changes now. On approval "
                         f"{defs.NAMES[owner]} makes it through its own checks."),
         "parameters": {"type": "object", "properties": {
-            "title": {"type": "string", "description": "Short title, e.g. 'Pause ad 'Spring promo' in Aura'."},
+            "title": {"type": "string", "description": "Short title, e.g. 'Pause ad <ad name> in <client>'."},
             "detail": {"type": "string", "description": "Why, with the figures behind it."},
             "kind": {"type": "string", "enum": kinds,
                      "description": "The tool that would make the change, or 'other'."},

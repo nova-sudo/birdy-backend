@@ -33,6 +33,7 @@ from services import capabilities_service
 from ai.team import definitions as team_defs
 from ai.team import user_turn as team_user_turn
 from ai.team import delegation
+from ai.team import grounding as team_grounding
 from ai.team import lesson_tools as team_lesson_tools
 from ai.team import pinning as team_pinning
 from ai.team import propose_only as team_propose_only
@@ -633,6 +634,16 @@ def names_client(message: str, name: str | None, gid: str | None = None) -> bool
                if len(w) >= 3 and w not in _GENERIC_NAME_WORDS)
 
 
+async def _first_question(db, user_id: str, session_id: str) -> bool:
+    """Whether the thread's only archived question so far is this turn's (form answers are never archived)."""
+    try:
+        n = await db["ai_conversation_log"].count_documents(
+            {"session_id": session_id, "user_id": user_id, "role": "user"})
+    except Exception:
+        return False
+    return n <= 1
+
+
 async def _conversation_scope(db, user_id: str, session_id: str) -> dict:
     """
     Derive a conversation's scope from its archived turns.
@@ -959,6 +970,8 @@ async def run_chat(
         )
 
     tools_used = []
+    tool_results: list = []      # every tool result this run, as text: what the grounding checks read
+    redo_at = None               # where the one grounding redo's draft sits in history (ai/team/grounding.py)
     grounded_buckets = [False]   # a tool result this turn carried real Act/Watch/Fine counts (bucket_line)
     # (tool name + arguments) -> calls this reply; the third identical call is refused (O3)
     call_counts: dict = {}
@@ -1023,7 +1036,10 @@ async def run_chat(
                 )
                 # Only when the owner named that client: a turn where the agent looked at one client on
                 # its own ("the biggest mover is Aura") keeps an all-clients thread all-clients (QA S15).
-                if group and names_client(message, group.get("name"), gid):
+                # And only on the thread's first question: a follow-up naming a client in an all-clients thread
+                # ("and Casey?") is a question about that client, not a move of the whole chat to it (QA A6).
+                if group and names_client(message, group.get("name"), gid) and await _first_question(
+                        db, user_id, session_id):
                     await conversation_log.tag_latest_user_turn(
                         db, session_id=session_id, user_id=user_id,
                         client_group_id=gid,
@@ -1079,6 +1095,9 @@ async def run_chat(
         """Save, archive, debit and answer — or, for a delegated run, only answer."""
         if frame is not None and not grounded_buckets[0]:
             reply = strip_ungrounded_buckets(reply)
+        if redo_at is not None:
+            # The rejected draft and the runtime check note never stay in the conversation.
+            del history[redo_at:redo_at + 2]
         if nested:
             return {"reply": reply, "tools_used": tools_used}
         history.append({"role": "assistant", "content": reply})
@@ -1247,6 +1266,24 @@ async def run_chat(
             if not response.tool_calls:
                 reply = response.content or "I wasn't able to generate a response."
                 reply = reply.strip() or "I wasn't able to generate a response."
+                if frame is not None and not frame.helper and not _is_setup_chat(frame, page):
+                    # What the owner wrote this turn grounds a figure too ("analyse 10 calls").
+                    grounds = [*tool_results, "" if nested else message]
+                    problems = team_grounding.check(
+                        reply, results=grounds, tools_used=tools_used, steps=frame.turn.steps,
+                        agent=frame.agent, has_targets_tool=team_grounding.TARGETS_TOOL in offered)
+                    if problems and redo_at is None and not is_final_iteration and not frame.turn.must_answer():
+                        # One more pass with the problems named (QA A2 A14). The draft and the notice are taken
+                        # out of the saved history again in _finish: the owner never sees them.
+                        logger.info(f"Grounding redo for {frame.agent}: {problems}")
+                        redo_at = len(history)
+                        history.append({"role": "assistant", "content": reply})
+                        history.append({"role": "user", "content": team_grounding.REDO_NOTICE + "\n- ".join(problems)})
+                        continue
+                    reply = team_grounding.fallback(reply, results=grounds, steps=frame.turn.steps,
+                                                    agent=frame.agent)
+                    reply = team_grounding.polish(reply, results=tool_results,
+                                                  agency_chat=not nested and not client_group_id)
                 reply = materialize_ui(reply, ui_blocks)
                 logger.info(f"Final reply length: {len(reply)} | preview: {reply[:120]!r}")
                 return await _finish(reply)
@@ -1434,6 +1471,7 @@ async def run_chat(
 
                 if _REAL_BUCKET_LINE.search(str(result)):
                     grounded_buckets[0] = True
+                tool_results.append(str(result))
                 history.append({
                     "role": "tool",
                     "tool_call_id": tc.id,

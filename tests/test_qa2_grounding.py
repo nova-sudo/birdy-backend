@@ -1,0 +1,89 @@
+"""QA round 2 (2026-11-29), AGENT group: the server-side checks on an agent's reply (ai/team/grounding.py)."""
+
+from ai.team import grounding as g
+
+
+# ── A1: the format's example line ────────────────────────────────────────────
+
+def test_the_old_example_checklist_line_and_placeholders_are_dropped():
+    reply = ("**Lizzie** is down.\n\n☐ Today · check Cloud Nine's ad account\n☐ Wed · check Lizzie's forms\n"
+             "☐ <day> · <one action on a client named in your answer>")
+    out = g.polish(reply, results=[], agency_chat=False)
+    assert "Cloud Nine" not in out and "<day>" not in out and "☐ Wed · check Lizzie's forms" in out
+
+
+# ── A9: no "ask the agency chat" inside the agency chat ──────────────────────
+
+def test_agency_chat_redirect_is_dropped_only_in_the_agency_chat():
+    reply = "Booked: 2. Spend is missing here. For ad spend details, please check the agency chat (All clients)."
+    assert "agency chat" not in g.polish(reply, results=[], agency_chat=True)
+    assert "agency chat" in g.polish(reply, results=[], agency_chat=False)
+
+
+# ── A6: an overview keeps its bucket line and bold answer ────────────────────
+
+def test_overview_gets_the_real_bucket_line_and_a_bold_first_line():
+    results = ['{"bucket_line": "Act \\u00b7 2 / Watch \\u00b7 3 / Fine \\u00b7 9", "groups": []}']
+    out = g.polish("Lizzie Jayne's is the one to fix. Leads fell.\n\n☐ Today · check Lizzie's forms",
+                   results=results, agency_chat=True)
+    lines = out.split("\n")
+    assert lines[0].startswith("**Lizzie Jayne's is the one to fix.**")
+    assert "Act · 2 / Watch · 3 / Fine · 9" in out
+    assert out.index("Act · 2") < out.index("☐ Today")
+    # a one-client bucket line adds nothing, and a reply that has the line is left alone
+    assert g.polish("Fine.", results=['{"bucket_line": "Act · 0 / Watch · 0 / Fine · 1"}'], agency_chat=True) == "Fine."
+    has = "**Aura** is worst.\nAct · 2 / Watch · 3 / Fine · 9"
+    assert g.polish(has, results=results, agency_chat=True) == has
+
+
+# ── A14: call counts need a tool result ──────────────────────────────────────
+
+def test_call_counts_must_be_in_a_tool_result():
+    results = ['{"totals": {"total_calls": 3702}, "top": {"client": "Filthy Gorgeous", "calls": 443}}']
+    assert g.ungrounded_call_counts("The agency made 3,702 calls; Filthy Gorgeous made 443 calls.", results) == []
+    assert g.ungrounded_call_counts("The agency made 3,947 calls, Lizzie Jayne's 456.", results) == ["3,947"]
+    # choices and form options are not counts
+    form = 'How many?\n:::ui\n[{"id":"call_count","options":[{"value":"5","label":"5 calls"}]}]\n:::\nI can analyse 10 calls.'
+    assert g.ungrounded_call_counts(form, results) == []
+    problems = g.check("We made 3,947 calls.", results=results, tools_used=[], steps=[], agent="sales_coach",
+                       has_targets_tool=False)
+    assert problems and "3,947" in problems[0]
+    out = g.fallback("**Calls fell.** We made 3,947 calls. Talk time held.", results=results, steps=[],
+                     agent="sales_coach")
+    assert "3,947" not in out and "Talk time held." in out and "couldn't check call counts" in out
+
+
+# ── A2: "on track" needs check_targets ───────────────────────────────────────
+
+def test_on_track_needs_a_check_targets_verdict():
+    kw = dict(tools_used=["get_account_summary"], steps=[], agent="birdy", has_targets_tool=True)
+    assert g.check("**Lizzie Jayne's** is on track this month.", results=[], **kw)
+    assert not g.check("Lizzie Jayne's is not on track.", results=[], **kw)
+    off = '{"tool": "check_targets", "overall": "off_track", "verdict_line": "Off track on 1 of 3: monthly wins."}'
+    problems = g.check("Lizzie is on track.", results=[off], **{**kw, "tools_used": ["check_targets"]})
+    assert problems and "monthly wins" in problems[0]
+    assert not g.check("On track for CPL, but behind on wins.", results=[off], **{**kw, "tools_used": ["check_targets"]})
+
+
+# ── A5: an asked agent's findings reach the answer ───────────────────────────
+
+def test_left_out_findings_are_added_in_the_agents_words():
+    steps = [{"agent": "sales_coach", "name": "Sales Coach", "kind": "main", "asked_by": "birdy", "status": "done",
+              "answer": "Calls fell 12% (420 to 370). Answer rate held at 61%.\nMore detail.", "summary": "calls"}]
+    out = g.fallback("**Leads held.** Spend steady.", results=[], steps=steps, agent="birdy")
+    assert out.endswith("**Sales Coach found:** Calls fell 12% (420 to 370). Answer rate held at 61%.")
+    named = "Leads held; Sales Coach saw calls fall 12%."
+    assert g.fallback(named, results=[], steps=steps, agent="birdy") == named
+
+
+# ── A6: an all-clients thread keeps its scope ────────────────────────────────
+
+async def test_only_the_first_question_can_scope_a_thread(mock_db):
+    from ai.conversation_log import log_message
+    from ai.orchestrator import _first_question
+    await log_message(mock_db, user_id="u1", session_id="s1", source="birdy", role="user", content="How are we doing?")
+    assert await _first_question(mock_db, "u1", "s1")
+    await log_message(mock_db, user_id="u1", session_id="s1", source="birdy", role="assistant", content="Fine.")
+    await log_message(mock_db, user_id="u1", session_id="s1", source="birdy", role="user", content="And Casey?")
+    # the follow-up naming Casey is a question about Casey, not a move of the all-clients thread to it
+    assert not await _first_question(mock_db, "u1", "s1")

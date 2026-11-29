@@ -438,7 +438,7 @@ RENDER_UI_SCHEMA = {
                         "didn't ask for a line chart. "
                         "donut: share of a total (max 12 slices). table: a compact ranked table.")},
                     "title": {"type": "string"},
-                    "subtitle": {"type": "string", "description": "Period and scope, e.g. 'Aura · last 30 days'."},
+                    "subtitle": {"type": "string", "description": "Period and scope, e.g. '<client> · last 30 days'."},
                     **_KPI_PROPS,
                     "sparkline": {"type": "array", "items": {"type": "number"},
                                   "description": "kpi only: the metric's recent values, oldest first."},

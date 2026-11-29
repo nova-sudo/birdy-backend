@@ -31,7 +31,11 @@ U = "owner@example.com"
 def test_the_mcp_server_and_the_agents_share_one_answer_format():
     from ai.mcp import voice
     assert ANSWER_FORMAT in voice.INSTRUCTIONS
-    assert '"Act · 3"' in ANSWER_FORMAT and "☐ Today ·" in ANSWER_FORMAT and '"stopped"' in ANSWER_FORMAT
+    assert '"Act · <n>"' in ANSWER_FORMAT and "☐ <day> ·" in ANSWER_FORMAT and '"stopped"' in ANSWER_FORMAT
+    # QA A1: no real-looking client or count in the format, the MCP text or the in-app addendum: gpt-4o copied
+    # "☐ Today · check Cloud Nine's ad account" into real checklists.
+    for text in (ANSWER_FORMAT, voice.INSTRUCTIONS, voice.STYLE_REMINDER, defs._ANSWER):
+        assert "Cloud Nine" not in text and "Aura" not in text and "Act · 3" not in text
 
 
 async def test_every_main_agent_gets_the_format_and_the_shared_rules(mock_db):

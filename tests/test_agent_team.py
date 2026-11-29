@@ -586,7 +586,8 @@ def test_chat_endpoint_returns_route(api, monkeypatch, registry):
     chat_router, app = api
     _use(monkeypatch, chat_router, _script(), registry)
     body = TestClient(app).post("/api/chat", json={"message": "how are calls?", "agent": "birdy"}).json()
-    assert body["reply"] == "Calls are fine."
+    # Sales Coach's findings, left out of Birdy's answer, are added in its own words (QA A5)
+    assert body["reply"] == "Calls are fine.\n\n**Sales Coach found:** 212 calls."
     assert_route_shape(body["route"])
     assert body["proposals"] == []
     assert TestClient(app).post("/api/chat", json={"message": "x", "agent": "nobody"}).status_code == 422
@@ -616,7 +617,7 @@ def test_stream_event_order(api, monkeypatch, registry):
     assert any(r["steps"][1]["tools"] for r in routes if len(r["steps"]) > 1)
     assert routes[-1]["status"] == "done"
     final = events[-1][1]
-    assert final["reply"] == "Calls are fine." and final["route"]["steps"][1]["summary"] == "212 calls checked"
+    assert final["reply"] == "Calls are fine.\n\n**Sales Coach found:** 212 calls." and final["route"]["steps"][1]["summary"] == "212 calls checked"
     assert set(final) >= {"reply", "tools_used", "session_id", "route", "proposals", "scope"}
     assert final["route"]["steps"] == routes[-1]["steps"]
 
