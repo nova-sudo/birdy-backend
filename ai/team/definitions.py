@@ -160,7 +160,7 @@ MCP_HOSTED = frozenset({"get_client", "get_client_notes", "add_client_note", "de
                         "set_client_target", "list_slack_reports", "create_slack_report",
                         "update_slack_report", "delete_slack_report", "send_test_slack_report",
                         "send_test_agent_report",
-                        "funnel", "get_fired_alerts", "explain_alert", "get_budget_pacing", "get_suggestions",
+                        "funnel", "get_fired_alerts", "explain_alert", "get_suggestions",
                         "refresh_client_data", "refresh_status"})
 # Agency-wide configuration with no client of its own: not offered in a one-client run. list_report_metrics
 # stays: a one-client ask that proposes a report reads the metric names first (it is the catalog, no figures).

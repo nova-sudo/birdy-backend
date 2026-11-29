@@ -226,7 +226,7 @@ async def test_m9_ask_carries_dates_and_booked_definition(mock_db, registry):
 async def test_m9_bad_dates_refused_and_window_inherited():
     frame = _frame()
     w, err = delegation.ask_window({"start_date": "2026-11-31"}, frame)
-    assert w is None and "real dates" in err
+    assert w is None and "real days" in err
     frame.window = {"start_date": "2026-11-01", "end_date": "2026-11-07"}
     assert delegation.ask_window({}, frame) == (frame.window, None)
     assert "Sun 2026-11-01" in delegation.window_text(frame.window)
