@@ -56,8 +56,8 @@ async def call_groups(db, user_id, group_ids=None, fields=None) -> list[dict]:
 
 def _cache_is_today(cache: dict) -> bool:
     """A preset bucket is only right on the day it was computed: last_7d computed on 23 Nov is 16-22 Nov."""
-    stamp = str((cache or {}).get("updated_at") or "")[:10]
-    return stamp == date.today().isoformat()
+    from core.constants import stamp_local_day
+    return stamp_local_day((cache or {}).get("updated_at")) == date.today().isoformat()
 
 
 async def _stats_for_window(db, user_id, since: str | None, until: str | None, group_ids, *, preset=None):
@@ -150,6 +150,9 @@ async def get_call_center_stats(db, user_id, preset="last_7d", group_ids=None, s
     Dashboard use, over one client set (call_groups), so the three agree (QA round 2, C3). The per-preset cache
     used to be read here: it is only right on the day it was computed, and a client set to "no call centre" kept a
     frozen one (Lizzie Jayne's: 456 "last 7 days" calls from 16-22 Nov, served on 29 Nov)."""
+    from services.call_centre import not_linked
+    if (nl := await not_linked(db, user_id, group_ids)) is not None:
+        return nl
     if start_date or end_date:
         return await _stats_for_dates(db, user_id, start_date or end_date, end_date, group_ids)
     if preset not in META_CACHE_PRESETS:
@@ -233,6 +236,9 @@ async def get_call_trend(db, user_id, days=7, periods=2, group_ids=None, start_d
     (sort="rise"), or busiest first (sort="busiest"). Before QA round 2 (C8) they were always busiest first, so
     "why did calls drop" named clients whose calls had risen.
     Kept small on purpose: a tool result is cut at a few thousand characters."""
+    from services.call_centre import not_linked
+    if (nl := await not_linked(db, user_id, group_ids)) is not None:
+        return nl
     sort = str(sort or "drop").strip().lower()
     if sort not in TREND_SORTS:
         return {"error": f"sort must be one of {', '.join(TREND_SORTS)}"}

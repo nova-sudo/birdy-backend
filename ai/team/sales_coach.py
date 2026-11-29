@@ -242,7 +242,10 @@ def _quantile(values: list[float], q: float) -> float:
 async def _speed(db, user_id: str, group: dict, target_minutes, start, end) -> dict:
     from services.call_centre import has_call_centre
     if not group.get("ghl_location_id") or not has_call_centre(group):
-        return {"leads": None, "note": f"{NO_DATA}: this client has no call centre linked"}
+        # Not "no data" (QA3 W12): the agent read that as no booking data, while the booked and won tags count.
+        return {"leads": None, "call_centre": "no call centre linked",
+                "note": "no call centre linked: no speed to lead; its booked and closed counts from GoHighLevel tags "
+                        "still stand"}
     m = await lead_speeds(db, user_id, group, start, end)
     leads, seconds = m["leads"], m["seconds"]
     out = {"leads": leads, "leads_called": len(seconds), "leads_not_called": leads - len(seconds),

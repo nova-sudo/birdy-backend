@@ -117,7 +117,8 @@ def _fresh_call_stats(call_cache: dict, stats: dict, daily_calls, preset: str) -
     a rebuilt bucket carries None for it."""
     from datetime import date as _d
     from core.constants import ghl_date_bounds
-    stamp = str((call_cache or {}).get("updated_at") or "")[:10]
+    from core.constants import stamp_local_day
+    stamp = stamp_local_day((call_cache or {}).get("updated_at"))
     if not stats or not stamp or stamp == _d.today().isoformat() or not isinstance(daily_calls, list):
         return stats
     since, until = ghl_date_bounds(preset)
@@ -160,7 +161,7 @@ async def get_client_groups_daily(current_user: str = Depends(get_current_user))
         groups = await db["client_groups"].find(
             {"user_id": current_user},
             {"_id": 0, "id": 1, "ghl_daily_leads": 1, "meta_daily_spend": 1, "hp_daily_calls": 1,
-             "hp_daily_calls_rule": 1, "ghl_location_id": 1, "user_id": 1},
+             "hp_daily_calls_rule": 1, "ghl_location_id": 1, "user_id": 1, "call_log_provider": 1},
         ).to_list(None)
         from services.hp_service import apply_answered_rule
         await apply_answered_rule(groups, mongo_client)   # QA3 W13
@@ -175,7 +176,10 @@ async def get_client_groups_daily(current_user: str = Depends(get_current_user))
         group["id"]: {
             "daily_leads": rows(group.get("ghl_daily_leads")),
             "daily_spend": rows(group.get("meta_daily_spend")),
-            "daily_calls": rows(group.get("hp_daily_calls")),
+            # A client set to "no call centre" serves no call rows (QA3 W12: Lizzie Jayne's row showed 9 calls
+            # from rows left by an earlier sync); call_centre says so for the row.
+            "daily_calls": rows(group.get("hp_daily_calls")) if has_call_centre(group) else None,
+            "call_centre": "linked" if has_call_centre(group) else "not_linked",
         }
         for group in groups
         if group.get("id")
@@ -511,6 +515,11 @@ async def get_client_groups(
                     "call_stats": hp_preset_stats,
                     "daily_calls": daily_calls,
                 }
+                # QA3 W12: an explicit state, so a row says "no call centre linked" rather than 0 leads.
+                group_data["call_centre"] = ({"linked": True, "state": "linked", "label": None}
+                                             if has_call_centre(group) else
+                                             {"linked": False, "state": "not_linked",
+                                              "label": "No call centre linked"})
 
                 # -- Meta: read preset sub-document --
                 facebook_cache = group.get("facebook_cache") or {}

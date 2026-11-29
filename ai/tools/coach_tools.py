@@ -256,7 +256,8 @@ async def get_rep_stats(db, user_id, preset="last_7d", start_date=None, end_date
     if group_ids:
         groups = await call_centre_groups(db, user_id, group_ids)
         if not groups:
-            return {"error": "None of those clients has a call centre linked."}
+            from services.call_centre import not_linked
+            return await not_linked(db, user_id, group_ids) or {"error": "None of those clients has a call centre linked."}
         rows = await _client_rep_rows(db, user_id, groups, start, end)
         booked = await _bookings(db, user_id, groups, start, end)
         for r in rows:
@@ -320,7 +321,8 @@ async def get_lead_reach(db, user_id, preset="last_7d", group_ids=None, **_):
         return {"error": f"Unknown preset {preset!r}. Use one of: {', '.join(META_CACHE_PRESETS)}."}
     groups = await call_centre_groups(db, user_id, group_ids)
     if not groups:
-        return {"error": "No active client has a call centre linked."}
+        from services.call_centre import not_linked
+        return await not_linked(db, user_id, group_ids) or {"error": "No active client has a call centre linked."}
     caches = {g["id"]: g.get("ghl_funnel_cache") or {} async for g in db["client_groups"].find(
         {"user_id": user_id, "id": {"$in": [g["id"] for g in groups]}}, {"id": 1, f"ghl_funnel_cache.{preset}": 1})}
     rows, not_ready = [], []
@@ -532,6 +534,10 @@ async def get_uncalled_leads(db, user_id, group_id=None, since=None, preset="las
     except DateArgError as e:
         return {"error": str(e)}
     groups = await call_centre_groups(db, user_id, [group_id] if group_id else None)
+    if not groups and group_id:
+        from services.call_centre import not_linked
+        if (nl := await not_linked(db, user_id, [group_id])) is not None:
+            return nl
     if not groups:
         return {"error": "That client has no call centre and CRM linked." if group_id else
                 "No active client has a call centre linked."}
