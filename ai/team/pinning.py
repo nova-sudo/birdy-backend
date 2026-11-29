@@ -10,8 +10,9 @@ account, so in a one-client agent run they are not executed as usual: `run_pinne
 client-scoped version instead, which resolves the client's own ad account server-side and refuses
 or filters everything else.
 
-  get_alerts           only alerts that target this client; other clients' names are removed, and an
-                       alert that also covers other clients loses its trigger history (it mixes them)
+  get_alerts           only alerts that cover this client (its own, and those on every client); other
+                       clients' names are removed, and an alert that also covers other clients loses
+                       its trigger history (it mixes them)
   find_ads             only this client's cached ads (its own campaigns on a shared account)
   list_ad_accounts     only this client's ad account, listing only this client
   list_adsets          only this client's ad account (any other is refused), only its ad sets
@@ -58,7 +59,10 @@ async def _account_shared(db, user_id: str, act: str, gid: str) -> bool:
 async def _alerts(db, user_id, gid, group, args, **_):
     from ai.tools.alert_tools import get_alerts
     status = args.get("status")
-    q = {"user_id": user_id, "target_group_ids": gid}
+    # An alert with no clients of its own covers every client, this one too: an ask about this client
+    # must see it (a report on "CPL over £4 for any campaign" names that alert's id).
+    q = {"user_id": user_id, "$or": [{"target_group_ids": gid}, {"target_group_ids": []},
+                                     {"target_group_ids": None}, {"target_group_ids": {"$exists": False}}]}
     if status:
         q["status"] = status
     docs = {d.get("id"): d for d in await db["alerts"].find(q, {"_id": 0}).to_list(None)}
@@ -71,7 +75,7 @@ async def _alerts(db, user_id, gid, group, args, **_):
         if doc is None:
             continue
         row = dict(a, target_group_names=[name] if name else [])
-        if [g for g in doc.get("target_group_ids") or [] if g != gid]:
+        if not doc.get("target_group_ids") or [g for g in doc.get("target_group_ids") or [] if g != gid]:
             # Its trigger history counts every client it covers.
             row.update(last_triggered_at=None, trigger_count=None,
                        note="This alert also covers other clients; its trigger history is not shown here.")

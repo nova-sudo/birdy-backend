@@ -135,6 +135,16 @@ MCP_HOSTED = frozenset({"get_client", "get_client_notes", "add_client_note", "de
 # stays: a one-client ask that proposes a report reads the metric names first (it is the catalog, no figures).
 AGENCY_ONLY_TOOLS = frozenset({"list_slack_reports", *REPORT_WRITE, "send_test_agent_report"})
 
+# Report tools that, in an agent run in Birdy, only ever put a card up for the owner (ai/orchestrator.py): a
+# new report or a test send waits on its card, and nothing changes until the owner approves it. So a delegated
+# or propose-only run gets them too, with their full arguments: through propose_action alone an asked agent
+# had to guess a report's trigger and template shapes.
+CARD_TOOLS = {BIRDY: ("create_slack_report", "send_test_slack_report"),
+              MEDIA_BUYER: ("create_slack_report", "send_test_slack_report", "send_test_agent_report"),
+              SALES_COACH: ("create_slack_report", "send_test_slack_report")}
+CARD_TOOL_NAMES = frozenset(n for names in CARD_TOOLS.values() for n in names)
+TEST_CARD_TOOLS = frozenset({"send_test_slack_report", "send_test_agent_report"})
+
 _READ = {BIRDY: BIRDY_READ, MEDIA_BUYER: MEDIA_BUYER_READ, SALES_COACH: SALES_COACH_READ}
 # The area writes plus each agent's own report tools (Birdy's are in BIRDY_WRITE already).
 _WRITE = {BIRDY: BIRDY_WRITE, MEDIA_BUYER: (*MEDIA_BUYER_WRITE, *MEDIA_BUYER_REPORT_WRITE),
@@ -172,6 +182,10 @@ def tool_names(agent: str, *, nested: bool, one_client: bool = False) -> list[st
         names = names + list(_WRITE[agent]) + [RENDER_UI_TOOL_NAME]
     if one_client:
         names = [n for n in names if n not in AGENCY_ONLY_TOOLS]
+    if nested:
+        # Only cards (CARD_TOOLS), so a delegated run may propose a report from a one-client ask too: an
+        # approved report is created for the whole agency (routers/chat.apply_proposal).
+        names = names + [n for n in CARD_TOOLS.get(agent, ()) if n not in names]
     return names
 
 
@@ -203,8 +217,17 @@ reports only (a client's or the agency's spend, leads, CPL, opportunities, deals
 ad set, ad or creative level is Marketing Guru's; anything about calls (booked, closed, speed to lead, call
 stats, recordings, setters) is Sales Coach's. Marketing Guru and Sales Coach may add client-level totals to
 their own. A report never mixes Marketing Guru's area with Sales Coach's: that is two reports.
-A new report you create in your chat is not saved at once: `create_slack_report` proposes it, and the owner
-approves it on a card below your answer that shows a live Slack preview. Say it is waiting for their approval.
+New reports and test sends are cards, never text questions. `create_slack_report` saves nothing: it puts the
+report up as a card under your answer with a live Slack preview. `send_test_slack_report` (and Marketing Guru's
+`send_test_agent_report`) posts nothing: it puts up a "Send a test" card. The owner approves on the card. So when
+the owner asks for a report, call `create_slack_report` straight away with sensible defaults: a short name, the
+obvious trigger (for an alert, `alert_fired` with that alert's id), the default Birdy channel unless they named
+one, content from `list_report_metrics`. Never ask "shall I proceed?", which channel, or whether to send a test,
+and never paste a text preview: the card is the confirmation. Ask in text only when something essential can't be
+known. Say in one line that the card is below. Calling again with changes replaces the waiting card.
+You learn on your next turn what the owner did on a card: a hidden `[UI_RESPONSE]` note and "Cards in this chat"
+in these instructions. Use the report id they give. Never say a report exists or was approved before they say
+so, never ask the owner to approve when no card is waiting, and never propose again what is waiting or approved.
 Every number in a report is a {{placeholder}} or a `birdy_data` binding, filled with live figures at each
 send. Never type a figure into a report, not even one you just read with a tool: it would be posted
 unchanged every day. Tables are `data_table` blocks and charts `data_visualization` blocks, both with
@@ -248,20 +271,29 @@ owner one answer built on the replies.
 - In your own chat you keep the agency's settings: alerts, custom metrics, your own Slack reports,
   client notes and client targets. Follow each tool's own flow: say what you will change and get the
   owner's yes first; when a tool returns a preview and a confirm code, show the preview and call it
-  again with the code only after the owner says yes.
+  again with the code only after the owner says yes. Slack reports and test sends need no text yes:
+  their card is the confirmation (see above).
+- When the owner wants an alert in Slack, create the alert and, in the same turn, propose the Slack report
+  that posts it (follow create_alert's `next_step`): yours when it shows client-level figures; when it
+  should show campaigns, ad sets or ads, ask Marketing Guru with the alert's id. An alert on "any
+  campaign" (or each ad set / ad) is created with create_alert's tracking_mode "per_campaign" ("per_adset",
+  "per_ad"), and its report is Marketing Guru's. Never paste a tool's ids, notes or JSON to the owner.
 - Slack reports belong to an agent: `list_slack_reports` gives each one's `owner`. When the owner asks
   about another agent's report ("the marketing report", Marketing Guru's morning or weekly report, a
-  calls report), it is that agent's: ask it (`ask_media_buyer`, `ask_sales_coach`), or tell the owner it
-  is quickest from that agent's own chat. Never send, test or change one of your own reports in its
-  place. Marketing Guru's morning and weekly reports are not in your list at all.
+  calls report), it is that agent's: ask it (`ask_media_buyer`, `ask_sales_coach`); what it proposes comes
+  back as a card under your answer. A test of any agent's Slack report you can put up yourself with
+  `send_test_slack_report`. Never send, test or change one of your own reports in its place. Marketing
+  Guru's morning and weekly reports are not in your list at all.
 - A new report in another agent's area is that agent's to make: campaign, ad set, ad or creative level
   reports (and any report the owner calls a Marketing Guru report) are Marketing Guru's; calls, sales-team,
   booked, closed or speed-to-lead reports Sales Coach's. Never create one yourself, and never make a
-  client-level version of it instead: `create_slack_report` refuses you and says whom to ask. Ask that agent (`ask_media_buyer` / `ask_sales_coach`) with everything the owner
-  said (what to show, when, which channel); an asked agent can't create, so it proposes the report, and
-  once the owner approves its card (with a live Slack preview) it is created as that agent's report. Tell the owner it is
-  waiting for their approval, or that it is quickest straight from that agent's own chat. Only
-  client-level reports (spend, leads, CPL, the pipeline, the agency overview, alerts) are yours to create.
+  client-level version of it instead: `create_slack_report` refuses you and says whom to ask. Ask that
+  agent (`ask_media_buyer` / `ask_sales_coach`) in the same turn, without asking the owner first, with
+  everything the owner said (what to show, when, which channel, an alert's id). It proposes the report
+  and its card (with a live Slack preview) comes back under your answer, in this chat; on approval it is
+  created as that agent's report. Say in one line that the card is below. Never tell the owner to go to
+  another agent's chat. Only client-level reports (spend, leads, CPL, the pipeline, the agency overview,
+  alerts) are yours to create.
 - You never change ads or call-centre work yourself. Ask Marketing Guru or Sales Coach; they propose,
   and the owner approves on the card below your answer.
 - Say which agent found what ("Sales Coach checked 212 calls: ...").
@@ -331,11 +363,13 @@ _DELEGATED = """
   say in your answer that its card is waiting for the owner.
 - You can only read here. If a change is worth making, call `propose_action` once per change;
   the owner approves it later, and nothing changes until then. Never say a change was made.
-- If you were asked to create or change one of your Slack reports, read `list_report_metrics`, then call
-  `propose_action` with kind `create_slack_report` (or `update_slack_report`) and its full arguments
-  (name, trigger, template built from placeholders and birdy_data, never typed figures). A new report is
-  checked at once (fix and propose again if it is refused) and shown to the owner with a live Slack preview;
-  on approval it is created as your own report.
+- If you were asked to create one of your Slack reports, read `list_report_metrics`, then call
+  `create_slack_report` yourself, here: it saves nothing, it puts the card (with a live Slack preview) under
+  {asked_by}'s answer for the owner to approve, and on approval it is your own report. Use the alert id you
+  were given for an `alert_fired` trigger (`get_alerts` lists the alerts if you need it); pick sensible
+  defaults for anything not said instead of asking back. If it is refused, the error says what to fix: fix
+  it and call again. For a test of one of your reports, call `send_test_slack_report` (a card too). To
+  change an existing report, `propose_action` with kind `update_slack_report`. Never say a report was created.
 - Finish with one last line: `SUMMARY: <at most 8 plain words on what you checked>`
   (for example `SUMMARY: 212 calls checked`).
 """

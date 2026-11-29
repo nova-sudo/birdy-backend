@@ -221,7 +221,7 @@ async def test_every_agent_fixes_its_own_report_errors_and_birdy_routes_reports(
     assert "creative level" in birdy and "Never" in birdy and "create one yourself" in birdy
     asked = await defs.build_instructions(defs.MEDIA_BUYER, mock_db, USER, client_group_id=None, client_name=None,
                                           asked_by="Birdy")
-    assert "kind `create_slack_report`" in asked
+    assert "`create_slack_report` yourself" in asked
     # An asked agent's proposal can name its own create tool, so the approved report is that agent's.
     assert "create_slack_report" in defs.write_tools(defs.MEDIA_BUYER)
     assert "create_slack_report" in defs.write_tools(defs.SALES_COACH)

@@ -81,7 +81,7 @@ def test_pending_list_covers_chats_and_runs(api, monkeypatch, registry, mock_db)
     # reopened conversation: the dismissal shows
     client.post(f"/api/chat/proposals/{chat_pid}/dismiss")
     msgs = client.get(f"/api/chat/conversations/{first['session_id']}").json()["messages"]
-    assert msgs[-1]["proposals"][0]["status"] == "dismissed" and msgs[-1]["proposals"][0]["can_undo"] is False
+    assert _last_reply(msgs)["proposals"][0]["status"] == "dismissed" and _last_reply(msgs)["proposals"][0]["can_undo"] is False
 
 
 def test_approving_a_run_proposal_runs_its_owner(api, monkeypatch, registry, mock_db):
@@ -125,7 +125,7 @@ def test_a_card_proposal_is_applied_through_the_card_and_undone(api, monkeypatch
     assert listed[0]["id"] == prop["id"] and listed[0]["can_undo"] is True
     assert listed[0]["applied"] == {"type": "card_lines", "card_id": CARD, "line_ids": ["l1"]}
     msgs = client.get(f"/api/chat/conversations/{first['session_id']}").json()["messages"]
-    assert msgs[-1]["proposals"][0]["status"] == "approved" and msgs[-1]["proposals"][0]["can_undo"] is True
+    assert _last_reply(msgs)["proposals"][0]["status"] == "approved" and _last_reply(msgs)["proposals"][0]["can_undo"] is True
 
     undone = []
 
@@ -137,7 +137,7 @@ def test_a_card_proposal_is_applied_through_the_card_and_undone(api, monkeypatch
     r = client.post(f"/api/chat/proposals/{prop['id']}/undo")
     assert r.status_code == 200 and r.json()["status"] == "undone" and undone == [(CARD, "l1", "chat")]
     msgs = client.get(f"/api/chat/conversations/{first['session_id']}").json()["messages"]
-    assert msgs[-1]["proposals"][0]["status"] == "undone" and msgs[-1]["proposals"][0]["can_undo"] is False
+    assert _last_reply(msgs)["proposals"][0]["status"] == "undone" and _last_reply(msgs)["proposals"][0]["can_undo"] is False
     r = client.post(f"/api/chat/proposals/{prop['id']}/undo")
     assert r.status_code == 409 and r.json()["code"] == "cannot_undo"
 
@@ -184,4 +184,9 @@ def test_sub_agent_proposal_status_follows_the_record(api, monkeypatch, registry
     _sync(sub_core.approve_sub_agent(mock_db, U, sub_id))
     assert client.get("/api/chat/proposals").json()["proposals"] == []
     msgs = client.get(f"/api/chat/conversations/{first['session_id']}").json()["messages"]
-    assert msgs[-1]["proposals"][0]["status"] == "approved"
+    assert _last_reply(msgs)["proposals"][0]["status"] == "approved"
+
+
+def _last_reply(msgs):
+    """The newest agent reply (a hidden [UI_RESPONSE] note about the card may come after it)."""
+    return next(m for m in reversed(msgs) if m["role"] == "assistant")

@@ -190,7 +190,7 @@ def test_each_agent_has_its_report_tools_in_its_own_chat_only():
         own = set(defs.tool_names(agent, nested=False))
         assert {*defs.REPORT_READ, *defs.REPORT_WRITE} <= own, agent
         asked = set(defs.tool_names(agent, nested=True))
-        assert "list_slack_reports" in asked and not asked & defs.WRITE_TOOLS, agent
+        assert "list_slack_reports" in asked and not asked & (defs.WRITE_TOOLS - defs.CARD_TOOL_NAMES), agent
         assert not set(defs.tool_names(agent, nested=False, one_client=True)) & defs.AGENCY_ONLY_TOOLS
     assert "send_test_agent_report" in defs.tool_names(defs.MEDIA_BUYER, nested=False)
     assert "send_test_agent_report" not in defs.tool_names(defs.BIRDY, nested=False)

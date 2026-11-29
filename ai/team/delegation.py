@@ -76,7 +76,10 @@ _RECALL_SCHEMA = {
 
 AGENCY = "agency"
 SUB_AGENTS_LOCK = "sub_agents"   # in a run's locked set while sub-agents are locked (ai/team/setup.py)
-ANSWER_MAX_CHARS = 4000      # how much of a child's answer goes back into the parent's context
+ANSWER_MAX_CHARS = 4000
+CARDS_HERE_NOTE = ("{who}'s proposals are cards under your answer, in this chat: the owner approves them here. "
+                   "Say in one line that the card is below. Never send the owner to another agent's chat for them, "
+                   "and don't paste their content or ids.")      # how much of a child's answer goes back into the parent's context
 QUESTION_MAX_CHARS = 1500
 
 
@@ -136,7 +139,12 @@ def _propose_schema(owner: str) -> dict:
             "detail": {"type": "string", "description": "Why, with the figures behind it."},
             "kind": {"type": "string", "enum": kinds,
                      "description": "The tool that would make the change, or 'other'."},
-            "payload": {"type": "object", "description": "The arguments that tool would need, as far as you know them."},
+            "payload": {"type": "object", "description": (
+                "The arguments that tool would need, as far as you know them. For create_slack_report: "
+                "{name, trigger, template, channel_id?, channel_name?}; trigger is {\"type\": \"schedule\", "
+                "\"frequency\": \"daily\"|\"weekly\", \"day\"?, \"time\": \"HH:MM\"} or {\"type\": \"event\", "
+                "\"event\": \"alert_fired\", \"alert_id\": the alert's id from get_alerts}. Prefer create_slack_report "
+                "itself when you have it: it proposes the same card.")},
         }, "required": ["title", "detail", "kind"]},
     }}
 
@@ -434,8 +442,11 @@ async def _run_nested(frame: rt.Frame, ctx: dict, *, key: str, display: str, que
     answer, summary = rt.split_summary(out.get("reply") or "")
     step.update(status="done", answer=answer, summary=summary or rt.summarize(answer) or "Answered")
     turn.changed()
+    notes = [scope_note] if scope_note else []
+    if new_props:
+        notes.append(CARDS_HERE_NOTE.format(who=display))
     return _result(True, agent=display, answer=rt.clip(answer, ANSWER_MAX_CHARS), proposals=new_props,
-                   **({"note": scope_note} if scope_note else {}))
+                   **({"note": " ".join(notes)} if notes else {}))
 
 
 def _skipped(turn: rt.Turn, key: str, display: str, question: str, asked_by: str, summary: str) -> None:
@@ -519,19 +530,87 @@ async def _propose_sub_agent(args: dict, frame: rt.Frame, ctx: dict) -> str:
     return json.dumps({"ok": True, "id": sub["id"], "note": res["note"]})
 
 
-async def propose_slack_report(frame: rt.Frame, db, user_id: str, owner: str, fields: dict) -> str:
+async def _pending_in_chat(db, user_id: str, session_id: str | None, kind: str) -> list[dict]:
+    """This chat's cards of one kind still waiting for the owner, oldest first."""
+    if not session_id:
+        return []
+    rows = await db["ai_conversation_log"].find(
+        {"user_id": user_id, "session_id": session_id,
+         "proposals": {"$elemMatch": {"kind": kind, "status": "pending"}}},
+        {"proposals": 1, "created_at": 1}).sort("created_at", 1).to_list(length=50)
+    return [p for r in rows for p in r.get("proposals") or [] if p.get("kind") == kind and p.get("status") == "pending"]
+
+
+async def propose_slack_report(frame: rt.Frame, db, user_id: str, owner: str, fields: dict,
+                               session_id: str | None = None) -> str:
     """A new Slack report as a `kind: "slack_report"` proposal with every create check passed
     (services/report_proposals.py), for the owner to approve with its preview. Used by an agent's own
-    create_slack_report in its chat (ai/orchestrator.py) and by a delegated propose_action."""
+    create_slack_report in its chat (ai/orchestrator.py), by a delegated one, and by a delegated
+    propose_action. The same report proposed again in one chat never makes a second card: unchanged, it
+    is refused ("already waiting on the card above"); changed, it replaces the waiting card (that one is
+    withdrawn: dismissed, with `superseded_by`)."""
+    from ai.team import proposals as team_proposals
     from services import report_proposals, slack_report_ops
     try:
         proposal = await report_proposals.build(db, user_id, owner, fields, proposed_by=frame.agent,
                                                 client_group_id=frame.client_group_id)
     except slack_report_ops.ReportError as e:
         return _result(False, error=report_proposals.error_text(e))
+    turn = frame.turn
+    for i, p in enumerate(turn.proposals):
+        if p.get("kind") == report_proposals.KIND and report_proposals.same_name(p, proposal):
+            proposal["id"] = p["id"]          # the card in this answer, changed in place
+            turn.proposals[i] = proposal
+            turn.changed()
+            return _result(True, proposed=True, id=proposal["id"], note=report_proposals.REPLACED_NOTE)
+    note = report_proposals.PROPOSED_NOTE
+    for old in await _pending_in_chat(db, user_id, session_id, report_proposals.KIND):
+        if not report_proposals.same_name(old, proposal):
+            continue
+        if report_proposals.same_report(old, proposal):
+            return _result(True, proposed=False, already_waiting=True, id=old["id"],
+                           note=report_proposals.UNCHANGED_NOTE)
+        if await team_proposals.claim(db, user_id, old["id"], team_proposals.PENDING, team_proposals.DISMISSED):
+            await team_proposals.set_fields(db, user_id, old["id"], {"superseded_by": proposal["id"]})
+            note = report_proposals.REPLACED_NOTE
+    turn.proposals.append(proposal)
+    turn.changed()
+    return _result(True, proposed=True, id=proposal["id"], note=note)
+
+
+async def propose_slack_test(frame: rt.Frame, db, user_id: str, caller: str, tool: str, args: dict,
+                             session_id: str | None = None) -> str:
+    """A test send as a `kind: "slack_report_test"` card (services/report_proposals.py): an agent's
+    send_test_slack_report or send_test_agent_report in the app. Nothing is posted until the owner presses
+    it. One waiting test per report per chat."""
+    from services import report_proposals, slack_report_ops
+    try:
+        if tool == "send_test_agent_report":
+            if caller != defs.MEDIA_BUYER:
+                return _result(False, error=("These are Marketing Guru's reports, so only Marketing Guru sends "
+                                             "them. Ask it."))
+            proposal = await report_proposals.build_agent_test(db, user_id, str(args.get("kind") or "morning"),
+                                                               proposed_by=frame.agent,
+                                                               client_group_id=frame.client_group_id)
+        else:
+            proposal = await report_proposals.build_test(db, user_id, caller, args.get("report_id"),
+                                                         proposed_by=frame.agent,
+                                                         client_group_id=frame.client_group_id)
+    except slack_report_ops.ReportError as e:
+        msg = report_proposals.error_text(e)
+        if e.status_code == 404:
+            msg += (" Use the id from list_slack_reports, or the report id in the note about an approved card; "
+                    "never guess one.")
+        return _result(False, error=msg)
+    key = lambda p: json.dumps({k: (p.get("payload") or {}).get(k) for k in ("report_id", "agent_id", "kind")},  # noqa: E731
+                               default=str)
+    waiting = [p for p in frame.turn.proposals if p.get("kind") == report_proposals.TEST_KIND] + \
+        await _pending_in_chat(db, user_id, session_id, report_proposals.TEST_KIND)
+    if any(key(p) == key(proposal) for p in waiting):
+        return _result(True, proposed=False, already_waiting=True, note=report_proposals.TEST_WAITING_NOTE)
     frame.turn.proposals.append(proposal)
     frame.turn.changed()
-    return _result(True, proposed=True, id=proposal["id"], note=report_proposals.PROPOSED_NOTE)
+    return _result(True, proposed=True, id=proposal["id"], note=report_proposals.TEST_PROPOSED_NOTE)
 
 
 async def _propose(args: dict, frame: rt.Frame, ctx: dict) -> str:
@@ -548,7 +627,8 @@ async def _propose(args: dict, frame: rt.Frame, ctx: dict) -> str:
     if kind == "create_slack_report":
         # The same proposal the agent's own create makes: checked now, approved with its preview, and
         # created without an agent run.
-        return await propose_slack_report(frame, ctx["db"], ctx["user_id"], owner, payload)
+        return await propose_slack_report(frame, ctx["db"], ctx["user_id"], owner, payload,
+                                          session_id=ctx.get("session_id"))
     if kind in REPORT_KINDS:
         # Refused now, as create/update_slack_report would refuse it on approval (services/report_owner.py),
         # so the owner is never asked to approve a report outside the proposing agent's area.

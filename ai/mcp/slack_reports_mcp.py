@@ -205,6 +205,7 @@ async def create_slack_report(name: str, trigger: dict, channel_id: str | None =
         raise ToolError(_detail(e))
 
     async def preview():
+        # MERGE (feat/report-campaign-data): pass trigger=report["trigger"] once preview_payload takes it.
         shown = await preview_payload(db, user_id, report["template"])
         return {"name": report["name"], "owner": owner, "owner_name": _NAMES[owner],
                 "schedule": ops.schedule_label(report["trigger"]),
@@ -286,6 +287,7 @@ async def send_test_slack_report(report_id: str, confirm_code: str | None = None
 
     Two steps. Called without confirm_code it posts nothing and returns a preview (the report's name, the Slack channel and the message text with today's figures; a one-line Birdy take, if the report has one, is written only when it's sent) and a one-time confirm_code. Show the preview to the user and only call again with confirm_code after they say yes.
     The second call must repeat the same report_id. If Slack isn't connected, the report has no channel to send to or has nothing to send, you get an error and no code.
+    In an agent's chat in Birdy there is no code: the call puts up a "Send a test" card under your answer and the test posts when the owner presses it.
 
     Args:
         report_id: The report's id (from list_slack_reports).
