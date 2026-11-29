@@ -14,6 +14,15 @@ pytestmark = pytest.mark.asyncio
 NOW = datetime.utcnow()
 
 
+
+async def _create_confirmed(**kw):
+    """create_alert is two steps (preview, then the same arguments plus confirm_code)."""
+    first = await alert_mcp.create_alert.fn(**kw)
+    if "confirm_code" not in first:
+        return first
+    assert first["needs_confirmation"] is True
+    return await alert_mcp.create_alert.fn(**kw, confirm_code=first["confirm_code"])
+
 async def _alert(db, user, aid="a1", name="High spend", **kw):
     doc = {"id": aid, "user_id": user, "name": name, "status": "active",
            "condition": {"metric": "spend", "operator": "gt", "value": 100.0, "period": "day"},
@@ -189,7 +198,7 @@ async def test_explain_alert_writes_nothing(mock_db, set_current_user, fake_eval
 
 async def test_create_alert_with_email_channel(mock_db, set_current_user):
     set_current_user("alice@example.com")
-    r = await alert_mcp.create_alert.fn(name="E", metric="spend", operator="gt", value=1,
+    r = await _create_confirmed(name="E", metric="spend", operator="gt", value=1,
                                         notification_channels=["in_app", "email", "email"])
     doc = await mock_db["alerts"].find_one({"id": r["alert_id"]})
     assert doc["notification_channels"] == ["in_app", "email"]
@@ -198,7 +207,7 @@ async def test_create_alert_with_email_channel(mock_db, set_current_user):
 
 async def test_create_alert_default_channels_unchanged(mock_db, set_current_user):
     set_current_user("alice@example.com")
-    r = await alert_mcp.create_alert.fn(name="E", metric="spend", operator="gt", value=1)
+    r = await _create_confirmed(name="E", metric="spend", operator="gt", value=1)
     doc = await mock_db["alerts"].find_one({"id": r["alert_id"]})
     assert doc["notification_channels"] == ["in_app"]
     assert "warning" not in r
@@ -207,14 +216,14 @@ async def test_create_alert_default_channels_unchanged(mock_db, set_current_user
 async def test_create_alert_invalid_channel(mock_db, set_current_user):
     set_current_user("alice@example.com")
     with pytest.raises(ToolError, match="in_app, slack, email"):
-        await alert_mcp.create_alert.fn(name="E", metric="spend", operator="gt", value=1,
+        await _create_confirmed(name="E", metric="spend", operator="gt", value=1,
                                         notification_channels=["sms"])
     assert await mock_db["alerts"].count_documents({}) == 0
 
 
 async def test_create_alert_slack_not_connected_warns(mock_db, set_current_user):
     set_current_user("alice@example.com")
-    r = await alert_mcp.create_alert.fn(name="E", metric="spend", operator="gt", value=1,
+    r = await _create_confirmed(name="E", metric="spend", operator="gt", value=1,
                                         notification_channels=["slack"])
     assert r["success"] is True
     assert "Slack isn't connected" in r["warning"]
@@ -225,7 +234,7 @@ async def test_create_alert_old_webhook_alone_is_not_slack(mock_db, set_current_
     u = "alice@example.com"
     set_current_user(u)
     await mock_db["users"].insert_one({"user_id": u, "integrations": {"slack": {"webhook_url": "https://x"}}})
-    r = await alert_mcp.create_alert.fn(name="E", metric="spend", operator="gt", value=1,
+    r = await _create_confirmed(name="E", metric="spend", operator="gt", value=1,
                                         notification_channels=["slack"])
     assert r["warning"] == alert_mcp.SLACK_WARNING
 

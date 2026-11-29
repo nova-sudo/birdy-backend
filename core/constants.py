@@ -97,9 +97,11 @@ def previous_preset(preset: str):
 # ---------------------------------------------------------------------------
 # dashkit query windows (POST /api/dashboards/query)
 # ---------------------------------------------------------------------------
-# Inclusive date ranges for a dashkit window, matching dashkit's reference
-# calendar (adapters/mock-calendar.ts): last_Nd is the N days ending today,
-# this_* runs from the period's first day to today, last_* is the whole
+# Inclusive date ranges for a dashkit window. last_Nd is the N complete days
+# ending YESTERDAY (the one "last N days" definition, the same as Meta's own
+# date_preset and GHL_PRESET_DATE_RANGE below), so a "last 7 days" chart has
+# 7 points and never a partial today. this_* runs from the period's first day
+# to today (today is partial there by definition), last_* is the whole
 # preceding period. `maximum` has no start of its own (the query engine reads
 # it from the data) and no previous period.
 
@@ -146,8 +148,10 @@ def _parse_day(value) -> _date:
 def bucket_spans_window(preset: str) -> bool:
     """
     Whether the cached bucket of canonical `preset` covers the same days as
-    window_range: calendar windows, today and yesterday. Not maximum (no start)
-    and not last_Nd (Meta's buckets end yesterday, GHL's span N+1 days).
+    window_range: calendar windows, today and yesterday. Not maximum (no start).
+    Not last_Nd either: those now end yesterday everywhere, but GHL buckets
+    written before that change still span N+1 days until their next refresh,
+    so the daily rows stay the source for them.
     """
     return preset in _CALENDAR_PRESETS or preset in ("today", "yesterday")
 
@@ -175,7 +179,7 @@ def window_range(window: dict, today: _date = None):
         day = today - timedelta(days=1)
         return day, day
     if preset in _ROLLING_DAYS:
-        return today - timedelta(days=_ROLLING_DAYS[preset] - 1), today
+        return today - timedelta(days=_ROLLING_DAYS[preset]), today - timedelta(days=1)
     kind, period = _CALENDAR_PRESETS[preset]
     start = _period_start(today, period)
     if kind == "this":
@@ -212,14 +216,18 @@ def previous_window(window: dict, today: _date = None):
     return start - timedelta(days=length), start - timedelta(days=1)
 
 
+# (days back to start, days back to end), inclusive. The rolling last_Nd windows
+# are the N complete days ending yesterday: Meta's date_preset=last_7d is that
+# window, and it was (7, 0) here (8 days including a partial today), so one
+# "last 7 days" meant two windows (M19). preset_window() states the dates.
 GHL_PRESET_DATE_RANGE = {
     "maximum":             None,
     "today":               (0, 0),
     "yesterday":           (1, 1),
     "this_week_mon_today": "this_week_mon",
-    "last_7d":             (7, 0),
-    "last_14d":            (14, 0),
-    "last_30d":            (30, 0),
+    "last_7d":             (7, 1),
+    "last_14d":            (14, 1),
+    "last_30d":            (30, 1),
     "this_month":          "this_month",
     "last_month":          "last_month",
     "this_quarter":        "this_quarter",
@@ -276,6 +284,50 @@ def ghl_date_bounds(preset_key: str):
     if spec == "last_year":
         return today.replace(year=today.year - 1, month=1, day=1).isoformat(), today.replace(year=today.year - 1, month=12, day=31).isoformat()
     return None, None
+
+
+def preset_window(preset_key: str) -> dict:
+    """The dates a preset covers, for a tool result to state: {preset, start, end, includes_today}.
+    start is None for maximum. includes_today says the last day is today and still filling."""
+    start, end = ghl_date_bounds(preset_key)
+    today = _date.today().isoformat()
+    end = end or today
+    return {"preset": preset_key, "start": start, "end": end, "includes_today": end == today}
+
+
+def valid_presets() -> list:
+    """The preset names a tool accepts (canonical names and their aliases)."""
+    return list(PRESET_ALIAS)
+
+
+def unknown_preset_error(preset) -> str:
+    return (f"Unknown preset {preset!r}. Valid presets: {', '.join(PRESET_ALIAS)}. "
+            "For a calendar month pass it as YYYY-MM (where the tool accepts that), or use a tool that "
+            "takes start_date and end_date (get_meta_insights_live, get_meta_insights_monthly).")
+
+
+def check_preset(preset, default: str = "maximum"):
+    """(canonical preset, None) for a known preset or alias, else (None, error text). An empty value is
+    `default`. Unknown values used to fall through to a cache miss and read as zeros (O2)."""
+    if preset is None or (isinstance(preset, str) and not preset.strip()):
+        return PRESET_ALIAS.get(default, default), None
+    canonical = PRESET_ALIAS.get(str(preset).strip())
+    if canonical is None:
+        return None, unknown_preset_error(preset)
+    return canonical, None
+
+
+def month_window(value):
+    """(first day, last day) ISO strings for a 'YYYY-MM' month, else None."""
+    import re
+    from calendar import monthrange
+    m = re.fullmatch(r"(\d{4})-(\d{2})", str(value or "").strip())
+    if not m:
+        return None
+    year, month = int(m.group(1)), int(m.group(2))
+    if not 1 <= month <= 12:
+        return None
+    return f"{year:04d}-{month:02d}-01", f"{year:04d}-{month:02d}-{monthrange(year, month)[1]:02d}"
 
 
 def ghl_date_bounds_mmddyyyy(preset_key: str):

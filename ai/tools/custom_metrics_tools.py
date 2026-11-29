@@ -145,7 +145,10 @@ async def compute_custom_metric(db, user_id, metric_id, preset="last_7d", group_
     All metric resolution + formula evaluation is delegated to
     services.metric_orchestrator so the AI, alerts, and frontend agree.
     """
-    resolved = resolve_preset(preset or "last_7d")
+    from core.constants import check_preset
+    resolved, err = check_preset(preset, default="last_7d")
+    if err:
+        return {"error": err}
 
     # Look up the metric definition
     user_doc = await db["users"].find_one({"user_id": user_id}, {"custom_metrics": 1})
@@ -216,24 +219,26 @@ async def compute_custom_metric(db, user_id, metric_id, preset="last_7d", group_
     }
 
 
-async def create_custom_metric(
+async def prepare_custom_metric(
     db, user_id,
-    name,
+    name=None,
     formula_text=None,
     formula_parts=None,
     description=None,
     format_type="integer",
     dashboards=None,
     aggregation="total",
+    **_,
 ):
     """
-    Create a new user-defined custom metric.
+    Check and normalise a new custom metric without saving it: {"error"} or {"fields", "preview"}.
 
     Either `formula_text` (friendly string) OR `formula_parts` (structured) must be provided.
     Dashboards must be in: clients, campaigns, adsets, ads, leads, marketing_leads.
     """
-    if not name or not name.strip():
+    if not name or not str(name).strip():
         return {"error": "Name is required"}
+    name = str(name)
 
     # Build formula_parts if we got text
     if not formula_parts:
@@ -277,10 +282,7 @@ async def create_custom_metric(
     if aggregation not in {"total", "average"}:
         aggregation = "total"
 
-    metric_id = f"custom_{user_id}_{int(datetime.utcnow().timestamp() * 1000)}"
-
-    metric_doc = {
-        "id": metric_id,
+    fields = {
         "name": name.strip(),
         "description": (description or "").strip(),
         "formula_parts": formula_parts,
@@ -288,10 +290,28 @@ async def create_custom_metric(
         "dashboards": dashboards,
         "format_type": format_type,
         "aggregation": aggregation,
-        "created_at": datetime.utcnow().isoformat(),
-        "updated_at": datetime.utcnow().isoformat(),
     }
+    preview = {"name": fields["name"], "formula": formula_display, "format": format_type,
+               "aggregation": aggregation, "shows_on": dashboards}
+    return {"fields": fields, "preview": preview}
 
+
+def describe_metric(preview: dict) -> str:
+    return "\n".join([f"Formula: {preview['formula']}",
+                      f"Format: {preview['format']} · aggregation: {preview['aggregation']}",
+                      f"Shows on: {', '.join(preview['shows_on'])}"])
+
+
+def new_metric_id() -> str:
+    """An opaque id (O20): metric ids used to carry the owner's email (custom_<email>_<ms>). Formulas
+    reference custom metrics by the custom_ prefix, which stays. Existing ids keep working."""
+    from core.utils import opaque_id
+    return opaque_id("custom")
+
+
+async def insert_custom_metric(db, user_id, fields: dict) -> dict:
+    now = datetime.utcnow().isoformat()
+    metric_doc = {"id": new_metric_id(), **fields, "created_at": now, "updated_at": now}
     await db["users"].update_one(
         {"user_id": user_id},
         {"$push": {"custom_metrics": metric_doc}},
@@ -301,6 +321,28 @@ async def create_custom_metric(
     await emit(db, user_id, "metric_created", {"metric_name": metric_doc["name"]})
 
     return {"success": True, "metric": metric_doc}
+
+
+_CREATE_FIELDS = ("name", "formula_text", "formula_parts", "description", "format_type", "dashboards", "aggregation")
+
+
+async def create_custom_metric(db, user_id, confirm_code=None, **args):
+    """Two steps (O5): without confirm_code nothing is saved and a preview plus a one-time code comes back;
+    the same arguments plus that code save it. In an agent chat in the app the call is a proposal instead
+    (ai/orchestrator.py), approved on its card."""
+    from ai.mcp.confirm import two_step
+    args = {k: v for k, v in args.items() if k in _CREATE_FIELDS}
+    prepared = await prepare_custom_metric(db, user_id, **args)
+    if "error" in prepared:
+        return prepared
+
+    async def preview():
+        return prepared["preview"]
+
+    async def execute():
+        return await insert_custom_metric(db, user_id, prepared["fields"])
+
+    return await two_step(db, user_id, "create_custom_metric", args, confirm_code, preview, execute)
 
 
 async def update_custom_metric(
@@ -471,11 +513,15 @@ def register_custom_metrics_tools():
             "Dashboards control where the metric appears: 'clients' (Client Groups page), "
             "'campaigns' / 'adsets' / 'ads' (Marketing Hub tabs), 'leads' / 'marketing_leads' (Leads Hub). "
             "format_type: integer | currency | percentage | decimal. "
-            "Use this when the user asks to 'create', 'make', or 'add' a metric."
+            "Use this when the user asks to 'create', 'make', or 'add' a metric. "
+            "Two steps: called without confirm_code it saves nothing and returns a preview and a confirm_code; "
+            "call again with the same arguments plus confirm_code only after the user says yes. In an agent "
+            "chat in Birdy the call proposes the metric on an approval card."
         ),
         parameters={
             "type": "object",
             "properties": {
+                "confirm_code": {"type": "string", "description": "The code from the preview, once the user agreed."},
                 "name": {"type": "string", "description": "Display name for the metric"},
                 "formula_text": {
                     "type": "string",

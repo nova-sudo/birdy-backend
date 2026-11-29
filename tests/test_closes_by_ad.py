@@ -36,12 +36,13 @@ async def test_closes_by_ad_ranks_ads_by_closes_with_cost_per_close(mock_db, mon
         return [_lead("a1", "open"), _lead("a2", "won", 300), _lead("a2", "won", 200),
                 _lead("a2", "lost"), _lead("a1", "won", 100), _lead("a3", "")]
 
-    async def fake_cache(db, user_id, level, group_ids, start, end):
+    async def fake_cache(db, user_id, level, start, end, group_ids):
         assert level == "ads"
-        return [{"id": "a2", "spend": 100.0}, {"id": "a1", "spend": "50"}]
+        return ({"ads": [{"id": "a2", "spend": 100.0}, {"id": "a1", "spend": "50"}]},
+                {"start": start, "end": end, "source": "meta_live"}, [])
 
     monkeypatch.setattr(at, "fetch_ad_leads", fake_leads)
-    monkeypatch.setattr(at, "_get_cached_data", fake_cache)
+    monkeypatch.setattr(at, "window_rows", fake_cache)
 
     out = await at.get_closes_by_ad(mock_db, U, mongo_client=object(), group_ids=[G], end_date="2026-10-27")
     assert seen == {"user_id": U, "group_ids": [G], "start": "2026-09-28", "end": "2026-10-27"}
@@ -59,10 +60,10 @@ async def test_closes_by_ad_campaign_level_and_bad_input(mock_db, monkeypatch):
         return [_lead("a1", "won", 10), _lead("a2", "won", 20)]
 
     async def no_cache(*a, **k):
-        return []
+        return {"campaigns": []}, {"source": "meta_live"}, []
 
     monkeypatch.setattr(at, "fetch_ad_leads", fake_leads)
-    monkeypatch.setattr(at, "_get_cached_data", no_cache)
+    monkeypatch.setattr(at, "window_rows", no_cache)
     out = await at.get_closes_by_ad(mock_db, U, level="campaign", start_date="2026-10-01", end_date="2026-10-07")
     assert out["rows"] == [{"id": "c1", "name": "Camp A", "closes": 2, "revenue": 30.0, "leads": 2,
                             "open": 0, "lost": 0, "close_rate_pct": 100.0}]

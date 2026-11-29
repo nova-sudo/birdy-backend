@@ -37,6 +37,13 @@ async def compare_periods(db, user_id, preset_a, preset_b, group_ids=None):
     Compare two date presets side-by-side with absolute and percentage change.
     preset_a is the baseline, preset_b is the comparison period.
     """
+    # An unknown preset used to read as zeros (O2); an alias (this_week) must be its cache key.
+    from core.constants import check_preset
+    preset_a, err_a = check_preset(preset_a, default="last_7d")
+    preset_b, err_b = check_preset(preset_b, default="last_7d")
+    if err_a or err_b:
+        return {"error": err_a or err_b}
+
     query = {"user_id": user_id}
     if group_ids:
         query["id"] = {"$in": group_ids}

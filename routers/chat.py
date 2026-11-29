@@ -37,7 +37,7 @@ from ai.orchestrator import run_chat
 from ai.team import definitions as team_defs
 from ai.team import proposals as team_proposals
 from ai.team import route as team_route
-from services import report_proposals, slack_report_ops
+from services import report_proposals, settings_proposals, slack_report_ops
 from ai.team import setup as team_setup
 from ai.team.sales_coach import register_sales_coach_tools
 from ai.team.setup_chat import PAGE as TEAM_SETUP_PAGE, register_setup_chat_tools
@@ -430,6 +430,18 @@ async def apply_proposal(proposal_id: str, current_user: str = Depends(get_curre
             await team_proposals.set_fields(db, current_user, proposal_id, {
                 "applied": {"type": report_proposals.KIND, "report_id": made["report"]["id"]}})
             return {**made, "proposal_id": proposal_id}
+
+        if proposal.get("kind") in settings_proposals.KINDS:
+            # A new alert or custom metric (O5): created now, with no agent run, after its checks run again.
+            try:
+                made = await settings_proposals.apply(db, current_user, proposal, mongo_client)
+            except settings_proposals.ProposalRefused as e:
+                await put_back()
+                raise HTTPException(status_code=409, detail={"code": "setting_refused", "message": str(e)})
+            await team_proposals.set_fields(db, current_user, proposal_id, {"applied": made["applied"]})
+            # `reply` is the receipt the proposal card shows; there is no chat turn to open.
+            return {"ok": True, "proposal_id": proposal_id, "reply": made["reply"], "session_id": None,
+                    "applied": made["applied"]}
 
         owner = proposal.get("agent")
         if owner not in team_defs.AGENT_KEYS:

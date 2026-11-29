@@ -99,41 +99,45 @@ _PROJECTION = {
 # Helpers: read from facebook_cache on client_groups (where the data lives)
 # ---------------------------------------------------------------------------
 
+_LIVE_LEVEL = {"campaigns": "campaign", "adsets": "adset", "ads": "ad"}
+# Each child level's parent: an ad set's campaign, an ad's ad set (M8 reconciliation).
+_PARENT = {"adsets": ("campaigns", "campaign_id"), "ads": ("adsets", "adset_id")}
+
+
+def _range_of(start_date, end_date):
+    """(start, end) ISO strings, end defaulting to today; ValueError on a malformed date."""
+    from datetime import date as _date
+    s = _date.fromisoformat(start_date).isoformat() if start_date else None
+    e = _date.fromisoformat(end_date).isoformat() if end_date else _date.today().isoformat()
+    if s and s > e:
+        raise ValueError(f"start_date {s} is after end_date {e}")
+    return s, e
+
+
 def _pick_preset(start_date, end_date):
-    """Map a date range to the best matching facebook_cache preset key."""
-    from datetime import date as _date, timedelta
+    """
+    The cached preset whose real dates are exactly [start_date, end_date], or None.
+
+    This used to map a range to the nearest preset by its LENGTH, so 1-7 Oct and
+    1-7 Nov both came back as last_7d's numbers (M1). A cached bucket is used now
+    only when its own dates (core.constants.ghl_date_bounds, the same windows the
+    refresh fetched) equal the request; anything else is fetched live.
+    No dates at all is all time ("maximum").
+    """
+    from core.constants import META_CACHE_PRESETS, ghl_date_bounds
 
     if not start_date and not end_date:
         return "maximum"
-
-    today = _date.today()
     try:
-        s = _date.fromisoformat(start_date) if start_date else None
-        e = _date.fromisoformat(end_date) if end_date else today
+        s, e = _range_of(start_date, end_date)
     except ValueError:
-        return "maximum"
-
+        return None
     if not s:
-        return "maximum"
-
-    delta = (e - s).days
-
-    # Exact matches
-    if s == e == today:
-        return "today"
-    if s == e == today - timedelta(days=1):
-        return "yesterday"
-    if delta <= 7:
-        return "last_7d"
-    if delta <= 14:
-        return "last_14d"
-    if delta <= 30:
-        return "last_30d"
-    if delta <= 90:
-        return "this_quarter"
-    if delta <= 365:
-        return "this_year"
-    return "maximum"
+        return None
+    for preset in ("today", "yesterday", *[p for p in META_CACHE_PRESETS if p not in ("maximum", "today", "yesterday")]):
+        if ghl_date_bounds(preset) == (s, e):
+            return preset
+    return None
 
 
 # Ad rows carry the creative: full ad copy and signed image URLs, ~1.7k chars an
@@ -143,20 +147,63 @@ def _pick_preset(start_date, end_date):
 _CREATIVE_DROP = ("creative_body", "creative_image", "creative_thumbnail", "creative_video_id")
 
 
-def shape_cached_insights(rows: list) -> dict:
-    """Biggest spenders first, without the creative payload."""
-    def spend(r):
-        try:
-            return float(r.get("spend") or 0)
-        except (TypeError, ValueError):
-            return 0.0
+def _spend(r):
+    try:
+        return float(r.get("spend") or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
-    ordered = sorted(rows, key=spend, reverse=True)
+
+def _results(r):
+    try:
+        return float(r.get("results") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def unlisted_rows(rows: list, parents: list, parent_key: str) -> list:
+    """
+    One "Unlisted" row per parent whose children don't add up to it (M8: a campaign at
+    £116.61 whose only listed ad set had £90.97). Meta leaves deleted and archived
+    children out of the nested lists, so their spend was simply missing. The row
+    carries the difference, so the children always reconcile to the parent.
+    """
+    listed = {}
+    for r in rows:
+        key = (r.get("client_group_id"), r.get(parent_key))
+        sp, rs = listed.get(key, (0.0, 0.0))
+        listed[key] = (sp + _spend(r), rs + _results(r))
+    out = []
+    for p in parents:
+        gap = _spend(p) - listed.get((p.get("client_group_id"), p.get("id")), (0.0, 0.0))[0]
+        if gap <= 0.01:
+            continue
+        gap_results = max(0.0, _results(p) - listed.get((p.get("client_group_id"), p.get("id")), (0.0, 0.0))[1])
+        out.append({
+            "id": None, "name": f"Unlisted under {p.get('name') or p.get('id')}",
+            parent_key: p.get("id"), "spend": round(gap, 2), "results": round(gap_results, 2),
+            "cpl": round(gap / gap_results, 2) if gap_results else None,
+            "client_group_id": p.get("client_group_id"), "client_group_name": p.get("client_group_name"),
+            "unlisted": True,
+            "note": "Spend Meta reports on the parent but on none of its listed children "
+                    "(deleted or archived ones, which Meta leaves out of the list).",
+        })
+    return out
+
+
+def shape_cached_insights(rows: list, parents: list | None = None, parent_key: str | None = None) -> dict:
+    """Biggest spenders first, without the creative payload. Rows past the cut are summed into
+    one "other" row and, with `parents`, unlisted children get a row each, so the listed rows
+    always add up to the parent and the total (M8)."""
+    ordered = sorted(rows, key=_spend, reverse=True)
+    extra = unlisted_rows(rows, parents, parent_key) if parents and parent_key else []
     # One client (every client page, most questions): say so once, not per row.
     groups = {(r.get("client_group_id"), r.get("client_group_name")) for r in ordered}
     single = len(groups) == 1
+    room = MAX_RESULT_ITEMS - min(len(extra), 3)
+    shown, rest = ordered[:room], ordered[room:]
     out = []
-    for r in ordered[:MAX_RESULT_ITEMS]:
+    for r in shown + extra:
         row = {}
         for k, v in r.items():
             if k in _CREATIVE_DROP or (single and k in ("client_group_id", "client_group_name")):
@@ -167,21 +214,27 @@ def shape_cached_insights(rows: list) -> dict:
         if isinstance(row.get("creative_title"), str) and len(row["creative_title"]) > 80:
             row["creative_title"] = row["creative_title"][:80] + "…"
         out.append(row)
-    shaped = {"insights": out, "total": len(rows), "shown": len(out), "sorted_by": "spend"}
+    if rest:
+        rest_spend = sum(_spend(r) for r in rest)
+        rest_results = sum(_results(r) for r in rest)
+        out.append({
+            "id": None, "name": f"Other {len(rest)} rows (smaller spend, not listed)",
+            "spend": round(rest_spend, 2), "results": round(rest_results, 2),
+            "cpl": round(rest_spend / rest_results, 2) if rest_results else None,
+            "rows": len(rest), "other": True,
+        })
+    shaped = {"insights": out, "total": len(rows), "shown": len(shown), "sorted_by": "spend",
+              "total_spend": round(sum(_spend(r) for r in rows) + sum(_spend(r) for r in extra), 2)}
+    if extra:
+        shaped["unlisted_rows"] = len(extra)
     if single and ordered:
         gid, gname = next(iter(groups))
         shaped["client_group"] = {"id": gid, "name": gname}
     return shaped
 
 
-async def _get_cached_data(db, user_id, level, group_ids=None, start_date=None, end_date=None):
-    """
-    Read campaign/adset/ad data from facebook_cache on client_groups.
-    This is where the actual data lives (populated by the preset refresh).
-    Falls back to the per-day insights collections if cache has no data.
-    """
-    preset = _pick_preset(start_date, end_date)
-
+async def _cached_levels(db, user_id, preset, levels, group_ids=None):
+    """{level: rows} from facebook_cache's `preset` bucket on each client group."""
     query = {"user_id": user_id}
     if group_ids:
         query["id"] = {"$in": group_ids}
@@ -198,7 +251,7 @@ async def _get_cached_data(db, user_id, level, group_ids=None, start_date=None, 
         },
     ).to_list(None)
 
-    results = []
+    out = {level: [] for level in levels}
     for g in groups:
         cache = g.get("facebook_cache", {})
         # read_preset prefers the split shape and falls back to the legacy
@@ -206,15 +259,96 @@ async def _get_cached_data(db, user_id, level, group_ids=None, start_date=None, 
         # top-level campaigns/adsets/ads are deliberately no longer consulted:
         # they are the ALL-TIME copies, so falling back to them served
         # lifetime rows under whatever window was asked for.
-        items = read_preset(cache, preset).get(level, [])
+        bucket = read_preset(cache, preset)
+        for level in levels:
+            for item in bucket.get(level, []) or []:
+                item["client_group_id"] = g.get("id")
+                item["client_group_name"] = g.get("name")
+                enrich(item)
+                out[level].append(item)
+    return out
 
-        for item in items:
-            item["client_group_id"] = g.get("id")
-            item["client_group_name"] = g.get("name")
-            enrich(item)
-            results.append(item)
 
-    return results
+async def _get_cached_data(db, user_id, level, group_ids=None, start_date=None, end_date=None):
+    """
+    Rows from the facebook_cache preset whose dates are exactly the request, or [] when no
+    preset matches (the caller then goes live). Never a nearer preset's numbers (M1).
+    """
+    preset = _pick_preset(start_date, end_date)
+    if preset is None:
+        return []
+    return (await _cached_levels(db, user_id, preset, (level,), group_ids))[level]
+
+
+async def _live_levels(db, user_id, start, end, levels, group_ids=None):
+    """({level: rows}, errors) for an arbitrary window, straight from Meta (ai/tools/meta_live_tools.py)."""
+    from ai.tools.meta_live_tools import _fetch_insights_live, _get_token_and_groups
+
+    access_token, groups, err = await _get_token_and_groups(db, user_id, group_ids)
+    out = {level: [] for level in levels}
+    if err and not groups:
+        return out, [err]
+    errors = []
+    for g in groups:
+        campaign_ids = g.get("meta_campaign_ids")
+        if campaign_ids is not None and len(campaign_ids) == 0:
+            continue
+        data = await _fetch_insights_live(g["meta_ad_account_id"], access_token, start, end, campaign_ids)
+        if "error" in data:
+            errors.append(f"{g.get('name')}: {data['error']}")
+            continue
+        for level in levels:
+            for item in data.get(level, []) or []:
+                item["client_group_id"] = g["id"]
+                item["client_group_name"] = g["name"]
+                enrich(item)
+                out[level].append(item)
+    return out, errors
+
+
+async def window_rows(db, user_id, level, start_date=None, end_date=None, group_ids=None, with_parent=False):
+    """
+    ({level: rows}, window_served, errors) for one window: the cached preset when its dates are
+    exactly the request, else Meta live. window_served = {start, end, source} says which, so an
+    answer can state the dates it covers (M1). `with_parent` also reads the parent level (an ad
+    set's campaigns, an ad's ad sets) for reconciliation.
+    """
+    try:
+        start, end = _range_of(start_date, end_date)
+    except ValueError as exc:
+        return None, None, [f"Dates must be YYYY-MM-DD: {exc}"]
+    levels = (level, _PARENT[level][0]) if with_parent and level in _PARENT else (level,)
+    preset = _pick_preset(start_date, end_date)
+    if preset is not None:
+        from core.constants import ghl_date_bounds
+        rows = await _cached_levels(db, user_id, preset, levels, group_ids)
+        p_start, p_end = ghl_date_bounds(preset)
+        served = {"start": p_start, "end": p_end or end, "source": f"cache:{preset}"}
+        return rows, served, []
+    if not start:
+        return None, None, ["Give a start_date with the end_date, or neither for all time."]
+    rows, errors = await _live_levels(db, user_id, start, end, levels, group_ids)
+    return rows, {"start": start, "end": end, "source": "meta_live"}, errors
+
+
+async def _insights(db, user_id, level, collection, start_date=None, end_date=None, group_ids=None):
+    rows, served, errors = await window_rows(db, user_id, level, start_date, end_date, group_ids, with_parent=True)
+    if rows is None:
+        return {"error": errors[0]}
+    if rows[level]:
+        parent_level, parent_key = _PARENT.get(level, (None, None))
+        shaped = shape_cached_insights(rows[level], rows.get(parent_level), parent_key)
+        shaped["window_served"] = served
+        if errors:
+            shaped["errors"] = errors
+        return shaped
+
+    # Nothing in the cache or from Meta: the per-day insights collection (never for scoped groups).
+    legacy = await _legacy_insights(db, collection, user_id, served["start"], served["end"], group_ids)
+    legacy["window_served"] = {**served, "source": "daily_rows" if legacy.get("insights") else served["source"]}
+    if errors:
+        legacy["errors"] = errors
+    return legacy
 
 
 # ---------------------------------------------------------------------------
@@ -222,31 +356,15 @@ async def _get_cached_data(db, user_id, level, group_ids=None, start_date=None, 
 # ---------------------------------------------------------------------------
 
 async def get_campaign_insights(db, user_id, start_date=None, end_date=None, group_ids=None):
-    # Try cache first (where the data actually is)
-    cached = await _get_cached_data(db, user_id, "campaigns", group_ids, start_date, end_date)
-    if cached:
-        return shape_cached_insights(cached)
-
-    # Fallback to the per-day insights collection (never for scoped groups).
-    return await _legacy_insights(db, "facebook_campaign_insights", user_id, start_date, end_date, group_ids)
+    return await _insights(db, user_id, "campaigns", "facebook_campaign_insights", start_date, end_date, group_ids)
 
 
 async def get_adset_insights(db, user_id, start_date=None, end_date=None, group_ids=None):
-    cached = await _get_cached_data(db, user_id, "adsets", group_ids, start_date, end_date)
-    if cached:
-        return shape_cached_insights(cached)
-
-    # Fallback to the per-day insights collection (never for scoped groups).
-    return await _legacy_insights(db, "facebook_adset_insights", user_id, start_date, end_date, group_ids)
+    return await _insights(db, user_id, "adsets", "facebook_adset_insights", start_date, end_date, group_ids)
 
 
 async def get_ad_insights(db, user_id, start_date=None, end_date=None, group_ids=None):
-    cached = await _get_cached_data(db, user_id, "ads", group_ids, start_date, end_date)
-    if cached:
-        return shape_cached_insights(cached)
-
-    # Fallback to the per-day insights collection (never for scoped groups).
-    return await _legacy_insights(db, "facebook_ad_insights", user_id, start_date, end_date, group_ids)
+    return await _insights(db, user_id, "ads", "facebook_ad_insights", start_date, end_date, group_ids)
 
 
 async def get_facebook_leads(db, user_id, start_date=None, end_date=None, limit=100, group_ids=None):
@@ -323,19 +441,19 @@ _LEADS_PARAMS = {
 def register_meta_tools():
     registry.register(
         name="get_campaign_insights",
-        description="Get Facebook campaign-level performance metrics (spend, impressions, clicks, CTR, CPC, CPM, results/leads). Returns data from the cached preset that best matches the date range.",
+        description="Get Facebook campaign-level performance metrics (spend, impressions, clicks, CTR, CPC, CPM, results/leads). Uses the cached preset only when its dates are exactly the range asked for, else fetches the range live from Meta; window_served says which dates and source the numbers cover. Rows past the first 20 are summed into one other row, and child spend Meta does not list (deleted or archived) is an Unlisted row, so rows always add up.",
         parameters=_INSIGHTS_PARAMS,
         executor=get_campaign_insights,
     )
     registry.register(
         name="get_adset_insights",
-        description="Get Facebook ad set-level performance metrics (spend, impressions, clicks, CTR, CPC, CPM). Returns data from the cached preset that best matches the date range.",
+        description="Get Facebook ad set-level performance metrics (spend, impressions, clicks, CTR, CPC, CPM). Uses the cached preset only when its dates are exactly the range asked for, else fetches the range live from Meta; window_served says which dates and source the numbers cover. Rows past the first 20 are summed into one other row, and child spend Meta does not list (deleted or archived) is an Unlisted row, so rows always add up.",
         parameters=_INSIGHTS_PARAMS,
         executor=get_adset_insights,
     )
     registry.register(
         name="get_ad_insights",
-        description="Get Facebook individual ad-level performance metrics (spend, impressions, clicks, CTR, CPC, CPM, quality rankings). Returns data from the cached preset that best matches the date range.",
+        description="Get Facebook individual ad-level performance metrics (spend, impressions, clicks, CTR, CPC, CPM, quality rankings). Uses the cached preset only when its dates are exactly the range asked for, else fetches the range live from Meta; window_served says which dates and source the numbers cover. Rows past the first 20 are summed into one other row, and child spend Meta does not list (deleted or archived) is an Unlisted row, so rows always add up.",
         parameters=_INSIGHTS_PARAMS,
         executor=get_ad_insights,
     )

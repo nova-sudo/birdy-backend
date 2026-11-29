@@ -48,15 +48,41 @@ async def get_alerts(db, user_id, status=None, **_):
     return {"alerts": alerts, "counts": counts}
 
 
-async def create_alert(
-    db, user_id, mongo_client=None,
+VALID_PERIODS = ("today", "day", "week", "month")
+# The words a model or an owner uses for an alert's window, mapped to the four the evaluator reads (O14:
+# a proposed alert used period "last_7d", which the evaluator does not know).
+PERIOD_ALIASES = {
+    "today": "today", "this_day": "today",
+    "day": "day", "yesterday": "day", "daily": "day", "1d": "day", "last_1d": "day", "24h": "day",
+    "week": "week", "weekly": "week", "7d": "week", "last_7d": "week", "last_7_days": "week",
+    "this_week": "week", "this_week_mon_today": "week", "last_week": "week",
+    "month": "month", "monthly": "month", "30d": "month", "last_30d": "month", "last_30_days": "month",
+    "this_month": "month", "last_month": "month",
+}
+
+
+def new_alert_id() -> str:
+    """An opaque id: alert ids used to carry the owner's email (alert_<email>_<ms>), which then showed up
+    in links and logs (O20). Existing ids keep working; nothing parses them."""
+    from core.utils import opaque_id
+    return opaque_id("alert")
+
+
+async def prepare_alert(
+    db, user_id,
     name="", metric="", operator="", value=0,
     period="day", type="warning", frequency="daily",
     target_group_ids=None,
     description="",
+    notification_channels=None,
     **_,
 ):
-    """Create a new alert with a metric threshold condition."""
+    """Check and normalise an alert without saving it: {"error"} or {"fields", "preview"}. `fields` is what
+    insert_alert stores; `preview` is what the owner is shown before saying yes."""
+    name = str(name or "").strip()
+    if not name:
+        return {"error": "Give the alert a name."}
+    metric = str(metric or "").strip()
     if not metric.startswith("tag:") and not metric.startswith("custom:") and metric not in METRIC_LABELS:
         return {"error": f"Invalid metric '{metric}'. Valid: {', '.join(METRIC_LABELS.keys())}, 'tag:TAG_NAME' for GHL tags, or 'custom:METRIC_ID' for custom metrics."}
     if operator not in OPERATOR_LABELS:
@@ -67,45 +93,74 @@ async def create_alert(
     except (TypeError, ValueError):
         return {"error": f"Invalid value '{value}'. Must be a number."}
 
-    valid_periods = ("today", "day", "week", "month")
-    if period not in valid_periods:
-        return {"error": f"Invalid period '{period}'. Valid: {', '.join(valid_periods)}"}
+    asked_period = period
+    period = PERIOD_ALIASES.get(str(period or "day").strip().lower())
+    if period is None:
+        return {"error": f"Invalid period '{asked_period}'. Valid: {', '.join(VALID_PERIODS)} "
+                         "(today; day = yesterday; week = last 7 days; month = last 30 days)."}
 
-    alert_id = f"alert_{user_id}_{int(datetime.utcnow().timestamp() * 1000)}"
+    # Alerts only ever target active clients. Empty = every active client, and the preview says so.
+    active = await db["client_groups"].find(
+        {"user_id": user_id, "client_status": {"$ne": "Inactive"}}, {"name": 1, "id": 1, "_id": 0},
+    ).to_list(None)
+    by_id = {g["id"]: g.get("name") for g in active}
+    target_group_ids = [str(t) for t in (target_group_ids or []) if str(t).strip() and str(t) != "all"]
+    unknown = [t for t in target_group_ids if t not in by_id]
+    if unknown:
+        return {"error": f"These target_group_ids are not active clients of this account: {', '.join(unknown)}. "
+                         "Use ids from get_client_groups, or leave target_group_ids empty for every active client."}
+    group_names = [by_id[t] for t in target_group_ids]
+    covers = (", ".join(group_names) if group_names
+              else f"all {len(active)} active clients (and any client added later)")
 
-    # Resolve group names — alerts only ever target active clients
-    group_names = []
-    if target_group_ids:
-        groups = await db["client_groups"].find(
-            {"id": {"$in": target_group_ids}, "user_id": user_id, "client_status": {"$ne": "Inactive"}},
-            {"name": 1, "id": 1},
-        ).to_list(None)
-        target_group_ids = [g["id"] for g in groups]
-        group_names = [g["name"] for g in groups]
+    fields = {
+        "name": name,
+        "description": description or "",
+        "type": type if type in ("win", "warning") else "warning",
+        "condition": {"metric": metric, "operator": operator, "value": value, "period": period},
+        "target_group_ids": target_group_ids,
+        "target_group_names": group_names,
+        "notification_channels": list(notification_channels or ["in_app"]),
+        "frequency": frequency or "daily",
+    }
+    preview = {
+        "name": name,
+        "condition": format_condition_display(fields["condition"]),
+        "period": period,
+        "covers": covers,
+        "type": fields["type"],
+        "frequency": fields["frequency"],
+        "notifies": fields["notification_channels"],
+    }
+    if asked_period != period:
+        preview["period_note"] = f"Period '{asked_period}' is saved as '{period}'."
+    return {"fields": fields, "preview": preview}
 
+
+def describe_alert(preview: dict) -> str:
+    """The preview as the lines an approval card shows."""
+    lines = [f"When {preview['condition']} ({preview['period']})", f"Covers: {preview['covers']}",
+             f"Type: {preview['type']} · checked {preview['frequency']} · notifies {', '.join(preview['notifies'])}"]
+    if preview.get("period_note"):
+        lines.append(preview["period_note"])
+    return "\n".join(lines)
+
+
+async def insert_alert(db, user_id, fields: dict, mongo_client=None) -> dict:
+    """Save a prepared alert and evaluate it once."""
+    alert_id = new_alert_id()
+    now = datetime.utcnow()
     alert_doc = {
         "id": alert_id,
         "user_id": user_id,
-        "name": name,
-        "description": description or "",
-        "type": type or "warning",
-        "condition": {
-            "metric": metric,
-            "operator": operator,
-            "value": value,
-            "period": period,
-        },
-        "target_group_ids": target_group_ids or [],
-        "target_group_names": group_names,
-        "notification_channels": ["in_app"],
-        "frequency": frequency or "daily",
+        **fields,
         "status": "active",
         "last_triggered_at": None,
         "last_evaluated_at": None,
         "trigger_count": 0,
         "snoozed_until": None,
-        "created_at": datetime.utcnow(),
-        "updated_at": datetime.utcnow(),
+        "created_at": now,
+        "updated_at": now,
     }
 
     await db["alerts"].insert_one(alert_doc)
@@ -133,11 +188,35 @@ async def create_alert(
     return {
         "success": True,
         "alert_id": alert_id,
-        "name": name,
+        "name": fields["name"],
         "condition_display": format_condition_display(alert_doc["condition"]),
-        "target_groups": group_names or ["all groups"],
-        "message": f"Alert '{name}' created successfully.{eval_msg}",
+        "target_groups": fields["target_group_names"] or ["all active clients"],
+        "notification_channels": fields["notification_channels"],
+        "message": f"Alert '{fields['name']}' created successfully.{eval_msg}",
     }
+
+
+async def create_alert(db, user_id, mongo_client=None, confirm_code=None, **args):
+    """Two steps (O5): without confirm_code nothing is saved and a preview plus a one-time code comes back;
+    the same arguments plus that code save it. In an agent chat in the app the call is a proposal instead
+    (ai/orchestrator.py), approved on its card."""
+    from ai.mcp.confirm import two_step
+    args = {k: v for k, v in args.items() if k in _CREATE_FIELDS}
+    prepared = await prepare_alert(db, user_id, **args)
+    if "error" in prepared:
+        return prepared
+
+    async def preview():
+        return prepared["preview"]
+
+    async def execute():
+        return await insert_alert(db, user_id, prepared["fields"], mongo_client)
+
+    return await two_step(db, user_id, "create_alert", args, confirm_code, preview, execute)
+
+
+_CREATE_FIELDS = ("name", "metric", "operator", "value", "period", "type", "frequency", "target_group_ids",
+                  "description", "notification_channels")
 
 
 async def update_alert(
@@ -183,7 +262,10 @@ async def update_alert(
             except (TypeError, ValueError):
                 return {"error": f"Invalid value '{value}'. Must be a number."}
         if period is not None:
-            condition["period"] = period
+            mapped = PERIOD_ALIASES.get(str(period).strip().lower())
+            if mapped is None:
+                return {"error": f"Invalid period '{period}'. Valid: {', '.join(VALID_PERIODS)}"}
+            condition["period"] = mapped
         update_fields["condition"] = condition
 
     # Target groups — alerts only ever target active clients
@@ -251,11 +333,15 @@ def register_alert_tools():
             "hp_leads_with_calls, hp_answered_calls, hp_talk_time, hp_connect_rate, hp_answer_rate) and account-wide per-agent "
             "(hp_agent_outbound, hp_agent_inbound, hp_agent_answered, hp_agent_convos, hp_agent_appts, hp_agent_talk_min, hp_agent_answer_rate). "
             "For GHL tags, use 'tag:TAG_NAME' as the metric (e.g., 'tag:Hot Lead', 'tag:booked consult hp'). "
-            f"Valid operators: {_VALID_OPERATORS}."
+            f"Valid operators: {_VALID_OPERATORS}. "
+            "Two steps: called without confirm_code it saves nothing and returns a preview (what it watches, "
+            "which clients it covers) and a confirm_code; call again with the same arguments plus confirm_code "
+            "only after the user says yes. In an agent chat in Birdy the call proposes the alert on an approval card."
         ),
         parameters={
             "type": "object",
             "properties": {
+                "confirm_code": {"type": "string", "description": "The code from the preview, once the user agreed."},
                 "name": {"type": "string", "description": "Alert name (e.g., 'High Spend Warning')."},
                 "metric": {"type": "string", "description": f"Metric to monitor. Valid: {_VALID_METRICS}."},
                 "operator": {"type": "string", "description": f"Comparison operator. Valid: {_VALID_OPERATORS}."},
@@ -265,7 +351,7 @@ def register_alert_tools():
                 "frequency": {"type": "string", "description": f"Check frequency. Valid: {_VALID_FREQUENCIES}. Default: daily."},
                 "target_group_ids": {
                     "type": "array", "items": {"type": "string"},
-                    "description": "Client group IDs to monitor. Omit for all groups.",
+                    "description": "Client group IDs to monitor. Omit for every active client (the preview says how many).",
                 },
                 "description": {"type": "string", "description": "Optional description."},
             },

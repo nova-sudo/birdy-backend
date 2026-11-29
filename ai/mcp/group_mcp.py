@@ -19,9 +19,16 @@ from ai.tools import group_tools
 
 
 @mcp.tool(**READ)
-async def get_client_groups() -> dict:
-    """List all client groups (business clients) for the user. Returns group IDs, names, and which integrations are linked. Call this first to discover available groups before filtering other queries."""
+async def get_client_groups(query: str | None = None) -> dict:
+    """List the user's client groups (business clients): ids, names, currency and which integrations are linked.
+
+    Pass `query` with a client's name (or part of it, any case, small typos ok) to find one client's id.
+    Notes are not included: get_client has them.
+
+    Args:
+        query: Optional client name to search for. Omit to list every client.
+    """
     user_id = _current_user_id()
     db = get_db(get_shared_mongo_client())
 
-    return await group_tools.get_client_groups(db, user_id)
+    return await group_tools.get_client_groups(db, user_id, query=query)

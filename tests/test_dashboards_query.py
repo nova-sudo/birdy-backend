@@ -126,7 +126,8 @@ def _q(*metrics, preset="last_7d", **kw):
 
 
 SPEND_COLUMN = {"key": "spend", "label": "Spend", "format": "currency", "polarity": "higher_is_better"}
-LAST_7D = (date(2026, 10, 14), TODAY)
+# last_Nd is the N complete days ending yesterday (M19): never a partial today.
+LAST_7D = (date(2026, 10, 13), date(2026, 10, 19))
 
 
 # --- totals ---------------------------------------------------------------------
@@ -138,9 +139,9 @@ async def test_totals_only_query(db):
         "rows": [],
         "totals": {"values": {"spend": _spend_all(*LAST_7D)}},
         "previousAvailable": True,
-        "window": {"label": "Last 7 days", "from": "2026-10-14", "to": "2026-10-20"},
+        "window": {"label": "Last 7 days", "from": "2026-10-13", "to": "2026-10-19"},
     }
-    assert frame["totals"]["values"]["spend"] == 119 + 6 + 700
+    assert frame["totals"]["values"]["spend"] == 112 + 6 + 700
 
 
 async def test_metric_label_override_and_query_order(db):
@@ -148,7 +149,7 @@ async def test_metric_label_override_and_query_order(db):
     frame = await _one(db, query)
     assert [c["key"] for c in frame["columns"]] == ["leads", "spend"]
     assert frame["columns"][0]["label"] == "Leads in"
-    assert frame["totals"]["values"] == {"leads": 14 + 0 + 7, "spend": 825}
+    assert frame["totals"]["values"] == {"leads": 14 + 0 + 7, "spend": 818}
 
 
 # --- by client ------------------------------------------------------------------
@@ -156,12 +157,12 @@ async def test_metric_label_override_and_query_order(db):
 async def test_by_client_sort_limit(db):
     unsorted = await _one(db, _q("spend", "leads", by="client"))
     assert [r["key"] for r in unsorted["rows"]] == ["g1", "g2", "g3"]  # by name when no sort
-    assert unsorted["rows"][0] == {"key": "g1", "label": "Acme", "values": {"spend": 119, "leads": 14}}
+    assert unsorted["rows"][0] == {"key": "g1", "label": "Acme", "values": {"spend": 112, "leads": 14}}
 
     frame = await _one(db, _q("spend", "leads", by="client", sort={"metric": "spend", "dir": "asc"}, limit=2))
     assert [r["label"] for r in frame["rows"]] == ["Beta", "Acme"]
     # totals cover every client, not only the returned rows
-    assert frame["totals"]["values"] == {"spend": 825, "leads": 21}
+    assert frame["totals"]["values"] == {"spend": 818, "leads": 21}
 
     desc = await _one(db, _q("spend", by="client", sort={"metric": "spend", "dir": "desc"}, limit=1))
     assert [r["key"] for r in desc["rows"]] == ["g3"]
@@ -177,7 +178,7 @@ async def test_by_client_sort_puts_nulls_last_both_ways(db):
 
 async def test_by_client_previous_per_row(db):
     frame = await _one(db, _q("spend", by="client", compare="previous"))
-    prev = (date(2026, 10, 7), date(2026, 10, 13))
+    prev = (date(2026, 10, 6), date(2026, 10, 12))
     rows = {r["key"]: r for r in frame["rows"]}
     assert rows["g1"]["previous"] == {"spend": _spend("g1", *prev)}
     assert rows["g2"]["previous"] == {"spend": _spend("g2", *prev)}
@@ -218,7 +219,7 @@ async def test_over_ignores_sort_and_runs_time_ascending(db):
 
 async def test_over_previous_aligns_buckets_by_index(db):
     frame = await _one(db, _q("spend", over="day", compare="previous"))
-    prev_days = _days(date(2026, 10, 7), date(2026, 10, 13))
+    prev_days = _days(date(2026, 10, 6), date(2026, 10, 12))
     for row, prev_day in zip(frame["rows"], prev_days):
         assert row["previous"] == {"spend": _spend_all(prev_day, prev_day)}
     assert frame["totals"]["previous"] == {"spend": _spend_all(prev_days[0], prev_days[-1])}
@@ -226,8 +227,8 @@ async def test_over_previous_aligns_buckets_by_index(db):
 
 async def test_over_by_top_n(db):
     frame = await _one(db, _q("spend", preset="last_30d", over="week", by="client", compare="previous"))
-    window = (date(2026, 9, 21), TODAY)
-    # ranked by the window total: Cobalt 2000, Acme, Beta
+    window = (date(2026, 9, 20), date(2026, 10, 19))
+    # ranked by the window total: Cobalt 1900, Acme, Beta
     assert frame["columns"] == [
         {"key": "g3", "label": "Cobalt", "format": "currency", "polarity": "higher_is_better"},
         {"key": "g1", "label": "Acme", "format": "currency", "polarity": "higher_is_better"},
@@ -235,8 +236,8 @@ async def test_over_by_top_n(db):
     ]
     assert frame["totals"]["values"] == {g: _spend(g, *window) for g in ("g1", "g2", "g3")}
     first = frame["rows"][0]
-    assert first["key"] == "2026-09-21"
-    assert first["values"] == {g: _spend(g, date(2026, 9, 21), date(2026, 9, 27)) for g in ("g1", "g2", "g3")}
+    assert first["key"] == "2026-09-14"  # the window starts on Sunday 20 Sep, in the ISO week of the 14th
+    assert first["values"] == {g: _spend(g, date(2026, 9, 20), date(2026, 9, 20)) for g in ("g1", "g2", "g3")}
     assert set(first["previous"]) == {"g1", "g2", "g3"}
 
     top2 = await _one(db, _q("spend", preset="last_30d", over="week", by="client", limit=2))
@@ -246,7 +247,8 @@ async def test_over_by_top_n(db):
 
 async def test_over_by_defaults_to_5_and_caps_at_8(db):
     await db["client_groups"].insert_many([
-        _group(f"x{i}", f"Extra {i}", [{"date": _iso(TODAY), "spend": 1000 + i}], {}) for i in range(10)
+        _group(f"x{i}", f"Extra {i}", [{"date": _iso(TODAY - timedelta(days=1)), "spend": 1000 + i}], {})
+        for i in range(10)
     ])
     default = await _one(db, _q("spend", over="day", by="client"))
     assert [c["key"] for c in default["columns"]] == ["x9", "x8", "x7", "x6", "x5"]
@@ -263,12 +265,12 @@ async def test_over_by_takes_exactly_one_metric(db):
 
 async def test_ratio_totals_recompute(db):
     frame = await _one(db, _q("cpl", "ctr", by="client"))
-    spend, results = 825, 14 + 0 + 7
+    spend, results = 818, 14 + 0 + 7
     assert frame["totals"]["values"]["cpl"] == pytest.approx(spend / results)
     # ctr is Σclicks ÷ Σimpressions on a 0-100 scale, not the average of the clients' ctrs (1, 1, 2)
     assert frame["totals"]["values"]["ctr"] == pytest.approx(100 * (70 + 30 + 14) / (7000 + 3000 + 700))
     rows = {r["key"]: r["values"] for r in frame["rows"]}
-    assert rows["g1"]["cpl"] == pytest.approx(119 / 14)
+    assert rows["g1"]["cpl"] == pytest.approx(112 / 14)
     assert rows["g2"]["cpl"] is None  # zero leads: no cost per lead, never 0
     assert rows["g3"]["cpl"] == pytest.approx(100.0)
     assert rows["g3"]["ctr"] == pytest.approx(2.0)
@@ -280,7 +282,7 @@ async def test_ratio_buckets_and_previous_recompute(db):
     gap = by_day[_iso(GAP)]
     assert gap["values"]["cpl"] == pytest.approx((17 + 100) / (2 + 1))
     assert frame["totals"]["previous"]["cpl"] == pytest.approx(
-        _spend_all(date(2026, 10, 7), date(2026, 10, 13)) / (2 * 7 + 7))
+        _spend_all(date(2026, 10, 6), date(2026, 10, 12)) / (2 * 7 + 7))
 
     beta = await _one(db, _q("cpl", over="day", filters={"client": ["g2"]}))
     assert all(r["values"]["cpl"] is None for r in beta["rows"])
@@ -297,9 +299,9 @@ _WINDOWS_2026_10_20 = {
     "yesterday":           (("2026-10-19", "2026-10-19"), ("2026-10-18", "2026-10-18")),
     "this_week":           (("2026-10-19", "2026-10-20"), ("2026-10-12", "2026-10-13")),
     "this_week_mon_today": (("2026-10-19", "2026-10-20"), ("2026-10-12", "2026-10-13")),
-    "last_7d":             (("2026-10-14", "2026-10-20"), ("2026-10-07", "2026-10-13")),
-    "last_14d":            (("2026-10-07", "2026-10-20"), ("2026-09-23", "2026-10-06")),
-    "last_30d":            (("2026-09-21", "2026-10-20"), ("2026-08-22", "2026-09-20")),
+    "last_7d":             (("2026-10-13", "2026-10-19"), ("2026-10-06", "2026-10-12")),
+    "last_14d":            (("2026-10-06", "2026-10-19"), ("2026-09-22", "2026-10-05")),
+    "last_30d":            (("2026-09-20", "2026-10-19"), ("2026-08-21", "2026-09-19")),
     "this_month":          (("2026-10-01", "2026-10-20"), ("2026-09-01", "2026-09-20")),
     "last_month":          (("2026-09-01", "2026-09-30"), ("2026-08-01", "2026-08-31")),
     "this_quarter":        (("2026-10-01", "2026-10-20"), ("2026-07-01", "2026-07-20")),
@@ -422,7 +424,7 @@ async def test_maximum_with_only_preset_metrics_starts_at_the_first_daily_row(db
 
 
 async def test_empty_client_filter_is_no_filter(db):
-    assert (await _one(db, _q("spend", filters={"client": []})))["totals"]["values"] == {"spend": 825}
+    assert (await _one(db, _q("spend", filters={"client": []})))["totals"]["values"] == {"spend": 818}
 
 
 async def test_client_filter_cannot_reach_other_users_or_inactive_groups(db):
@@ -479,7 +481,7 @@ async def test_unknown_filter_dimension_fails_the_query(db):
 async def test_by_day_rows_sort_and_limit(db):
     frame = await _one(db, _q("spend", by="day", sort={"metric": "spend", "dir": "desc"}, limit=2,
                               filters={"client": ["g1"]}))
-    assert [(r["key"], r["values"]["spend"]) for r in frame["rows"]] == [("2026-10-20", 20), ("2026-10-19", 19)]
+    assert [(r["key"], r["values"]["spend"]) for r in frame["rows"]] == [("2026-10-19", 19), ("2026-10-18", 18)]
 
 
 async def test_spark_daily(db):

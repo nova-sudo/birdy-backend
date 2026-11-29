@@ -10,7 +10,7 @@ columns (services/ad_leads.opp_rollup), so this tool reads the same rollup.
 
 from datetime import date, timedelta
 
-from ai.tools.meta_tools import _get_cached_data, _pick_preset
+from ai.tools.meta_tools import window_rows
 from ai.tools.registry import registry
 from core.mongo_client import get_shared_mongo_client
 from services.ad_leads import fetch_ad_leads, opp_rollup
@@ -64,10 +64,13 @@ async def get_closes_by_ad(db, user_id, mongo_client=None, level="ad", start_dat
             names[key] = {"name": lead.get(name_field) or key,
                           **{f: lead.get(f) for f in parent_fields if lead.get(f)}}
 
-    # Spend from the Meta cache preset nearest the window, for cost per close.
-    preset = _pick_preset(start_date, end_date)
+    # Spend for the same window, for cost per close: the cached preset only when its dates are exactly
+    # the window, else Meta live. It was the preset nearest by length, so any past window got last_30d's
+    # spend (M1).
+    rows_by_level, served, spend_errors = await window_rows(db, user_id, cache_level, start_date, end_date,
+                                                            group_ids or None)
     spend = {}
-    for row in await _get_cached_data(db, user_id, cache_level, group_ids or None, start_date, end_date) or []:
+    for row in (rows_by_level or {}).get(cache_level) or []:
         if row.get("id"):
             spend[row["id"]] = spend.get(row["id"], 0.0) + _num(row.get("spend"))
 
@@ -91,11 +94,13 @@ async def get_closes_by_ad(db, user_id, mongo_client=None, level="ad", start_dat
         "window": {"start_date": start_date, "end_date": end_date},
         "counting": "Leads that arrived in the window, by the ad that brought them in, and their "
                     "opportunity's current status: a close is a won opportunity.",
-        "spend_source": f"Meta cached preset {preset} (nearest to the window)",
+        "window_served": served,
+        "spend_source": (served or {}).get("source"),
         "total_leads": len(leads),
         "total_closes": total_closes,
         "rows": rows[:limit],
         "rows_total": len(rows),
+        **({"spend_errors": spend_errors} if spend_errors else {}),
     }
 
 

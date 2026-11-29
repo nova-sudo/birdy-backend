@@ -53,12 +53,63 @@ def _compact_compare(payload: dict) -> dict:
     }
 
 
+# get_account_summary across an agency: 20 rows, each with five GHL tags, came to over 8 KB, so the
+# "biggest mover" question got "tool response too large" and called it again and again (O3). In chat
+# each client is the figures an answer uses; the tags have their own tool (get_ghl_tag_breakdown).
+_SUMMARY_ROW_KEYS = ("rank", "group_id", "group_name", "currency", "spend", "leads", "cpl", "ctr", "cpm",
+                     "ghl_contacts")
+_SUMMARY_TOTAL_KEYS = ("currency", "spend", "leads", "cpl", "ctr", "cpm", "clients", "ghl_contacts", "note")
+
+
+def _compact_summary(payload: dict) -> dict:
+    def pick(d: dict, keys) -> dict:
+        return {k: d.get(k) for k in keys if d.get(k) is not None}
+
+    out = {k: v for k, v in payload.items() if k not in ("groups", "overall", "totals_by_currency")}
+    out["overall"] = pick(payload.get("overall") or {}, _SUMMARY_TOTAL_KEYS)
+    out["totals_by_currency"] = {c: pick(t, _SUMMARY_TOTAL_KEYS) for c, t in (payload.get("totals_by_currency") or {}).items()}
+    out["groups"] = [pick(g, _SUMMARY_ROW_KEYS) for g in payload.get("groups") or []]
+    out["_note"] = ("Compact view: per client the figures an answer needs. GHL tags are left out; "
+                    "get_ghl_tag_breakdown has them. This is enough to answer — don't call it again with the "
+                    "same arguments.")
+    return out
+
+
 def shape_for_chat(tool_name: str, result: Any) -> Any:
     """A smaller form of a result that would otherwise be truncated, for the tools that have one."""
     if tool_name == "compare_periods" and isinstance(result, dict) and isinstance(result.get("groups"), list):
         if len(json.dumps(result, default=str)) > MAX_RESULT_CHARS:
             return _compact_compare(result)
+    if tool_name == "get_account_summary" and isinstance(result, dict) and isinstance(result.get("groups"), list):
+        return _compact_summary(result)
     return result
+
+
+# ── Repeated identical tool calls (O3) ─────────────────────────────────────────
+# One "biggest mover" question ran get_account_summary ~6 times and get_client_groups ~5 times with the
+# same arguments and burned 332 credits. A third identical call (same name, same arguments) in one reply
+# is refused with a note to answer from what was already fetched.
+MAX_IDENTICAL_CALLS = 2
+
+
+def call_key(tool_name: str, args: Any) -> str:
+    try:
+        return tool_name + ":" + json.dumps(args, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return tool_name + ":" + repr(args)
+
+
+def repeat_refusal(tool_name: str, times: int) -> str:
+    return json.dumps({
+        "error": "repeated_call",
+        "tool": tool_name,
+        "_note": (
+            f"{tool_name} was already called {times} times in this reply with exactly these arguments, and "
+            "the result does not change. It was not run again. Use the result you already have; if it was "
+            "cut short, call with narrower arguments (fewer clients, another level) or a different tool, "
+            "or answer and say what you could not check."
+        ),
+    })
 
 
 def error_payload(tool_name: str, message: str) -> str:

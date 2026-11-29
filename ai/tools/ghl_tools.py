@@ -59,7 +59,10 @@ async def get_ghl_contacts(db, user_id, limit=50, group_ids=None, start_date=Non
     return {"contacts": contacts, "total": len(contacts)}
 
 
-async def get_ghl_opportunity_stats(db, user_id, preset="maximum", group_ids=None):
+OPP_SORTS = ("won", "won_revenue", "conversion_rate", "total_opportunities", "open", "lost", "abandoned")
+
+
+async def get_ghl_opportunity_stats(db, user_id, preset="maximum", group_ids=None, sort_by="won", **_):
     """
     Get GHL opportunity stats (won, lost, open, abandoned counts + won revenue)
     per client group for a given date preset.
@@ -67,8 +70,13 @@ async def get_ghl_opportunity_stats(db, user_id, preset="maximum", group_ids=Non
     Reads from the pre-cached ghl_opp_cache.<preset> field which is populated
     from the GHL Opportunities Search API (not from embedded contact data).
     """
-    from core.constants import PRESET_ALIAS
-    resolved = PRESET_ALIAS.get(preset or "maximum", "maximum")
+    from core.constants import check_preset, preset_window
+    resolved, err = check_preset(preset, default="maximum")
+    if err:
+        return {"error": err + " For a specific month or range use get_ghl_opp_stats_windowed."}
+    sort_by = (sort_by or "won").strip().lower()
+    if sort_by not in OPP_SORTS:
+        return {"error": f"Unknown sort_by {sort_by!r}. Valid: {', '.join(OPP_SORTS)}."}
 
     query = {"user_id": user_id, "ghl_location_id": {"$exists": True, "$ne": None}}
     if group_ids:
@@ -94,8 +102,13 @@ async def get_ghl_opportunity_stats(db, user_id, preset="maximum", group_ids=Non
     for g in groups:
         opp_cache = g.get("ghl_opp_cache") or {}
         # Prefer the requested preset, fall back to "maximum", then to legacy cache
-        stats = opp_cache.get(resolved) or opp_cache.get("maximum") or \
-                (g.get("gohighlevel_cache", {}).get("metrics", {}).get("opportunity_stats") or {})
+        # The requested window only: falling back to "maximum" served lifetime counts under a
+        # "last 7 days" label. Lifetime itself may still read the legacy all-time stats.
+        stats = opp_cache.get(resolved)
+        fallback = stats is None
+        if stats is None:
+            stats = (opp_cache.get("maximum") or (g.get("gohighlevel_cache", {}).get("metrics", {})
+                                                 .get("opportunity_stats") or {})) if resolved == "maximum" else {}
 
         won = stats.get("won", 0)
         lost = stats.get("lost", 0)
@@ -115,6 +128,7 @@ async def get_ghl_opportunity_stats(db, user_id, preset="maximum", group_ids=Non
             "total_opportunities": total_opps,
             "won_revenue": round(won_rev, 2),
             "conversion_rate": round(conversion, 2),
+            **({"note": "No cached figures for this window yet."} if fallback and resolved != "maximum" else {}),
         })
 
         totals["won"] += won
@@ -128,10 +142,18 @@ async def get_ghl_opportunity_stats(db, user_id, preset="maximum", group_ids=Non
     totals["conversion_rate"] = round(overall_conv, 2)
     totals["won_revenue"] = round(totals["won_revenue"], 2)
 
+    # Biggest first by the asked-for figure: the cut used to keep the first 20 by name, so "top 5
+    # clients" was the first 5 alphabetically (O7).
+    results.sort(key=lambda r: (r.get(sort_by) or 0, r.get("won_revenue") or 0), reverse=True)
+    shown = results[:MAX_RESULT_ITEMS]
     return {
         "overall": totals,
-        "groups": results[:MAX_RESULT_ITEMS],
+        "groups": shown,
         "preset": resolved,
+        "window": preset_window(resolved),
+        "sorted_by": sort_by,
+        "shown": len(shown),
+        "total": len(results),
         "total_groups": len(results),
     }
 
@@ -141,8 +163,10 @@ async def get_ghl_tag_breakdown(db, user_id, preset="maximum", group_ids=None, t
     Tag breakdown (tag -> contact count) per client group for the preset's window: contacts added in
     it, from the per-preset tag cache (services/ghl_tag_cache.py).
     """
-    from core.constants import PRESET_ALIAS
-    resolved = PRESET_ALIAS.get(preset or "maximum", "maximum")
+    from core.constants import check_preset
+    resolved, err = check_preset(preset, default="maximum")
+    if err:
+        return {"error": err}
 
     query = {"user_id": user_id, "ghl_location_id": {"$exists": True, "$ne": None}}
     if group_ids:
@@ -404,6 +428,11 @@ def register_ghl_tools():
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "List of client group IDs to filter by. Omit for all groups.",
+                },
+                "sort_by": {
+                    "type": "string", "enum": list(OPP_SORTS),
+                    "description": ("Rank clients by this figure, highest first (default won). Results show "
+                                    "the top 20; shown and total say how many."),
                 },
             },
             "required": [],

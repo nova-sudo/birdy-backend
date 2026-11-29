@@ -34,6 +34,25 @@ def _scope_params(campaign_ids, field):
     return {"filtering": f} if f is not None else {}
 
 
+def shape_live_items(data: dict, level: str, group: dict) -> dict:
+    """One group's rows at `level` for a live result: biggest spend first, rows past the first
+    MAX_RESULT_ITEMS summed into one "other" row, and an "Unlisted" row for any parent whose
+    children don't add up to it (M8). {items, total_items, window rows reconcile to the parent}."""
+    from ai.tools.meta_tools import _PARENT, shape_cached_insights
+    key = f"{level}s"
+    items = data.get(key, data.get("campaigns", []))
+    for item in items:
+        item["client_group_id"] = group["id"]
+        item["client_group_name"] = group["name"]
+        enrich(item)
+    parent_level, parent_key = _PARENT.get(key, (None, None))
+    parents = []
+    for p in data.get(parent_level, []) if parent_level else []:
+        parents.append({**p, "client_group_id": group["id"], "client_group_name": group["name"]})
+    shaped = shape_cached_insights(items, parents or None, parent_key)
+    return {"items": shaped["insights"], "total_items": len(items), "shown_items": shaped["shown"]}
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────
 
 async def _get_token_and_groups(db, user_id, group_ids=None):
@@ -132,19 +151,20 @@ async def _fetch_insights_live(ad_account_id, access_token, start_date, end_date
 
                     for adset in campaign.get("adsets", {}).get("data", []):
                         a_ins = adset.get("insights", {}).get("data", [])
-                        a_spend = a_imp = a_clicks = a_reach = 0
+                        a_spend = a_imp = a_clicks = a_reach = a_res = 0
                         if a_ins:
                             ins = a_ins[0]
                             a_spend = float(ins.get("spend", 0) or 0)
                             a_imp = int(ins.get("impressions", 0) or 0)
                             a_clicks = int(ins.get("clicks", 0) or 0)
                             a_reach = int(ins.get("reach", 0) or 0)
+                            a_res = get_result_value(a_ins, "lead")
                         adsets_list.append({
                             "id": adset.get("id"), "name": adset.get("name"),
                             "campaign_id": campaign.get("id"),
                             "status": (adset.get("status") or "").title(),
                             "spend": round(a_spend, 2), "impressions": a_imp,
-                            "clicks": a_clicks, "reach": a_reach,
+                            "clicks": a_clicks, "reach": a_reach, "results": a_res,
                             "cpm": round(a_spend / a_imp * 1000, 2) if a_imp else 0,
                             "cpc": round(a_spend / a_clicks, 2) if a_clicks else 0,
                             "ctr": round(a_clicks / a_imp * 100, 2) if a_imp else 0,
@@ -365,23 +385,17 @@ async def get_meta_insights_live(db, user_id, start_date, end_date, group_ids=No
             })
             continue
 
-        # Pick the requested level
-        items = data.get(f"{level}s", data.get("campaigns", []))
-        for item in items:
-            item["client_group_id"] = g["id"]
-            item["client_group_name"] = g["name"]
-            enrich(item)
-
+        # The requested level, reconciled to its parents (M8)
         all_results.append({
             "group_id": g["id"],
             "group_name": g["name"],
             "date_range": f"{start_date} to {end_date}",
-            "items": items[:MAX_RESULT_ITEMS],
-            "total_items": len(items),
+            **shape_live_items(data, level, g),
             "aggregated_metrics": data.get("metrics", {}).get("insights", {}),
         })
 
-    return {"groups": all_results, "total_groups": len(all_results)}
+    return {"groups": all_results, "total_groups": len(all_results),
+            "window_served": {"start": start_date, "end": end_date, "source": "meta_live"}}
 
 
 async def get_meta_insights_monthly(db, user_id, year, group_ids=None):
