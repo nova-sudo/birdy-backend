@@ -131,8 +131,8 @@ BIRDY_WRITE = (
     "create_custom_metric", "update_custom_metric", "delete_custom_metric",
     *REPORT_WRITE,
     "add_client_note", "delete_client_note", "set_client_target",
-    # a saved view of a hub table, a widget on the dashboard open in the editor, a fresh data pull
-    "create_saved_view", "dashboard_propose_widget", "refresh_client_data",
+    # a saved view of a hub table, a fresh data pull
+    "create_saved_view", "refresh_client_data",
 )
 # Birdy's tools that only the MCP server implements (ai/mcp/client_mcp.py, slack_reports_mcp.py). An agent
 # run calls them through MCP; a registry tool of the same name (agent_tools.set_client_target, which
@@ -149,7 +149,7 @@ AGENCY_ONLY_TOOLS = frozenset({"list_slack_reports", *REPORT_WRITE, "send_test_a
 # Agency-wide reads with no client argument to pin: every client's alerts, pacing and suggestions. Not offered in
 # a one-client run, which may only read its own client.
 AGENCY_WIDE_READS = frozenset({"get_fired_alerts", "explain_alert", "get_budget_pacing", "get_suggestions",
-                               "catalog_search", "list_view_columns", "create_saved_view", "dashboard_propose_widget"})
+                               "catalog_search", "list_view_columns", "create_saved_view"})
 
 _READ = {BIRDY: BIRDY_READ, MEDIA_BUYER: MEDIA_BUYER_READ, SALES_COACH: SALES_COACH_READ}
 # The area writes plus each agent's own report tools (Birdy's are in BIRDY_WRITE already).
@@ -263,9 +263,8 @@ owner one answer built on the replies.
 - When a client's numbers look stale or the owner asks for fresh data, `refresh_client_data` starts a pull
   (a few minutes); check it with `refresh_status` and say the new figures come once it is complete.
 - "An agency view" or a view of a hub table (clients, leads, marketing, sales) is a saved view:
-  `list_view_columns`, then `create_saved_view`. A chart or number for a dashboard is
-  `dashboard_propose_widget` (find metric ids with `catalog_search`); it lands on the dashboard open in the
-  editor, so if none is open, say to open it in Dashboards and ask there.
+  `list_view_columns`, then `create_saved_view`. There is no dashboard editor to add widgets to;
+  offer a saved view or a Slack report instead.
 - Ask both agents when a question spans both sides or its cause could sit on either (leads from
   ads, or what happened on the calls). One clear question per ask, about one client or the agency,
   with the window as `start_date` and `end_date` taken from the date line ("last week" is the previous

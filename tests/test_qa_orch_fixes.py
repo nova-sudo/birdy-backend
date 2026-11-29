@@ -85,7 +85,8 @@ async def test_out_of_scope_questions_get_a_clear_answer(mock_db):
 def test_birdy_gets_the_mcp_tools_but_not_in_a_one_client_run():
     own = set(defs.tool_names(defs.BIRDY, nested=False))
     assert {"get_fired_alerts", "explain_alert", "get_budget_pacing", "get_suggestions", "refresh_client_data",
-            "funnel", "compare_periods", "create_saved_view", "dashboard_propose_widget"} <= own
+            "funnel", "compare_periods", "create_saved_view"} <= own
+    assert "dashboard_propose_widget" not in own
     one = set(defs.tool_names(defs.BIRDY, nested=False, one_client=True))
     assert not one & {"get_fired_alerts", "explain_alert", "get_budget_pacing", "get_suggestions"}
     assert {"funnel", "refresh_client_data"} <= one

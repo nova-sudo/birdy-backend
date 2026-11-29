@@ -214,10 +214,10 @@ def test_birdy_reads_across_areas_and_writes_only_agency_settings():
     names = set(defs.tool_names(defs.BIRDY, nested=False))
     assert {"get_account_summary", "get_unified_lead_stats", "get_ghl_opp_stats_windowed"} <= names
     # client-level reads of its own (QA O4 O6 O17 O18): two presets side by side, the funnel, what fired,
-    # pacing, the agents' suggestions, a data refresh, saved views and dashboard widgets
+    # pacing, the agents' suggestions, a data refresh, saved views (no dashboard widgets: no dashboard page hosts them)
     assert {"compare_periods", "funnel", "get_fired_alerts", "explain_alert", "get_budget_pacing",
-            "get_suggestions", "refresh_client_data", "refresh_status", "create_saved_view",
-            "dashboard_propose_widget"} <= names
+            "get_suggestions", "refresh_client_data", "refresh_status", "create_saved_view"} <= names
+    assert "dashboard_propose_widget" not in names
     # no call, campaign, ad set or ad tool of its own: those questions are always asked of the agent that owns them
     assert not names & {"get_call_center_stats", "get_call_trend", "get_call_recordings_summary",
                         "get_campaign_insights", "get_ad_insights", "get_daily_metrics",
