@@ -139,6 +139,27 @@ async def budgets_locked(db, user_id) -> bool:
     return not {**DEFAULT_PERMISSIONS, **(agent.get("permissions") or {})}.get("budgets")
 
 
+def needs_budgets(proposal: dict) -> bool:
+    """A pending Meta change proposal that the Budgets permission gates (budget change, shift, bid strategy)."""
+    change = ((proposal or {}).get("payload") or {}).get("change") or {}
+    return (proposal or {}).get("kind") == KIND and change.get("type") in (
+        ACTION_BUDGET_CHANGE, ACTION_SHIFT_BUDGET, ACTION_BID_STRATEGY)
+
+
+def with_lock(proposal: dict, locked: bool) -> dict:
+    """The proposal with blocked_reason as the permission is NOW (QA3 W9: it was only stored when the card was
+    made, so a budget card from before the lock showed none). Only pending budget cards change; nothing is
+    stored."""
+    if not needs_budgets(proposal) or proposal.get("status") not in (None, "pending"):
+        return proposal
+    current = (proposal.get("blocked_reason") or {}).get("code") == BUDGETS_LOCKED
+    if locked and not current:
+        return {**proposal, "blocked_reason": {"code": BUDGETS_LOCKED, "message": LOCKED_CARD}}
+    if not locked and current:
+        return {k: v for k, v in proposal.items() if k != "blocked_reason"}
+    return proposal
+
+
 async def _cap(db, user_id) -> float | None:
     from ai.agents.defaults import DEFAULT_GUARDRAILS
     agent = await _stock_agent(db, user_id) or {}

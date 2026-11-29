@@ -307,3 +307,24 @@ def test_an_ordinary_balance_due_is_not_a_payment_problem():
     assert any(f["issue"].startswith("Payment failed") for f in flags)
     _, flags = buyer_tools.account_flags({**base, "account_status": 2, "disable_reason": 3, "balance": "0"}, "GBP")
     assert any("payment risk" in f["issue"] for f in flags)
+
+
+# ── W9: the budgets lock is worked out when proposals are read ───────────────
+
+async def test_an_old_budget_card_shows_the_lock_when_read(mock_db, monkeypatch):
+    from ai.team import buyer_proposals as bp, proposals as tp
+    old = {"id": "p_000000000001", "kind": bp.KIND, "status": "pending", "agent": "media_buyer",
+           "payload": {"change": {"type": bp.ACTION_BUDGET_CHANGE, "object_id": "c1"}}}
+    dup = {**old, "id": "p_000000000002", "payload": {"change": {"type": bp.ACTION_DUPLICATE_ADSET}}}
+
+    async def locked(db, user_id):
+        return True
+    monkeypatch.setattr(bp, "budgets_locked", locked)
+    shown = await tp.present(mock_db, U, [old, dup])
+    assert shown[0]["blocked_reason"]["code"] == bp.BUDGETS_LOCKED and "blocked_reason" not in shown[1]
+
+    async def unlocked(db, user_id):
+        return False
+    monkeypatch.setattr(bp, "budgets_locked", unlocked)
+    stored = {**old, "blocked_reason": {"code": bp.BUDGETS_LOCKED, "message": bp.LOCKED_CARD}}
+    assert "blocked_reason" not in (await tp.present(mock_db, U, [stored]))[0]
