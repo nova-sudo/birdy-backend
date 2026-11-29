@@ -1,3 +1,5 @@
+import asyncio
+
 from integrations.facebook_utils.lead_fields import contact_fields
 from ai.tools.registry import registry
 from ai.tools.derived_metrics import enrich
@@ -100,6 +102,7 @@ _PROJECTION = {
 # ---------------------------------------------------------------------------
 
 _LIVE_LEVEL = {"campaigns": "campaign", "adsets": "adset", "ads": "ad"}
+LIVE_CONCURRENCY = 4
 # Each child level's parent: an ad set's campaign, an ad's ad set (M8 reconciliation).
 _PARENT = {"adsets": ("campaigns", "campaign_id"), "ads": ("adsets", "adset_id")}
 
@@ -289,11 +292,17 @@ async def _live_levels(db, user_id, start, end, levels, group_ids=None):
     if err and not groups:
         return out, [err]
     errors = []
-    for g in groups:
-        campaign_ids = g.get("meta_campaign_ids")
-        if campaign_ids is not None and len(campaign_ids) == 0:
-            continue
-        data = await _fetch_insights_live(g["meta_ad_account_id"], access_token, start, end, campaign_ids)
+    # A few accounts at a time: one by one, an agency of 40 clients took over a minute.
+    gate = asyncio.Semaphore(LIVE_CONCURRENCY)
+
+    async def fetch(g):
+        async with gate:
+            return await _fetch_insights_live(g["meta_ad_account_id"], access_token, start, end,
+                                              g.get("meta_campaign_ids"))
+
+    groups = [g for g in groups if not (g.get("meta_campaign_ids") is not None and len(g["meta_campaign_ids"]) == 0)]
+    fetched = await asyncio.gather(*(fetch(g) for g in groups))
+    for g, data in zip(groups, fetched):
         if "error" in data:
             errors.append(f"{g.get('name')}: {data['error']}")
             continue
@@ -331,6 +340,20 @@ async def window_rows(db, user_id, level, start_date=None, end_date=None, group_
     return rows, {"start": start, "end": end, "source": "meta_live"}, errors
 
 
+_CHANGE_TOOL = {"ads": "get_ad_changes", "adsets": "get_ad_changes (per ad) or compare_periods with dates",
+                "campaigns": "compare_periods with start_a/end_a/start_b/end_b"}
+
+
+def window_note(level: str, start_date=None, end_date=None) -> str:
+    """The note a one-window insight result carries: levels, not changes, and all time when undated."""
+    note = (f"These are one window's levels, not changes: never write them as a % change. For changes "
+            f"against the previous period call {_CHANGE_TOOL.get(level, 'compare_periods')}.")
+    if not start_date and not end_date:
+        note = ("No dates were given, so these figures are ALL TIME (since each ad started), not this week. "
+                "Pass start_date and end_date for a recent window. " + note)
+    return note
+
+
 async def _insights(db, user_id, level, collection, start_date=None, end_date=None, group_ids=None):
     rows, served, errors = await window_rows(db, user_id, level, start_date, end_date, group_ids, with_parent=True)
     if rows is None:
@@ -339,6 +362,7 @@ async def _insights(db, user_id, level, collection, start_date=None, end_date=No
         parent_level, parent_key = _PARENT.get(level, (None, None))
         shaped = shape_cached_insights(rows[level], rows.get(parent_level), parent_key)
         shaped["window_served"] = served
+        shaped["note"] = window_note(level, start_date, end_date)
         if errors:
             shaped["errors"] = errors
         return shaped
@@ -346,6 +370,8 @@ async def _insights(db, user_id, level, collection, start_date=None, end_date=No
     # Nothing in the cache or from Meta: the per-day insights collection (never for scoped groups).
     legacy = await _legacy_insights(db, collection, user_id, served["start"], served["end"], group_ids)
     legacy["window_served"] = {**served, "source": "daily_rows" if legacy.get("insights") else served["source"]}
+    if legacy.get("insights"):
+        legacy["note"] = window_note(level, start_date, end_date)
     if errors:
         legacy["errors"] = errors
     return legacy
