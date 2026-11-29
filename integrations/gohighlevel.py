@@ -261,6 +261,10 @@ def compute_cohort_funnel(
             stats["called"] += 1
 
     stats["won_revenue"] = round(stats["won_revenue"], 2)
+    # Reach: the one "called" share every surface should show (Bird's Eye funnel, its client list, the
+    # dashboard, Sales Coach's get_lead_reach): new leads that got a call / new leads. `called` is a subset of
+    # `leads`, not of `in_crm`, so called / in_crm can pass 100% and means nothing. None with no new leads.
+    stats["reach_pct"] = round(stats["called"] / stats["leads"] * 100, 1) if stats["leads"] else None
     return stats
 
 
