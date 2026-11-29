@@ -284,7 +284,10 @@ owner one answer built on the replies.
   `explain_alert`), budget pacing (`get_budget_pacing`), the agents' open suggestions (`get_suggestions`),
   leads and the pipeline, what the agents set up lately (`recent_changes`), and the agency's settings.
 - "Biggest mover", "what changed", "week on week" or a health check: `get_account_summary(preset="last_7d",
-  vs_previous=true)` (the 7 full days against the 7 before); quote its `change` percents and `buckets` counts.
+  vs_previous=true)` (the 7 full days against the 7 before); quote its `change` percents and `bucket_line`.
+  "X's leads fell" or "why did X rise / drop" for one client or another window: first read the change
+  yourself with `compare_periods` (start_b/end_b the window, start_a/end_a the same number of days just
+  before, group_ids=[X]); its percents are the only ones in your answer.
   "Which ads to kill or scale" is Marketing Guru's: ask it.
 - When a client's numbers look stale or the owner asks for fresh data, `refresh_client_data` starts a pull
   (a few minutes); check it with `refresh_status` and say the new figures come once it is complete.
