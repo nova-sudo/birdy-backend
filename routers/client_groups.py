@@ -204,6 +204,17 @@ def _call_centre_meta(groups: list, preset) -> dict:
         return {"not_counted": []}
 
 
+def _agency_totals_meta(groups: list, preset) -> dict:
+    """The agency's spend and leads for the preset with where the leads come from (leads_source "meta": Meta's
+    results), by get_account_summary's rules, so Agency Ops' Bird's Eye states chat's numbers (QA5 B5)."""
+    from ai.tools.summary_tools import agency_window_totals
+    try:
+        return agency_window_totals(groups, preset)
+    except Exception:
+        logger.warning("agency totals failed", exc_info=True)
+        return {}
+
+
 def _not_counted_meta(groups: list, preset) -> list:
     """hp_tools.not_counted for the preset's window, from the docs this request read."""
     from ai.tools.hp_tools import not_counted_rows
@@ -381,10 +392,13 @@ async def get_client_groups(
                     f"ghl_opp_cache.{resolved_preset}": 1,
                     "ghl_opp_cache.maximum": 1,
                     f"ghl_funnel_cache.{resolved_preset}": 1,
-                    # Per-day series, only when the caller charts them.
+                    # Per-day series, only when the caller charts them. meta_daily_spend is read either way:
+                    # the agency totals rebuild a stale preset bucket from it (QA5 B5); it is only served when
+                    # include_daily.
                     **({"ghl_daily_leads": 1,
-                        "meta_daily_spend": 1,
                         "hp_daily_calls": 1} if include_daily else {}),
+                    "meta_daily_spend": 1, "meta_daily_spend_updated_at": 1,
+                    "ad_account_timezone": 1, "last_meta_static_refresh": 1,
                     **fb_projection,
                     "hotprospector_cache": 1,
                     f"hotprospector_call_cache.{resolved_preset}": 1,
@@ -572,7 +586,7 @@ async def get_client_groups(
                 # small entries, and serving it whole means the chart does not
                 # need a second request when the range changes.
                 daily_spend = group.get("meta_daily_spend")
-                if not isinstance(daily_spend, list):
+                if not isinstance(daily_spend, list) or not include_daily:
                     daily_spend = None
 
                 if preset_doc and isinstance(preset_doc, dict):
@@ -617,6 +631,9 @@ async def get_client_groups(
                     }
 
                 group_data.pop("meta_daily_spend", None)
+                # Read for the agency totals only (QA5 B5); the response stays as it was.
+                for k in ("meta_daily_spend_updated_at", "ad_account_timezone", "last_meta_static_refresh"):
+                    group_data.pop(k, None)
                 group_data.pop("ghl_daily_leads", None)
                 group_data.pop("hp_daily_calls", None)
 
@@ -653,6 +670,8 @@ async def get_client_groups(
                     # The call-centre client counts and the clients the agency call totals leave out, with
                     # their calls and why, from the function get_call_center_stats uses (QA4 F2/F3, QA5 B1).
                     **_call_centre_meta(client_groups, resolved_preset),
+                    # Spend and leads for the window, labelled, from get_account_summary's rules (QA5 B5).
+                    **_agency_totals_meta(client_groups, resolved_preset),
                 },
                 "message": f"Successfully fetched {len(result)} client groups from cache",
             }

@@ -172,3 +172,115 @@ def test_connect_rate_alert_value_is_answered_over_calls():
     src = inspect.getsource(alert_service)
     i = src.index('metric == "hp_connect_rate"')
     assert 'cc["answered_calls"] / cc["total_calls"]' in src[i:i + 400]
+
+
+# ── B5: Agency Ops Bird's Eye and chat state one spend and lead total ────────
+
+def _meta_clients():
+    """/dashboard summed cached last_7d buckets of active clients (2,743.35 / 746 on 30 Nov); chat summed every
+    client for exactly the window (2,775.00 / 721): a paused client still spending (Plush Aesthetics, 111.49 / 20)
+    and stale buckets (Contoured Body Bedford 14-20 Nov, 72.27 / 32; Lizzie Jayne's 22-28 Nov) made the gap."""
+    s, e = constants.ghl_date_bounds("last_7d")
+    stale_s = (date.fromisoformat(s) - timedelta(days=9)).isoformat()
+    stale_e = (date.fromisoformat(e) - timedelta(days=9)).isoformat()
+    written = (constants.agency_today() + timedelta(days=0)).isoformat() + "T02:00:00+00:00"
+
+    def g(gid, spend, results, window, status="Active", daily=None):
+        doc = {"user_id": U, "id": gid, "name": gid.title(), "client_status": status,
+               "facebook_cache": {"currency": "GBP", "presets": {"last_7d": {
+                   "window": {"start": window[0], "end": window[1]},
+                   "metrics": {"insights": {"spend": spend, "results": results, "impressions": 1000, "clicks": 50}}}}}}
+        if daily is not None:
+            doc["meta_daily_spend"] = daily
+            doc["meta_daily_spend_updated_at"] = written
+        return doc
+    day = lambda n: (date.fromisoformat(e) - timedelta(days=n)).isoformat()
+    return [
+        g("aura", 83.88, 24, (s, e)),
+        g("plush", 111.49, 20, (s, e), status="Inactive"),                          # paused, still spending
+        g("contoured", 72.27, 32, (stale_s, stale_e),                               # stale bucket, no spend now
+          daily=[{"date": stale_e, "spend": 72.27, "results": 32, "impressions": 900, "clicks": 9}]),
+        g("lizzie", 228.45, 73, (stale_s, stale_e),                                 # stale bucket, spending now
+          daily=[{"date": day(0), "spend": 120.86, "results": 30, "impressions": 900, "clicks": 9},
+                 {"date": day(3), "spend": 100.00, "results": 28, "impressions": 900, "clicks": 9}]),
+    ]
+
+
+def test_agency_window_totals_use_exact_windows_and_every_client():
+    from ai.tools.summary_tools import agency_window_totals
+    out = agency_window_totals(_meta_clients(), "last_7d")
+    assert out["spend_total"] == round(83.88 + 111.49 + 0 + 220.86, 2)
+    assert out["leads_total"] == 24 + 20 + 0 + 58
+    assert out["leads_source"] == "meta" and out["currency"] == "GBP"
+    assert out["paused_with_spend"] == [{"name": "Plush", "spend": 111.49, "leads": 20}]
+    assert out["unread"] == []
+
+
+async def test_agency_window_totals_equal_the_chat_tool(mock_db):
+    from ai.tools.summary_tools import agency_window_totals, get_account_summary
+    docs = _meta_clients()
+    await mock_db["client_groups"].insert_many([dict(d) for d in docs])
+    chat = await get_account_summary(mock_db, U, "last_7d")
+    meta = agency_window_totals(docs, "last_7d")
+    assert round(chat["overall"]["spend"], 2) == meta["spend_total"]
+    assert chat["overall"]["leads"] == meta["leads_total"]
+
+
+def test_client_groups_meta_carries_the_labelled_lead_total():
+    from routers.client_groups import _agency_totals_meta
+    meta = _agency_totals_meta(_meta_clients(), "last_7d")
+    assert meta["leads_source"] == "meta" and meta["leads_total"] == 102 and meta["spend_total"] == 416.23
+
+
+async def test_client_groups_endpoint_meta_has_the_counts_and_totals(mock_mongo_client, mock_db, monkeypatch):
+    """Through GET /api/client-groups itself, with the daily series off (how /dashboard asks): the fields the
+    frontend copies are all there, and the daily rows read for the totals are not served."""
+    import contextlib
+    from routers import client_groups
+
+    @contextlib.asynccontextmanager
+    async def fake_client():
+        yield mock_mongo_client
+    monkeypatch.setattr(client_groups, "get_mongo_client", fake_client)
+    calls = {d["id"]: d for d in _clients()}
+    docs = []
+    for d in _meta_clients():
+        extra = calls.get(d["id"], {})
+        docs.append({**extra, **d, **({"hp_daily_calls": extra["hp_daily_calls"]} if "hp_daily_calls" in extra else {})})
+    docs += [d for gid, d in calls.items() if gid not in {x["id"] for x in docs}]
+    await mock_db["client_groups"].insert_many(docs)
+    out = await client_groups.get_client_groups(date_preset="last_7d", include_daily=False, current_user=U)
+    meta = out["meta"]
+    tool = await hp_tools.get_call_center_stats(mock_db, U, "last_7d")
+    for k in ("clients_with_call_centre", "clients_with_calls", "clients_no_call_centre", "not_counted"):
+        assert meta[k] == tool[k], k
+    assert (meta["leads_source"], meta["leads_total"], meta["spend_total"]) == ("meta", 102, 416.23)
+    assert all(g["facebook"].get("daily_spend") is None for g in out["client_groups"] if g.get("facebook"))
+    assert all("meta_daily_spend_updated_at" not in g for g in out["client_groups"])
+
+
+def test_agency_window_totals_label_what_a_page_load_cannot_read_live():
+    """A Los Angeles account refreshed at 01:05 UTC (17:05 the day before, its time) has a bucket a day behind and
+    daily rows whose last day was still running: used and labelled. An expired Meta connection has neither: left
+    out and named (chat's live read fails for it too)."""
+    from datetime import datetime, timezone
+    from ai.tools.summary_tools import agency_window_totals
+    s, e = constants.ghl_date_bounds("last_7d")
+    early = datetime.combine(constants.agency_today(), datetime.min.time(), timezone.utc).replace(hour=1, minute=5)
+    behind = ((date.fromisoformat(s) - timedelta(days=1)).isoformat(), (date.fromisoformat(e) - timedelta(days=1)).isoformat())
+    la = {"user_id": U, "id": "lizzie", "name": "Lizzie", "ad_account_timezone": "America/Los_Angeles",
+          "facebook_cache": {"currency": "GBP", "presets": {"last_7d": {
+              "window": {"start": behind[0], "end": behind[1]},
+              "metrics": {"insights": {"spend": 228.45, "results": 73}}}}},
+          "meta_daily_spend_updated_at": early.isoformat(),
+          "meta_daily_spend": [{"date": e, "spend": 20.0, "results": 5, "impressions": 10, "clicks": 1},
+                               {"date": s, "spend": 30.0, "results": 6, "impressions": 10, "clicks": 1}]}
+    expired = {"user_id": U, "id": "cb", "name": "Contoured", "meta_token_error": True,
+               "facebook_cache": {"currency": "GBP", "presets": {"last_7d": {
+                   "window": {"start": "2026-11-14", "end": "2026-11-20"},
+                   "metrics": {"insights": {"spend": 72.27, "results": 32}}}}},
+               "meta_daily_spend_updated_at": "2026-11-20T07:04:47", "meta_daily_spend": []}
+    out = agency_window_totals([la, expired], "last_7d")
+    assert (out["spend_total"], out["leads_total"]) == (50.0, 11)
+    assert [p["name"] for p in out["partial_last_day"]] == ["Lizzie"]
+    assert out["unread"] == [{"name": "Contoured", "reason": "Meta connection expired"}]

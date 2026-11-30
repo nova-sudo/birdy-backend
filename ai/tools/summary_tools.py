@@ -173,6 +173,73 @@ async def _previous_rows(db, user_id, window: dict, month: str | None, group_ids
     return by_gid, served, errors
 
 
+def _window_for(preset) -> tuple:
+    """(start, end) get_account_summary reads for a preset: the server's windows (this week, last week, the month
+    to date) from window_check, the cache presets from preset_window; (None, end) is all time."""
+    from ai.tools import window_check as wc
+    from core.constants import PRESET_ALIAS, preset_window
+    named = wc.canonical_preset(preset)
+    if named in SERVER_WINDOWS:
+        return wc.preset_dates(named)
+    w = preset_window(PRESET_ALIAS.get(preset, preset))
+    return w["start"], w["end"]
+
+
+def agency_window_totals(groups: list, preset: str) -> dict:
+    """The agency's Meta spend and leads for a preset, by get_account_summary's rules, from client docs already
+    read (QA5 B5: /dashboard said 2,743 and 783 leads for the last 7 days, chat 2,779.24 and 726). Every client
+    counts, a paused one still spending included, and each client's figures cover exactly the window: its cached
+    bucket when that covers the window, else its daily Meta rows. Chat reads the rest live, which a page load can't:
+    rows written while the window's last day was still running in the account's timezone are used and listed in
+    `partial_last_day`; a client with no figures for the dates (an expired Meta connection) is left out and listed
+    in `unread`. leads are Meta's results (leads_source "meta"), never GoHighLevel's collected leads.
+    Needs id, name, client_status, facebook_cache (currency and the preset's bucket with its window),
+    ad_account_currency, meta_daily_spend(_updated_at) and the bucket window fields."""
+    from ai.tools.period_windows import daily_window_totals
+    from core.constants import PRESET_ALIAS, bucket_is_current
+    from services.call_centre import is_active
+    key = PRESET_ALIAS.get(preset, preset)
+    start, end = _window_for(preset)
+    spend = leads = 0.0
+    currencies, paused, unread, partial, clients = set(), [], [], [], 0
+    for g in groups:
+        fb = g.get("facebook_cache") or {}
+        if start and not bucket_is_current(g, key, (start, end)):
+            t = daily_window_totals(g, start, end)
+            if t is None and (t := daily_window_totals(g, start, end, allow_partial=True)) is not None:
+                # Rows written while the window's last day was still running in the account's timezone (a Los
+                # Angeles account refreshed at 01:05 UTC, 17:05 its time): chat reads these live.
+                partial.append({"name": g.get("name"), "as_of": str(g.get("meta_daily_spend_updated_at") or ""),
+                                "timezone": g.get("ad_account_timezone")})
+            if t is None:
+                if is_active(g) or (((fb.get("presets") or {}).get(key) or fb.get(key) or {}).get("metrics") or {}
+                                    ).get("insights"):
+                    unread.append({"name": g.get("name"),
+                                   "reason": ("Meta connection expired" if g.get("meta_token_error")
+                                              else "no figures for these dates")})
+                continue
+            s_, r_ = t.get("spend") or 0, t.get("results") or 0
+        else:
+            bucket = (fb.get("presets") or {}).get(key) or fb.get(key) or {}
+            ins = (bucket.get("metrics") or {}).get("insights") or {}
+            s_, r_ = _safe_float(ins.get("spend")) or 0, _safe_float(ins.get("results")) or 0
+        if not (s_ or r_):
+            continue
+        clients += 1
+        spend += s_
+        leads += r_
+        cur = fb.get("currency") or g.get("ad_account_currency")
+        if cur:
+            currencies.add(cur)
+        if not is_active(g):
+            paused.append({"name": g.get("name"), "spend": round(s_, 2), "leads": int(r_)})
+    mixed = len(currencies) > 1
+    return {"spend_total": None if mixed else round(spend, 2), "leads_total": int(leads), "leads_source": "meta",
+            "currency": None if mixed else (next(iter(currencies)) if currencies else None),
+            "clients_with_spend": clients, "paused_with_spend": paused, "unread": unread,
+            "partial_last_day": partial, "totals_window": {"start": start, "end": end}}
+
+
 async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sort_by=None, min_spend=None,
                               vs_previous=False, compare_with=None):
     """
