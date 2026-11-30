@@ -284,3 +284,40 @@ def test_agency_window_totals_label_what_a_page_load_cannot_read_live():
     assert (out["spend_total"], out["leads_total"]) == (50.0, 11)
     assert [p["name"] for p in out["partial_last_day"]] == ["Lizzie"]
     assert out["unread"] == [{"name": "Contoured", "reason": "Meta connection expired"}]
+
+
+# ── B6: the Calls sub-tab says how many leads were called ────────────────────
+
+async def test_call_center_returns_the_called_lead_total(mock_mongo_client, mock_db, monkeypatch):
+    """The Calls tab shows the latest N calls by design (2 pages of 15 against 3,685 calls); the response says how
+    many leads had a call in the range, and how many calls, so the tab can label its rows."""
+    import contextlib
+    from routers import hotprospector as hp
+
+    @contextlib.asynccontextmanager
+    async def fake_client():
+        yield mock_mongo_client
+
+    async def creds(user_id, mongo_client):
+        return {"api_uid": "x", "api_key": "y"}
+    monkeypatch.setattr(hp, "get_mongo_client", fake_client)
+    monkeypatch.setattr(hp, "get_hotprospector_credentials", creds)
+    # mongomock has $substr but not $substrCP; on the ASCII ISO dates the endpoint reads they are the same.
+    from mongomock import aggregate as mm
+    real = mm._Parser._handle_string_operator
+    monkeypatch.setattr(mm._Parser, "_handle_string_operator",
+                        lambda self, op, values: real(self, "$substr" if op == "$substrCP" else op, values))
+    s, e = constants.ghl_date_bounds("last_7d")
+    before = (date.fromisoformat(s) - timedelta(days=1)).isoformat()
+
+    def lead(i, *days):
+        return {"user_id": U, "ghl_location_id": "loc", "created_at": f"2026-01-{i + 1:02d}",
+                "lead_data": {"lead_id": str(i), "call_logs": [{"call_time_iso": f"{d}T10:00:00"} for d in days],
+                              "call_logs_count": len(days)}}
+    await mock_db["hotprospector_leads"].insert_many([
+        lead(0, s, e), lead(1, e), lead(2, before), lead(3), *(lead(10 + i, s) for i in range(40))])
+    out = await hp.get_hp_call_center(location_id=None, start_date=s, end_date=e, skip=0, limit=30, has_calls=True,
+                                      refresh=False, current_user=U)
+    assert out["called_leads_total"] == out["meta"]["called_leads_total"] == 42
+    assert out["calls_total"] == 2 + 1 + 40
+    assert len(out["data"]) == 30

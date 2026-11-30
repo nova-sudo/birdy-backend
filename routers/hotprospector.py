@@ -677,7 +677,7 @@ async def get_hotprospector_members(current_user: str = Depends(get_current_user
             raise HTTPException(status_code=500, detail=f"Failed to fetch members: {str(e)}")
 
 
-async def _get_windowed_leads_with_calls(leads_collection, query, start_date, end_date, skip, limit):
+async def _get_windowed_leads_with_calls(leads_collection, query, start_date, end_date, skip, limit, counts=None):
     """
     Aggregation counterpart to the find()-based path above: recompute each
     lead's windowed call_logs (same date-window semantics as _in_window —
@@ -715,6 +715,7 @@ async def _get_windowed_leads_with_calls(leads_collection, query, start_date, en
                     {"$project": {"_id": 0, "lead_data": 1, "_windowed_logs": 1, "_call_logs_count": 1}},
                 ],
                 "total": [{"$count": "count"}],
+                "calls": [{"$group": {"_id": None, "n": {"$sum": "$_call_logs_count"}}}],
             }
         },
     ]
@@ -722,6 +723,8 @@ async def _get_windowed_leads_with_calls(leads_collection, query, start_date, en
     result = await leads_collection.aggregate(pipeline).to_list(1)
     facet = result[0] if result else {"data": [], "total": []}
     total = facet["total"][0]["count"] if facet["total"] else 0
+    if counts is not None:
+        counts["calls"] = facet["calls"][0]["n"] if facet.get("calls") else 0
 
     leads = [
         {
@@ -829,6 +832,7 @@ async def get_hp_call_center(
                 query["ghl_location_id"] = location_id
 
             windowed = bool(start_date or end_date)
+            counts: dict = {}
 
             if has_calls and windowed:
                 # Windowed counts only exist after per-request filtering of each
@@ -838,7 +842,7 @@ async def get_hp_call_center(
                 # otherwise a page could come back empty while later pages still
                 # have matches.
                 total, leads = await _get_windowed_leads_with_calls(
-                    leads_collection, query, start_date, end_date, skip, limit,
+                    leads_collection, query, start_date, end_date, skip, limit, counts,
                 )
             else:
                 if has_calls:
@@ -866,8 +870,17 @@ async def get_hp_call_center(
                         lead = {**lead, "call_logs": logs, "call_logs_count": len(logs)}
                     leads.append(lead)
 
+            # The Calls tab shows the latest N calls (the owner's "recent calls" setting) out of these leads, by
+            # design: it is a feed, not the whole call log. called_leads_total says how many leads had a call in
+            # the range, so the tab can say "925 called leads" beside 30 rows (QA5 B6). Only with has_calls,
+            # when it is the count this query already made.
+            called = {}
+            if has_calls:
+                called = {"called_leads_total": total,
+                          **({"calls_total": counts["calls"]} if "calls" in counts else {})}
             return {
                 "data": leads,
+                **called,
                 "meta": {
                     "total": total,
                     "returned": len(leads),
@@ -877,6 +890,7 @@ async def get_hp_call_center(
                     "start_date": start_date,
                     "end_date": end_date,
                     "has_calls": has_calls,
+                    **called,
                 },
             }
 
