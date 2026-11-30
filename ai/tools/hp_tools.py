@@ -119,9 +119,55 @@ def not_counted_rows(groups, since: str | None, until: str | None) -> list[dict]
         calls = sum(r.get("calls") or 0 for r in rows if isinstance(r, dict) and lo <= (r.get("date") or "") <= hi) \
             if isinstance(rows, list) else 0
         if calls:
-            out.append({"client": g.get("name"), "client_group_id": g.get("id"), "calls": calls,
-                        "reason": "no call centre linked" if not has_call_centre(g) else "paused"})
+            # `name` is the round-5 field every surface reads (B1); `client` stays for round 4's readers.
+            out.append({"name": g.get("name"), "client": g.get("name"), "client_group_id": g.get("id"),
+                        "calls": calls, "reason": "no call centre linked" if not has_call_centre(g) else "paused"})
     return sorted(out, key=lambda r: -r["calls"])
+
+
+def call_window(preset) -> tuple:
+    """(since, until) a preset counts in get_call_center_stats: the server's windows (this week, last week, the
+    month to date) from window_check, every other preset from ghl_date_bounds; (None, None) is all time."""
+    from ai.tools import window_check as wc
+    from core.constants import ghl_date_bounds
+    if wc.canonical_preset(preset) in SERVER_WINDOWS:
+        return wc.preset_dates(preset)
+    try:
+        return ghl_date_bounds(preset) if preset else (None, None)
+    except Exception:
+        return None, None
+
+
+def _counted(g: dict) -> bool:
+    """In the agency call totals: active, with a call centre, and with call rows (_stats_for_window's set)."""
+    from services.call_centre import has_call_centre, is_active
+    rows = g.get("hp_daily_calls")
+    return has_call_centre(g) and is_active(g) and isinstance(rows, list) and bool(rows)
+
+
+def call_centre_counts(groups, since: str | None, until: str | None) -> dict:
+    """The client counts every call surface states for one window (QA5 B1: Bird's Eye said 19 and 20, the
+    Dashboard 18 and 19, MCP 13 with no call centre where Bird's Eye said 12), from client docs already read
+    (id, name, client_status, call_log_provider, hp_daily_calls). get_call_center_stats and /api/client-groups
+    meta both return this, so the numbers can't drift:
+      clients_with_call_centre  active clients with a call centre and call rows: the set the totals count
+      clients_with_calls        those of them with at least one call in the window
+      clients_no_call_centre    active clients set to "no call centre", whether or not they logged calls
+      not_counted               clients left out that still logged calls in the window, with why"""
+    from services.call_centre import has_call_centre, is_active
+    lo, hi = since or "", until or "9999-12-31"
+    counted = [g for g in groups if _counted(g)]
+    return {"clients_with_call_centre": len(counted),
+            "clients_with_calls": sum(1 for g in counted if _window_totals(g["hp_daily_calls"], lo, hi)["calls"]),
+            "clients_no_call_centre": sum(1 for g in groups if is_active(g) and not has_call_centre(g)),
+            "not_counted": not_counted_rows(groups, since, until)}
+
+
+async def call_centre_counts_for(db, user_id, since: str | None, until: str | None) -> dict:
+    groups = await db["client_groups"].find({"user_id": user_id}, {"_id": 0, "id": 1, "name": 1, "client_status": 1,
+                                                                   "call_log_provider": 1, "hp_daily_calls": 1}
+                                            ).to_list(None)
+    return call_centre_counts(groups, since, until)
 
 
 async def not_counted(db, user_id, since: str | None, until: str | None, group_ids=None) -> list[dict]:
@@ -256,6 +302,11 @@ async def get_call_center_stats(db, user_id, preset="last_7d", group_ids=None, s
     out = await _call_center_stats(db, user_id, preset, group_ids, start_date, end_date)
     if not isinstance(out, dict) or out.get("error"):
         return out
+    if not group_ids:
+        # The counts Bird's Eye and the Dashboard copy, from the same function as their meta (QA5 B1).
+        w = out.get("window") if isinstance(out.get("window"), dict) else {}
+        counts = await call_centre_counts_for(db, user_id, w.get("since"), w.get("until"))
+        out.update({k: v for k, v in counts.items() if k != "not_counted" or v})
     if compare_with:
         ids = [compare_with] if isinstance(compare_with, str) else list(compare_with)
         w = out.get("window") if isinstance(out.get("window"), dict) else {}
@@ -272,7 +323,20 @@ async def get_call_center_stats(db, user_id, preset="last_7d", group_ids=None, s
     if w.get("since"):
         from ai.tools.window_check import window_text
         out["window_text"] = window_text(w["since"], w["until"])   # with the partial-day note for today (D5)
-    return out
+    if isinstance(out.get("totals"), dict) and "connect_rate" in out["totals"]:
+        out["totals"]["connect_rate_rule"] = CONNECT_RATE_RULE
+    return _totals_first(out)
+
+
+CONNECT_RATE_RULE = f"answered calls (at least {ANSWERED_MIN_SECONDS}s) / calls, over the same clients and days"
+_FIRST = ("counted_line", "window_text", "totals", "window", "preset", "partial_day", "clients_with_call_centre",
+          "clients_with_calls", "clients_no_call_centre", "not_counted", "compared_clients")
+
+
+def _totals_first(out: dict) -> dict:
+    """The totals and ready lines ahead of the per-client rows (QA5 B3: the agency result was 9.3k characters, cut
+    at 8k, and the cut took `totals` with it, so the answer gave a connect rate of 30.5% where totals said 29.4%)."""
+    return {**{k: out[k] for k in _FIRST if k in out}, **{k: v for k, v in out.items() if k not in _FIRST}}
 
 
 async def _call_center_stats(db, user_id, preset="last_7d", group_ids=None, start_date=None, end_date=None):

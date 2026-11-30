@@ -82,7 +82,7 @@
 - `hp_leads_with_calls` — HP Leads With Calls [integer, higher is better] by: client; not additive
 - `hp_answered_calls` — HP Answered Calls [integer, higher is better] by: client, day; over time
 - `hp_talk_time` — HP Talk Time [decimal, higher is better] by: client, day; over time
-- `hp_connect_rate` — HP Connect Rate [percentage, higher is better] by: client; not additive
+- `hp_connect_rate` — HP Connect Rate [percentage, higher is better] by: client; over time; not additive
 - `hp_answer_rate` — HP Answer Rate [percentage, higher is better] by: client; over time; not additive
 - `conversion_rate` — Conversion Rate [percentage, higher is better] by: client; over time; not additive
 - `cost_per_lead` — Cost Per Lead [currency, lower is better] by: client; over time; not additive

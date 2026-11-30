@@ -253,7 +253,8 @@ async def _evaluate_scope(
     elif metric == "hp_answered_calls":   current_value = cc["answered_calls"]
     elif metric == "hp_talk_time":        current_value = cc["total_talk_min"]
     elif metric == "hp_connect_rate":
-        current_value = (cc["leads_with_calls"] / cc["total_leads"] * 100) if cc["total_leads"] else 0.0
+        # One connect rate everywhere (QA5 B3): answered calls (30s or more) / calls, as every call tool gives it.
+        current_value = (cc["answered_calls"] / cc["total_calls"] * 100) if cc["total_calls"] else 0.0
     elif metric == "hp_answer_rate":
         current_value = (cc["answered_calls"] / cc["total_calls"] * 100) if cc["total_calls"] else 0.0
     # ── Call Center (HotProspector) per-agent, account-wide metrics ────────────

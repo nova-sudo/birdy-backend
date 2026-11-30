@@ -180,7 +180,7 @@ async def _live_client_totals(db, user_id, start, end, ids, docs):
 DAILY_SOURCE = "daily_rows"
 
 
-def daily_window_totals(group: dict, start: str, end: str) -> dict | None:
+def daily_window_totals(group: dict, start: str, end: str, allow_partial: bool = False) -> dict | None:
     """Summed figures for [start, end] from the client's own daily Meta rows (meta_daily_spend), or None when
     those rows can't give the window exactly: written before the window's last day was over in the account's
     timezone (a partial day), rows without impressions and clicks, or rows in another currency than the cache.
@@ -197,8 +197,11 @@ def daily_window_totals(group: dict, start: str, end: str) -> dict | None:
         return None
     if at.tzinfo is None:
         at = at.replace(tzinfo=timezone.utc)
-    if account_today(group.get("ad_account_timezone"), at).isoformat() <= end:
-        return None  # the last day was still filling in when the rows were written
+    written_on = account_today(group.get("ad_account_timezone"), at).isoformat()
+    if written_on < end or (written_on == end and not allow_partial):
+        # The last day was still filling in when the rows were written (allow_partial takes those rows, written
+        # during the window's last day in the account's timezone; never rows written before that day).
+        return None
     cur = (group.get("facebook_cache") or {}).get("currency") or group.get("ad_account_currency")
     out = {k: 0.0 for k in SUM_KEYS}
     for r in rows:

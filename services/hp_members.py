@@ -183,11 +183,13 @@ async def finalize_member_yesterday(user_id, integration, mongo_client):
 
 # ── Read-time aggregation ────────────────────────────────────────────────────
 
-async def get_member_dashboard_range(user_id, start_date, end_date, integration, mongo_client):
+async def get_member_dashboard_range(user_id, start_date, end_date, integration, mongo_client, covered=None):
     """
     Aggregate per-agent metrics over [start_date, end_date] (inclusive, 'YYYY-MM-DD').
     Store serves days <= today-2; YESTERDAY and TODAY (when in range) are live-fetched.
     Returns a list of {agentId, agentName, agentEmail, dashboard:{...}}.
+    `covered`, a set when given, gets every day some agent's data came back for (the rep reconcile line names
+    the days with none, QA5 B2: the store held no rows for 26-28 Nov).
     """
     today = agency_today()
     start = start_date or date(today.year, 1, 1).isoformat()
@@ -211,13 +213,15 @@ async def get_member_dashboard_range(user_id, start_date, end_date, integration,
     if start <= store_end:
         cur = mongo_client[DB_NAME]["hotprospector_member_daily"].find(
             {"user_id": user_id, "date": {"$gte": start, "$lte": store_end}},
-            {"agentId": 1, "agentName": 1, "agentEmail": 1, "metrics": 1},
+            {"agentId": 1, "agentName": 1, "agentEmail": 1, "metrics": 1, "date": 1},
         )
         async for doc in cur:
             aid = str(doc.get("agentId") or "")
             if not aid:
                 continue
             _accumulate(_bucket(aid, doc.get("agentName"), doc.get("agentEmail"))["sums"], doc.get("metrics") or {})
+            if covered is not None and doc.get("date"):
+                covered.add(doc["date"])
 
     # Live days (yesterday + today) when they fall in the range.
     for live_day in {(today - timedelta(days=1)).isoformat(), today.isoformat()}:
@@ -229,6 +233,8 @@ async def get_member_dashboard_range(user_id, start_date, end_date, integration,
                     if not aid:
                         continue
                     _accumulate(_bucket(aid, a.get("agentName"), a.get("agentEmail"))["sums"], a)
+                    if covered is not None:
+                        covered.add(live_day)
 
     await _fill_missing_calls(user_id, start, end, agg, mongo_client)
     return [_format(aid, info["name"], info["email"], info["sums"]) for aid, info in agg.items()]
