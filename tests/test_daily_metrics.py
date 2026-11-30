@@ -6,6 +6,7 @@ Meta fetch get_metrics_by_day_windows already makes.
 """
 
 from datetime import date, timedelta
+from core.constants import agency_today
 
 import pytest
 
@@ -76,7 +77,7 @@ async def test_daily_metrics_per_client_and_combined(mock_db, fake_meta):
         {"user_id": "u1", "id": "g3", "name": "No Meta"},
     ])
     out = await mw.get_daily_metrics(mock_db, "u1", days=7)
-    today = date.today()
+    today = agency_today()
     assert out["since"] == (today - timedelta(days=7)).isoformat()
     assert out["until"] == (today - timedelta(days=1)).isoformat()
     # one fetch per client covers the range and the 7 days before it

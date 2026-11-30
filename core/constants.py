@@ -1,4 +1,21 @@
+import os as _os
 from datetime import date as _date, datetime as _datetime, timedelta
+
+# The agency's own day (QA4 D1/D2/F1): every preset window ("yesterday", "last 7 days", "last week", "this month")
+# is worked out from the date in the accounts' timezone, never the server's or the browser's clock. At 00:50 EET on
+# 30 Nov it is still 29 Nov in London, so yesterday is 28 Nov. Clients' accounts are mostly Europe/London.
+AGENCY_TZ = _os.getenv("AGENCY_TIMEZONE", "Europe/London")
+
+
+def agency_today(now=None) -> _date:
+    """Today's date in the agency's timezone (AGENCY_TZ), the day every preset window is counted from."""
+    return account_today(AGENCY_TZ, now)
+
+
+def agency_yesterday(now=None) -> _date:
+    """The last complete day in the agency's timezone: where every last_Nd window ends."""
+    return agency_today(now) - timedelta(days=1)
+
 
 # ---------------------------------------------------------------------------
 # Meta preset taxonomy
@@ -162,7 +179,7 @@ def window_range(window: dict, today: _date = None):
     `from` is None for `maximum`. Raises ValueError for an unknown preset or a
     malformed / reversed custom range.
     """
-    today = today or _date.today()
+    today = today or agency_today()
     if "preset" not in window:
         start, end = _parse_day(window.get("from")), _parse_day(window.get("to"))
         if start > end:
@@ -199,7 +216,7 @@ def previous_window(window: dict, today: _date = None):
       everything else (today, yesterday, last_Nd, custom) -> the same number of
                      days immediately before.
     """
-    today = today or _date.today()
+    today = today or agency_today()
     start, end = window_range(window, today)
     if start is None:
         return None
@@ -248,7 +265,7 @@ def ghl_date_bounds(preset_key: str, today=None):
     Returns (None, None) for 'maximum' (all-time). `today` (a date) gives the bounds as of
     that day, e.g. the ad account's own date when Meta resolved the preset.
     """
-    today = today or _date.today()
+    today = today or agency_today()
     spec = GHL_PRESET_DATE_RANGE.get(preset_key)
     if spec is None:
         return None, None
@@ -291,7 +308,7 @@ def preset_window(preset_key: str) -> dict:
     """The dates a preset covers, for a tool result to state: {preset, start, end, includes_today}.
     start is None for maximum. includes_today says the last day is today and still filling."""
     start, end = ghl_date_bounds(preset_key)
-    today = _date.today().isoformat()
+    today = agency_today().isoformat()
     end = end or today
     return {"preset": preset_key, "start": start, "end": end, "includes_today": end == today}
 
@@ -497,4 +514,5 @@ def stamp_local_day(stamp) -> str | None:
             return str(stamp)[:10] or None
     if at.tzinfo is None:
         at = at.replace(tzinfo=_tz.utc)
-    return at.astimezone().date().isoformat()
+    from zoneinfo import ZoneInfo
+    return at.astimezone(ZoneInfo(AGENCY_TZ)).date().isoformat()

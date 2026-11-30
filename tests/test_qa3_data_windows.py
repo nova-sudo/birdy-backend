@@ -9,6 +9,7 @@ serves a stale bucket's numbers under the preset's name. Meta is never called: t
 """
 
 from datetime import date, datetime, timedelta, timezone
+from core.constants import agency_today
 
 import pytest
 
@@ -18,7 +19,7 @@ from core.constants import ghl_date_bounds
 from services import full_funnel
 
 U = "u@example.com"
-YESTERDAY = (date.today() - timedelta(days=1)).isoformat()
+YESTERDAY = (agency_today() - timedelta(days=1)).isoformat()
 S7, E7 = ghl_date_bounds("last_7d")
 
 
@@ -28,10 +29,9 @@ def _days(start, n, spend):
              "results": 1, "leads": 1, "currency": "GBP"} for i in range(n)]
 
 
-# The server's own date is the reader's "today": the test accounts sit in the machine's timezone, so a bucket
-# refreshed now covers the dates the reader asks for wherever the tests run.
-_OFF = int(datetime.now().astimezone().utcoffset().total_seconds() // 3600)
-LOCAL_TZ = f"Etc/GMT{-_OFF:+d}" if _OFF else "UTC"
+# The agency's date is the reader's "today" (QA4): the test accounts sit in the agency's timezone, so a bucket
+# refreshed now covers the dates the reader asks for wherever and whenever the tests run.
+LOCAL_TZ = constants.AGENCY_TZ
 
 
 def _now_utc():
@@ -213,7 +213,7 @@ async def test_wins_are_opportunities_won_in_the_window_in_every_tool(mock_db, m
     from ai.tools import ghl_tools
     s, e = ghl_date_bounds("this_month")
     group = {"id": "lj", "ghl_location_id": "loc", "ghl_opp_cache": {
-        "updated_at": datetime.now().isoformat(), "this_month": {"won": 4, "won_revenue": 1396.0}}}
+        "updated_at": datetime.now(timezone.utc).isoformat(), "this_month": {"won": 4, "won_revenue": 1396.0}}}
     assert (await ghl_tools.wins_in_window(mock_db, U, group, s, e))["wins"] == 4
 
     async def live(db, user_id, gid, start, end):
@@ -230,7 +230,7 @@ async def test_last_week_is_monday_to_sunday_not_last_7d(mock_db, live):
     assert (out["window"]["start"], out["window"]["end"]) == (mon, sun)
     assert date.fromisoformat(mon).weekday() == 0 and date.fromisoformat(sun).weekday() == 6
     # On a Monday last week is last_7d (and the fresh bucket is right); any other day it is read for Mon-Sun.
-    assert out["groups"][0]["spend"] == (99.0 if date.today().weekday() == 0 else 49.0)
+    assert out["groups"][0]["spend"] == (99.0 if agency_today().weekday() == 0 else 49.0)
     assert summary_tools.last_week_window(date(2026, 11, 29)) == ("2026-11-16", "2026-11-22")
 
 
@@ -277,7 +277,9 @@ def test_speed_summary_covers_every_active_client_with_a_call_centre():
             {"client_group_id": "n", "name": "N", "speed_to_lead": {"leads": None}}]
     out, totals = speed_summary(rows, groups)
     assert [r["client"] for r in out] == ["A"]
-    assert totals == {"clients": 1, "leads": 10, "called": 4, "within_target": 2, "within_target_pct": 20.0}
+    assert {k: totals[k] for k in ("clients", "leads", "called", "within_target", "within_target_pct")} == \
+        {"clients": 1, "leads": 10, "called": 4, "within_target": 2, "within_target_pct": 20.0}
+    assert totals["not_called"] == 6
 
 
 # ── W7: pacing rows carry the daily budget; the counts say what isn't listed ──
@@ -364,7 +366,7 @@ def test_booking_ad_falls_back_to_the_last_touch_and_says_when_there_is_none():
 def test_an_explicit_window_ending_today_is_clamped_to_yesterday():
     from ai.tools import window_check as wc
     from ai.tools.date_args import DateArgError, parse_window, window_info
-    today = date.today()
+    today = agency_today()
     y = today - timedelta(days=1)
     s, e, _, err = wc.resolve(None, (today - timedelta(days=7)).isoformat(), today.isoformat())
     assert err is None and e == y.isoformat()
@@ -379,7 +381,7 @@ def test_an_explicit_window_ending_today_is_clamped_to_yesterday():
 
 async def test_funnel_with_an_end_of_today_serves_through_yesterday(mock_db):
     from ai.tools import period_windows as pw
-    today = date.today()
+    today = agency_today()
     a, b, err = pw.check_windows((today - timedelta(days=15)).isoformat(), (today - timedelta(days=8)).isoformat(),
                                  (today - timedelta(days=7)).isoformat(), today.isoformat())
     assert err is None and b[1] == (today - timedelta(days=1)).isoformat()

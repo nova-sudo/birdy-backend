@@ -52,6 +52,8 @@ import math
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import date, timedelta
+
+from core.constants import agency_today
 from typing import Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -520,7 +522,7 @@ async def run_queries(db, user_id: str, queries: List[dict], today: Optional[dat
     if not queries:
         return []
     groups = await load_groups(db, user_id, daily_fields=_daily_fields_for(queries))
-    engine = _Engine(groups, today or date.today())
+    engine = _Engine(groups, today or agency_today())
     frames: List[Optional[dict]] = []
     for i, query in enumerate(queries):
         try:

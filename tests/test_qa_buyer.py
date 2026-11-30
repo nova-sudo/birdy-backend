@@ -3,6 +3,7 @@
 
 import json
 from datetime import date, datetime, timedelta
+from core.constants import agency_today
 
 import pytest
 
@@ -281,7 +282,7 @@ def test_m11_fatigue_score():
 
 async def test_m11_daily_series(mock_db, meta):
     await _client(mock_db)
-    start = date.today() - timedelta(days=4)
+    start = agency_today() - timedelta(days=4)
 
     def daily(params):
         if params.get("date_preset") == "maximum":
@@ -292,7 +293,7 @@ async def test_m11_daily_series(mock_db, meta):
                  "frequency": "1.1", "actions": [{"action_type": "lead", "value": "4" if i < 2 else "1"}]}
                 for i in range(4)]
     meta.lists[f"{ACT}/insights"] = daily
-    meta.objects["a1"] = {"created_time": (date.today() - timedelta(days=70)).isoformat() + "T00:00:00+0000",
+    meta.objects["a1"] = {"created_time": (agency_today() - timedelta(days=70)).isoformat() + "T00:00:00+0000",
                           "effective_status": "ACTIVE"}
     out = await bt.get_ad_daily_series(mock_db, U, start_date=start.isoformat(),
                                        end_date=(start + timedelta(days=3)).isoformat())
@@ -327,7 +328,7 @@ async def test_m13_lead_quality_by_ad(mock_db, meta):
     await _client(mock_db)
     await mock_db[TEAM_AGENTS].insert_one({"_id": row_id("sales_coach", U), "user_id": U,
                                            "settings": {"outcomes": {"booked": {"kind": "tag", "value": "booked"}}}})
-    day = (date.today() - timedelta(days=3)).isoformat()
+    day = (agency_today() - timedelta(days=3)).isoformat()
 
     def contact(cid, tags, status, keys):
         return {"user_id": U, "client_group_id": G1, "client_group_name": "Aura", "contact_id": cid,
@@ -493,7 +494,7 @@ async def test_m15_account_health_flags(mock_db, meta):
     out = await bt.get_account_health(mock_db, U)
     [c] = out["clients"]
     issues = " | ".join(f["issue"] for f in c["flags"])
-    assert "UNSETTLED" in issues and "Spend cap 95% used" in issues and "1 ad(s) rejected" in issues
+    assert "unsettled (balance due)" in issues and "UNSETTLED" not in issues and "Spend cap 95% used" in issues and "1 ad(s) rejected" in issues
     assert "Learning Limited" in issues and not c["healthy"]
     assert c["ads_needing_attention"][0]["review_feedback"] == ["Personal attributes: Ad implies..."]
     assert [s["id"] for s in c["adsets_with_issues"]] == ["s1"] and c["account"]["funding"] == "Visa *1234"
@@ -506,7 +507,7 @@ async def test_m15_disabled_account_and_dead_token(mock_db, meta):
     meta.fail["me"] = mb.MetaError("expired", code=190)
     out = await bt.get_account_health(mock_db, U)
     assert out["owner_login"]["valid"] is False
-    assert any("DISABLED (RISK_PAYMENT)" in f["issue"] for f in out["clients"][0]["flags"])
+    assert any("disabled (payment risk)" in f["issue"] for f in out["clients"][0]["flags"])
 
 
 # ── registration ─────────────────────────────────────────────────────────────

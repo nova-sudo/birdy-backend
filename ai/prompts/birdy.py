@@ -1,4 +1,5 @@
 import re
+from core.constants import agency_today
 from datetime import date
 
 from ai.prompts.rich_output import with_rich_output
@@ -35,8 +36,8 @@ def get_system_prompt(tools=None, *, for_screen: bool = True) -> str:
     """Birdy's general prompt. `tools` (an agent run's offered tool names) leaves out the guide lines
     for tools it doesn't have. `for_screen=False` (a delegated run, whose answer goes to another agent)
     leaves out the chat's status, form and visual blocks, which only a screen can show."""
-    today = date.today().isoformat()
-    weekday = date.today().strftime("%A")
+    today = agency_today().isoformat()
+    weekday = agency_today().strftime("%A")
     prompt = f"""You are Birdy AI, an intelligent marketing data assistant. You help users analyze their Facebook Ads and GoHighLevel (GHL) marketing data.
 
 Today's date is {weekday} {today}. Use this for any relative-date reasoning. Any year ≤ {today[:4]} is historical, NOT the future.

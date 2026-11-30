@@ -116,7 +116,8 @@ def preset_date_bounds(preset_key: str):
     from datetime import date as _date, timedelta as _td
     from core.constants import GHL_PRESET_DATE_RANGE
 
-    today = _date.today()
+    from core.constants import agency_today
+    today = agency_today()
     spec = GHL_PRESET_DATE_RANGE.get(preset_key)
     if spec is None:
         return None, None

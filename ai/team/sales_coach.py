@@ -256,6 +256,7 @@ async def _speed(db, user_id: str, group: dict, target_minutes, start, end) -> d
         if target_minutes:
             out.update(target_minutes=target_minutes, within_target=0, within_target_pct=0.0, meets_target=False)
         return {**out, "note": f"none of the {leads} leads added in this period has had an outbound call yet"}
+    out["_seconds"] = list(seconds)   # for the agency p90 (speed_summary); removed before the result is returned
     median, p90 = _quantile(seconds, 0.5) / 60, _quantile(seconds, 0.9) / 60
     out.update({"median": _hm(median), "median_minutes": round(median, 1), "p90": _hm(p90),
                 "p90_minutes": round(p90, 1), "n": len(seconds)})
@@ -398,6 +399,10 @@ async def get_sales_outcomes(db, user_id, group_ids=None, preset=DEFAULT_PRESET,
               "spend_per_booked": round(spend_total / booked_total, 2) if booked_total else None,
               "currency": currencies.pop() if len(currencies) == 1 else None}
     speed_rows, speed_totals = speed_summary(rows, groups)
+    for r in rows:
+        for sp in (r.get("speed_to_lead"), (r.get("previous") or {}).get("speed_to_lead")):
+            if isinstance(sp, dict):
+                sp.pop("_seconds", None)
     out = {
         "preset": None if explicit else preset, "window": {"start": start, "end": end}, "totals": totals,
         "speed_summary": speed_rows, "speed_totals": speed_totals,
@@ -424,19 +429,26 @@ def speed_summary(rows: list[dict], groups: list[dict]) -> tuple[list[dict], dic
     the totals over all of them: within_target_pct is out of every lead added, called or not."""
     from services.call_centre import has_call_centre
     linked = {g["id"] for g in groups if g.get("ghl_location_id") and has_call_centre(g)}
-    out, leads, called, within = [], 0, 0, 0
+    out, leads, called, within, seconds = [], 0, 0, 0, []
     for r in rows:
         if r["client_group_id"] not in linked:
             continue
         sp = r.get("speed_to_lead") or {}
+        # p90 and the not-called count on every row (QA4 D10), not only in the client detail.
         out.append({"client": r.get("name"), "leads": sp.get("leads"), "called": sp.get("leads_called"),
-                    "median": sp.get("median"), "within_target_pct": sp.get("within_target_pct")})
+                    "not_called": sp.get("leads_not_called"), "median": sp.get("median"), "p90": sp.get("p90"),
+                    "within_target_pct": sp.get("within_target_pct")})
         leads += sp.get("leads") or 0
         called += sp.get("leads_called") or 0
         within += sp.get("within_target") or 0
+        seconds.extend(sp.get("_seconds") or [])
     out.sort(key=lambda x: (x["within_target_pct"] is None, x["within_target_pct"] or 0))
-    return out, {"clients": len(out), "leads": leads, "called": called, "within_target": within,
-                 "within_target_pct": round(100 * within / leads, 1) if leads else None}
+    totals = {"clients": len(out), "leads": leads, "called": called, "not_called": leads - called,
+              "within_target": within, "within_target_pct": round(100 * within / leads, 1) if leads else None}
+    if seconds:
+        totals["median"] = _hm(_quantile(seconds, 0.5) / 60)
+        totals["p90"] = _hm(_quantile(seconds, 0.9) / 60)
+    return out, totals
 
 
 def _fit(out: dict) -> dict:

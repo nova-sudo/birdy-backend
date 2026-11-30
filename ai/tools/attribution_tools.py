@@ -40,7 +40,8 @@ async def get_closes_by_ad(db, user_id, mongo_client=None, level="ad", start_dat
         return {"ok": False, "error": f"level must be one of {sorted(_LEVELS)}"}
     rollup_key, id_field, name_field, parent_fields, cache_level = _LEVELS[level]
 
-    end_date = end_date or date.today().isoformat()
+    from core.constants import agency_today
+    end_date = end_date or agency_today().isoformat()
     if not start_date:
         try:
             start_date = (date.fromisoformat(end_date) - timedelta(days=DEFAULT_DAYS - 1)).isoformat()

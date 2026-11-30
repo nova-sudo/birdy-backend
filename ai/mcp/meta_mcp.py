@@ -118,3 +118,33 @@ async def get_facebook_leads(
 
     return await meta_tools.get_facebook_leads(
         db, user_id, start_date=start_date, end_date=end_date, limit=limit, group_ids=group_ids)
+
+
+@mcp.tool(**READ)
+async def get_top_ads(
+    metric: str = "spend",
+    limit: int = 5,
+    preset: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    group_ids: list[str] | None = None,
+    min_spend: float | None = None,
+) -> dict:
+    """The top N ads by one metric across every client: spend, leads, ctr, impressions or clicks highest first; cpl or cpm lowest first among ads with at least min_spend (default 20) and, for cpl, a lead. Every ad with spend in the window is ranked, not only kill / scale candidates. Returns ads (rank, ad, client, value_text, spend, leads, cpl), a ready `table` and `answer_line`, and the window (window_text).
+
+    Use it for "top 5 ads by spend", "best ads by CPL", "which ads got the most leads".
+
+    Args:
+        metric: spend (default), leads, cpl, ctr, cpm, impressions or clicks.
+        limit: How many ads, 1 to 25. Default 5.
+        preset: The window by name, worked out by the server: last_7d (default), yesterday, last_14d, last_30d,
+            last_week, this_week, mtd / this_month, last_month. Use it instead of dates.
+        start_date: Start date, YYYY-MM-DD (instead of preset).
+        end_date: End date, YYYY-MM-DD (inclusive).
+        group_ids: Only these client group ids. Omit for every client.
+        min_spend: Leave out ads below this spend.
+    """
+    from ai.tools.buyer_tools import dated, get_top_ads as _top
+    db = get_db(get_shared_mongo_client())
+    return await dated(_top)(db, _current_user_id(), metric=metric, limit=limit, preset=preset,
+                             start_date=start_date, end_date=end_date, group_ids=group_ids, min_spend=min_spend)

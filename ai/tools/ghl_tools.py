@@ -331,7 +331,6 @@ async def wins_in_window(db, user_id, group: dict, start: str, end: str, live: b
     are won now, check_targets the opportunities won in the month). From the cached preset when its dates are the
     window and it was computed today, else GoHighLevel live (`live`), else {wins: None, source: reason}."""
     from core.constants import META_CACHE_PRESETS, ghl_date_bounds
-    from datetime import date as _d
     if not group.get("ghl_location_id"):
         return {"wins": None, "won_revenue": None, "source": "no GoHighLevel location linked"}
     cache = group.get("ghl_opp_cache")
@@ -339,7 +338,8 @@ async def wins_in_window(db, user_id, group: dict, start: str, end: str, live: b
         g = await db["client_groups"].find_one({"user_id": user_id, "id": group["id"]}, {"_id": 0, "ghl_opp_cache": 1})
         cache = (g or {}).get("ghl_opp_cache") or {}
     from core.constants import stamp_local_day
-    fresh = stamp_local_day(cache.get("updated_at")) == _d.today().isoformat()
+    from core.constants import agency_today
+    fresh = stamp_local_day(cache.get("updated_at")) == agency_today().isoformat()
     for preset in META_CACHE_PRESETS:
         if fresh and preset != "maximum" and ghl_date_bounds(preset) == (start, end) and isinstance(cache.get(preset), dict):
             b = cache[preset]

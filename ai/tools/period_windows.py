@@ -44,7 +44,8 @@ def month_to_date_pair(today: date | None = None) -> tuple[tuple[str, str], tupl
     month (1-31 Mar against 1-28 Feb). On the 1st, yesterday is the last day of the previous month, so the pair
     is that whole month against the same days of the month before it."""
     import calendar
-    today = today or date.today()
+    from core.constants import agency_today
+    today = today or agency_today()
     end = today - timedelta(days=1)
     start = end.replace(day=1)
     prev_last = start - timedelta(days=1)
@@ -103,16 +104,33 @@ def change(now: dict | None, before: dict | None) -> dict | None:
     missing; spend_stopped when spend went to zero; new when there was no spend before."""
     if now is None or before is None:
         return None
+    stopped = bool(before["spend"] > 0 and now["spend"] <= 0)
     out = {
         "leads_pct": _pct(now["leads"], before["leads"]),
         "cpl_pct": _pct(now["cpl"], before["cpl"]),
-        "spend_pct": _pct(now["spend"], before["spend"]),
-        "spend_stopped": bool(before["spend"] > 0 and now["spend"] <= 0),
+        # Spend that went to zero is "stopped", never "-100%" (QA4 D13, the A2 format rule).
+        "spend_pct": None if stopped else _pct(now["spend"], before["spend"]),
+        "spend_stopped": stopped,
         "leads_delta": round(now["leads"] - before["leads"], 2),
     }
     if before["spend"] <= 0 and now["spend"] > 0:
         out["new"] = True
+    out.update({"leads_text": pct_text(now["leads"], before["leads"]),
+                "cpl_text": pct_text(now["cpl"], before["cpl"]),
+                "spend_text": pct_text(now["spend"], before["spend"], stopped_word=True)})
     return out
+
+
+def pct_text(now, before, stopped_word: bool = False) -> str:
+    """A change as the answer writes it: '+12%', '-4%', 'stopped' (spend that went to zero, with stopped_word),
+    'new' (nothing before), 'n/a'."""
+    if now is None or before is None:
+        return "n/a"
+    if stopped_word and before > 0 and now <= 0:
+        return "stopped"
+    if not before:
+        return "new" if now else "n/a"
+    return f"{100 * (now - before) / before:+.0f}%"
 
 
 async def _group_docs(db, user_id, group_ids, presets):
@@ -348,8 +366,10 @@ def _compare_row(t: dict | None) -> dict | None:
             "cpc": round(t["spend"] / t["clicks"], 2) if t["clicks"] else None}
 
 
-def check_windows(start_a, end_a, start_b, end_b):
-    """((start_a, end_a), (start_b, end_b), None) or (None, None, error). Window a is the earlier one."""
+def check_windows(start_a, end_a, start_b, end_b, allow_today: bool = False):
+    """((start_a, end_a), (start_b, end_b), None) or (None, None, error), ordered so window a is the earlier one.
+    Each ends yesterday at the latest (QA3 W14) unless allow_today (a named window that is today so far). Windows
+    that share days are returned as they are: the caller moves them apart (window_check.separate_windows, QA4 D3)."""
     try:
         a = (date.fromisoformat(start_a), date.fromisoformat(end_a))
         b = (date.fromisoformat(start_b), date.fromisoformat(end_b))
@@ -357,20 +377,16 @@ def check_windows(start_a, end_a, start_b, end_b):
         return None, None, "start_a, end_a, start_b and end_b must all be YYYY-MM-DD."
     if a[0] > a[1] or b[0] > b[1]:
         return None, None, "Each window's start must be on or before its end."
-    # Each ends yesterday at the latest (QA3 W14); the later window's note is kept for the header.
-    from ai.tools.window_check import clamp
-    a0, a1, _, err_a = clamp(a[0], a[1])
-    b0, b1, _, err_b = clamp(b[0], b[1])
-    if err_a or err_b:
-        return None, None, err_a or err_b
-    a, b = (a0, a1), (b0, b1)
-    start_a, end_a, start_b, end_b = a0.isoformat(), a1.isoformat(), b0.isoformat(), b1.isoformat()
-    if a[0] <= b[1] and b[0] <= a[1]:
-        prev = previous_window(start_b, end_b)
-        return None, None, (f"The windows overlap ({start_a}..{end_a} and {start_b}..{end_b}), so the change would "
-                            f"count the same days twice. For {start_b}..{end_b} against the same number of days "
-                            f"just before, use start_a={prev[0]}, end_a={prev[1]}.")
-    return (start_a, end_a), (start_b, end_b), None
+    if not allow_today:
+        from ai.tools.window_check import clamp
+        a0, a1, _, err_a = clamp(a[0], a[1])
+        b0, b1, _, err_b = clamp(b[0], b[1])
+        if err_a or err_b:
+            return None, None, err_a or err_b
+        a, b = (a0, a1), (b0, b1)
+    if (b[1], b[0]) < (a[1], a[0]):
+        a, b = b, a
+    return (a[0].isoformat(), a[1].isoformat()), (b[0].isoformat(), b[1].isoformat()), None
 
 
 async def window_pair(db, user_id, a: tuple, b: tuple, group_ids=None):

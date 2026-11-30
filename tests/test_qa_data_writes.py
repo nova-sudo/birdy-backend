@@ -85,7 +85,7 @@ async def test_alert_periods_are_mapped_and_all_clients_is_stated(mock_db):
                                           period="last_7d")
     assert out["fields"]["condition"]["period"] == "week"
     assert out["preview"]["covers"].startswith("all 2 active clients")
-    assert "last_7d" in out["preview"]["period_note"]
+    assert out["preview"]["period_note"] == "Saved as a weekly check (last 7 days)."   # plain words (QA4 D8)
     bad = await alert_tools.prepare_alert(mock_db, U, name="CPL", metric="cpl", operator="gt", value=7,
                                           period="fortnight")
     assert "Invalid period" in bad["error"]

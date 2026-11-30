@@ -1,6 +1,7 @@
 """Attribution MCP tools (ai/mcp/attribution_mcp.py): status, leads_by_ad, funnel, attribution_overview."""
 
 from datetime import datetime, timedelta
+from core.constants import agency_yesterday
 
 import pytest
 from fastmcp.exceptions import ToolError
@@ -116,7 +117,7 @@ async def test_funnel_defaults_to_the_last_7_full_days(mock_db, alice):
     out = await t.funnel.fn(client="g1")
     assert out["applicable"] is True
     s, e = datetime.fromisoformat(out["start"]), datetime.fromisoformat(out["end"])
-    assert (e - s).days == 6 and e.date() == (datetime.now() - timedelta(days=1)).date()
+    assert (e - s).days == 6 and e.date() == agency_yesterday()
 
 
 async def test_attribution_overview_only_callers_groups(mock_db, alice):

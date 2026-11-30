@@ -5,6 +5,7 @@ GoHighLevel service / helper functions extracted from main.py.
 """
 
 import asyncio
+from core.constants import agency_today
 import logging
 import uuid
 from collections import Counter
@@ -92,7 +93,7 @@ async def cache_ghl_opp_stats_all_presets(
     # the month → previous Sunday), so health does not compare expected closes
     # through Sunday with actual closes through "now".
     from services.client_health import health_window_bounds
-    hw_start, hw_through = health_window_bounds(date.today())
+    hw_start, hw_through = health_window_bounds(agency_today())
     update_fields["ghl_opp_cache.health_window"] = {
         "through": hw_through.isoformat(),
         **compute_opp_stats(opps, hw_start.isoformat(), hw_through.isoformat()),

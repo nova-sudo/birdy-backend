@@ -6,6 +6,7 @@ no model, Whisper, Hot Prospector or Slack call is made (the model is a fake, th
 """
 
 import json
+from core.constants import agency_today
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
@@ -20,7 +21,7 @@ from services import call_grading as cg
 
 U = "owner@example.com"
 G1, G2, G3 = "g1", "g2", "g3"
-TODAY = date.today()
+TODAY = agency_today()
 
 
 def _d(n: int) -> str:

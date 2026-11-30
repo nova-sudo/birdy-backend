@@ -31,7 +31,8 @@ def parse_day(value, name: str) -> date:
 def parse_window(start_date, end_date, *, today: date | None = None, name: str = "") -> tuple[date, date]:
     """(start, end), both inclusive. end defaults to start (one day). Refuses windows that end before they
     start, start after today, or are longer than MAX_WINDOW_DAYS."""
-    today = today or date.today()
+    from core.constants import agency_today
+    today = today or agency_today()
     label = f"{name} " if name else ""
     start = parse_day(start_date, f"{label}start_date")
     end = parse_day(end_date, f"{label}end_date") if end_date not in (None, "") else start
@@ -55,7 +56,8 @@ def describe(d: date) -> str:
 
 
 def window_info(start: date, end: date, today: date | None = None) -> dict:
-    today = today or date.today()
+    from core.constants import agency_today
+    today = today or agency_today()
     out = {"since": start.isoformat(), "until": end.isoformat(), "from": describe(start), "to": describe(end),
            "days": (end - start).days + 1}
     if end >= today:

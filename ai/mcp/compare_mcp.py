@@ -33,10 +33,14 @@ _COMPARE_METRICS = [
 ]
 
 _COMPARE_PERIODS_DESCRIPTION = (
-    "Compare two periods per client with absolute and percentage change for each metric: two date presets "
-    "(preset_a the baseline, preset_b the comparison), or two explicit windows (start_a..end_a the earlier "
-    "baseline, start_b..end_b the later one), which must not overlap. For 'last 7 days vs the 7 before' pass the "
-    "two 7-day windows. "
+    "Compare two periods per client with absolute and percentage change for each metric. Name the window with "
+    "`period` and the server picks both windows: period='mtd' (or 'this_month_vs_last') for 'this month so far vs "
+    "last month' (1st to yesterday against the same days of last month), 'last_week' for last week (Mon-Sun) vs "
+    "the week before, 'this_week' for this week so far vs the same days last week, 'last_7d' for the last 7 days "
+    "vs the 7 before. Never work the dates out yourself. Two presets (preset_a the baseline, preset_b the "
+    "comparison) or two explicit windows (start_a..end_a, start_b..end_b) also work; windows that share days are "
+    "never compared: the later one is compared with the window just before it, and `note` says so. Quote the "
+    "dates from label_a / label_b / dates_line. "
     "Use when the user says 'vs', 'compared to', 'change from', etc. "
     "cpl is spend / results (Meta's lead count), the same CPL every other tool gives; total_leads is the "
     "leads Birdy collected, which can differ by a few. "
@@ -96,15 +100,25 @@ def _compute_changes(a: dict, b: dict) -> dict:
                 pct = round((delta / val_a) * 100, 2)
 
         changes[key] = {"value_a": val_a, "value_b": val_b, "delta": delta, "pct_change": pct}
+        if key == "spend" and val_a and val_a > 0 and val_b is not None and val_b <= 0:
+            # Spend that went to zero is "stopped", never "-100%" (QA4 D13).
+            changes[key].update(pct_change=None, stopped=True, text="stopped")
+        elif val_a is not None and val_b is not None:
+            from ai.tools.period_windows import pct_text
+            changes[key]["text"] = pct_text(val_b, val_a)
     return changes
 
 
 @mcp.tool(description=_COMPARE_PERIODS_DESCRIPTION, **READ, meta=card("scorecard"))
 async def compare_periods(preset_a: str | None = None, preset_b: str | None = None,
                           group_ids: list[str] | None = None, start_a: str | None = None, end_a: str | None = None,
-                          start_b: str | None = None, end_b: str | None = None) -> dict:
+                          start_b: str | None = None, end_b: str | None = None,
+                          period: str | None = None) -> dict:
     """
     Args:
+        period: One window by name, compared with the window before it, both worked out by the server: mtd or
+            this_month_vs_last (this month so far vs the same days of last month), last_week, this_week,
+            last_7d, last_14d, last_30d, last_month, yesterday, today. Use it instead of presets or dates.
         preset_a: Baseline (older) preset.
         preset_b: Comparison (current) preset.
         group_ids: Filter to specific group IDs. Omit for all groups.
@@ -119,7 +133,8 @@ async def compare_periods(preset_a: str | None = None, preset_b: str | None = No
 
     # Rows for two presets or two explicit windows (one copy, ai/tools/compare_tools.gather_pair).
     from ai.tools.compare_tools import gather_pair, window_text_for
-    rows, header, err = await gather_pair(db, user_id, preset_a, preset_b, group_ids, start_a, end_a, start_b, end_b)
+    rows, header, err = await gather_pair(db, user_id, preset_a, preset_b, group_ids, start_a, end_a, start_b, end_b,
+                                          period=period)
     if err:
         return {"error": err}
 

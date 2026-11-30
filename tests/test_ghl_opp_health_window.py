@@ -31,6 +31,7 @@ async def test_refresh_stores_closes_through_the_previous_sunday(mock_mongo_clie
 
     monkeypatch.setattr(ghl_service.ghl_integration, "fetch_all_opportunities", fake_fetch)
     monkeypatch.setattr(ghl_service, "date", _FixedDate)
+    monkeypatch.setattr(ghl_service, "agency_today", _FixedDate.today)   # the agency's day (QA4)
     await mock_db["client_groups"].insert_one({"id": "g1"})
 
     await ghl_service.cache_ghl_opp_stats_all_presets("g1", "loc", "tok", mock_mongo_client)

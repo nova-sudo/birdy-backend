@@ -61,6 +61,11 @@ PERIOD_ALIASES = {
 }
 
 
+# How each saved period reads on a card.
+PERIOD_WORDS = {"today": "a check on today so far", "day": "a daily check (yesterday)",
+                "week": "a weekly check (last 7 days)", "month": "a monthly check (last 30 days)"}
+
+
 def new_alert_id() -> str:
     """An opaque id: alert ids used to carry the owner's email (alert_<email>_<ms>), which then showed up
     in links and logs (O20). Existing ids keep working; nothing parses them."""
@@ -139,7 +144,8 @@ async def prepare_alert(
     if fields["tracking_mode"] != "total":
         preview["tracking_mode"] = fields["tracking_mode"]
     if asked_period != period:
-        preview["period_note"] = f"Period '{asked_period}' is saved as '{period}'."
+        # Plain words (QA4 D8: the card showed "Period 'last_7d' is saved as 'week'").
+        preview["period_note"] = f"Saved as {PERIOD_WORDS[period]}."
     return {"fields": fields, "preview": preview}
 
 

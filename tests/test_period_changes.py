@@ -152,16 +152,27 @@ async def test_compare_periods_explicit_windows(mock_db, no_live):
     assert out["window_a"]["source"] == pw.DIFF_SOURCE and out["window_b"]["source"] == "cache:last_7d"
 
 
-async def test_compare_periods_refuses_overlapping_windows():
-    out = await compare_tools.compare_periods(None, U, start_a="2026-11-15", end_a="2026-11-28",
-                                              start_b="2026-11-22", end_b="2026-11-28")
-    assert "overlap" in out["error"] and "start_a=2026-11-15, end_a=2026-11-21" in out["error"]
+async def test_compare_periods_moves_overlapping_windows_apart(mock_db, no_live):
+    # QA4 D3: windows that share days are never compared; the later one is set against the days just before it.
+    await mock_db["client_groups"].insert_one(_group("g1", "Acme", _ins(150, 10), _ins(250, 30)))
+    s7, e7 = ghl_date_bounds("last_7d")
+    s14, _ = ghl_date_bounds("last_14d")
+    ps, pe = pw.previous_window(s7, e7)
+    out = await compare_tools.compare_periods(mock_db, U, start_a=s14, end_a=e7, start_b=s7, end_b=e7)
+    assert (out["window_a"]["start"], out["window_a"]["end"]) == (ps, pe)
+    assert (out["window_b"]["start"], out["window_b"]["end"]) == (s7, e7)
+    assert "share days" in out["note"] and out["windows_moved"] is True
+    assert out["groups"][0]["changes"]["results"]["pct_change"] == -50.0
 
 
-async def test_compare_periods_warns_on_overlapping_presets(mock_db):
+async def test_compare_periods_moves_overlapping_presets_apart(mock_db, no_live):
     await mock_db["client_groups"].insert_one(_group("g1", "Acme", _ins(150, 10), _ins(250, 30)))
     out = await compare_tools.compare_periods(mock_db, U, "last_14d", "last_7d")
-    assert "overlap" in out["warning"]
+    s7, e7 = ghl_date_bounds("last_7d")
+    assert (out["window_b"]["start"], out["window_b"]["end"]) == (s7, e7)
+    assert out["window_a"]["end"] < s7 and "share days" in out["note"]
+    # 20 leads in the 7 days before (30 in 14 minus 10 in 7) against 10 now: the real change, never 30 -> 10.
+    assert out["groups"][0]["changes"]["results"]["pct_change"] == -50.0
 
 
 async def test_mcp_compare_periods_takes_windows(mock_db, set_current_user, no_live):

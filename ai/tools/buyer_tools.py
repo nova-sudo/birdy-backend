@@ -87,7 +87,8 @@ def _fail(error: str, **kw) -> dict:
 
 def window(start_date, end_date, default_days: int = DEFAULT_DAYS, max_days: int = MAX_DAYS):
     """(start, end) ISO strings or an error string. End defaults to yesterday (today is partial)."""
-    today = date.today()
+    from core.constants import agency_today
+    today = agency_today()
     try:
         end = date.fromisoformat(end_date) if end_date else today - timedelta(days=1)
         start = date.fromisoformat(start_date) if start_date else end - timedelta(days=default_days - 1)
@@ -186,7 +187,7 @@ async def _meta_daily_budgets(db, user_id, mongo_client, groups) -> tuple[dict, 
                     "fields": _PACING_FIELDS,
                     **mb.filtering(mb.campaign_scope(g, "id"), ("effective_status", "IN", ["ACTIVE"]))}, token)
             except mb.MetaError as e:
-                return g["id"], {"error": e.message}
+                return g["id"], {"error": _short_error(e.message)}
             except Exception as e:  # one account must not sink the read
                 return g["id"], {"error": str(e)[:120]}
         b = daily_budget_of(rows, cur)
@@ -203,7 +204,8 @@ async def budget_pacing(db, user_id, mongo_client=None, group_ids=None, read_met
     import calendar
     from ai.mcp.pacing_mcp import PRESET, pace_row
     from ai.tools.derived_metrics import _safe_float
-    today = datetime.now(timezone.utc).date()
+    from core.constants import agency_today
+    today = agency_today()
     days = calendar.monthrange(today.year, today.month)[1]
     q = {"user_id": user_id}
     if group_ids:
@@ -243,6 +245,10 @@ async def budget_pacing(db, user_id, mongo_client=None, group_ids=None, read_met
         if budget:
             compact["budget_text"] = _money_text(budget, cur_code)
             compact["daily_budget_text"] = _money_text(daily, cur_code)
+        if budget:
+            compact["expected_by_now"] = round(budget * row["expected_pct"] / 100, 2)
+            compact["expected_by_now_text"] = _money_text(compact["expected_by_now"], cur_code)
+        compact["spend_text"] = _money_text(row["spend"], cur_code)
         if row["status"] == "over" and budget:
             # Over pace: how far ahead of the month's share of the budget, in money (W7).
             ahead = round(row["spend"] - budget * ((today.day - 0.5) / days), 2)
@@ -256,7 +262,10 @@ async def budget_pacing(db, user_id, mongo_client=None, group_ids=None, read_met
     clients.sort(key=lambda c: (c["budget"] is None, -((c["used_pct"] or 0) - expected), -c["spend"]))
     with_budget = [c for c in clients if c["budget"]]
     # Short rows (the whole agency has to fit one result): nulls left out, one currency stated once.
-    shown = [{k: v for k, v in c.items() if v is not None and not (k == "currency" and len(currencies) == 1)}
+    # The money texts and expected-by-now figures live in `table`; the rows stay short.
+    _table_only = ("spend_text", "expected_by_now", "expected_by_now_text", "daily_budget_text", "ahead_of_pace_text")
+    shown = [{k: v for k, v in c.items() if v is not None and k not in _table_only
+              and not (k == "currency" and len(currencies) == 1)}
              for c in clients[:PACING_ROWS]]
     out = {
         **({"currency": next(iter(currencies))} if len(currencies) == 1 else {}),
@@ -284,9 +293,58 @@ async def budget_pacing(db, user_id, mongo_client=None, group_ids=None, read_met
         out["more"] = f"{len(clients) - len(shown)} more clients are counted in summary; pass group_ids to list them."
         out["not_listed"] = hidden
     out["summary_line"] = line
+    out["bucket_line"] = line
+    # The answer's table and first line, ready to copy (QA4 D7: the reply had no daily budgets and showed "105.4%"
+    # under "Change in spend"). The AGENT side swaps them in.
+    from ai.tools.window_check import window_text
+    out["window_text"] = window_text(out["window"]["start"], out["window"]["end"])   # says today is partial
+    out["table"] = pacing_table(clients[:PACING_ROWS])
+    out["answer_line"] = pacing_answer_line(clients, today)
     if meta_error:
         out["meta_note"] = f"Meta budgets were not read ({meta_error}); only monthly targets count."
     return out
+
+
+_PACE_WORDS = {"over": "Over", "under": "Under", "on_pace": "On pace", "no_budget": "No budget"}
+
+
+def pace_text(c: dict) -> str:
+    """'Over · 132%' (spent MTD as a share of expected by now), 'On pace · 98%', 'No budget'."""
+    word = _PACE_WORDS.get(c.get("status"), c.get("status") or "—")
+    if c.get("budget") and c.get("expected_by_now"):
+        return f"{word} · {100 * c['spend'] / c['expected_by_now']:.0f}%"
+    return word
+
+
+def pacing_table(clients: list) -> str:
+    """Client | Daily budget | Spent MTD | Expected by now | Pace, as markdown, in the order given."""
+    lines = ["| Client | Daily budget | Spent MTD | Expected by now | Pace (spent / expected) |", "|---|---|---|---|---|"]
+    for c in clients:
+        lines.append(f"| {c['client']['name']} | {c.get('daily_budget_text') or '—'} | {c.get('spend_text') or '—'} "
+                     f"| {c.get('expected_by_now_text') or '—'} | {pace_text(c)} |")
+    return "\n".join(lines)
+
+
+def pacing_answer_line(clients: list, today) -> str:
+    """The bold first line: who is over pace, with money, else who is under, else all on pace."""
+    over = [c for c in clients if c["status"] == "over"]
+    under = [c for c in clients if c["status"] == "under"]
+    month = today.strftime("%B")
+
+    def who(cs):
+        return "; ".join(f"{c['client']['name']} ({c.get('spend_text')} of {c.get('expected_by_now_text')} expected)"
+                         for c in cs[:3]) + ("; …" if len(cs) > 3 else "")
+    if over:
+        n = len(over)
+        line = f"**{n} client{'s are' if n != 1 else ' is'} over pace for {month}:** {who(over)}."
+        if under:
+            line += f" {len(under)} under pace."
+        return line
+    if under:
+        n = len(under)
+        return f"**No client is over pace for {month};** {n} under pace: {who(under)}."
+    with_budget = sum(1 for c in clients if c.get("budget"))
+    return f"**All {with_budget} clients with a budget are on pace for {month}.**"
 
 
 async def get_budget_pacing(db, user_id, mongo_client=None, group_ids=None, **_):
@@ -407,7 +465,7 @@ async def get_budgets(db, user_id, mongo_client=None, level="adset", group_ids=N
                     **mb.filtering(mb.campaign_scope(g), ("effective_status", "IN", statuses))}, token)
                 items = [adset_budget_row(r, cur) for r in rows]
         except mb.MetaError as e:
-            errors.append({"client": _client(g), "error": e.message})
+            errors.append({"client": _client(g), "error": _short_error(e.message)})
             continue
         # Every row carries its own spend for the window, CBO ad sets too (D2: they showed only "the
         # campaign holds the budget" and no spend, though Meta had 90.97 + 25.64 on them).
@@ -415,7 +473,7 @@ async def get_budgets(db, user_id, mongo_client=None, level="adset", group_ids=N
             spend = await _window_spend(g, token, level, start, end)
         except mb.MetaError as e:
             spend = None
-            errors.append({"client": _client(g), "error": f"spend not read: {e.message}"})
+            errors.append({"client": _client(g), "error": f"spend not read: {_short_error(e.message)}"})
         for i in items:
             if spend is not None:
                 i.update(spend.get(str(i["id"])) or {"spend": 0.0, "impressions": 0, "leads": 0})
@@ -529,7 +587,7 @@ async def get_ad_daily_series(db, user_id, mongo_client=None, group_ids=None, st
                 "fields": "ad_id,ad_name,adset_name,campaign_name,spend,impressions,reach,inline_link_clicks,"
                           "frequency,actions,date_start"}, token, max_pages=10)
         except mb.MetaError as e:
-            errors.append({"client": _client(g), "error": e.message})
+            errors.append({"client": _client(g), "error": _short_error(e.message)})
             continue
         by_ad: dict[str, dict] = {}
         for r in daily:
@@ -551,8 +609,9 @@ async def get_ad_daily_series(db, user_id, mongo_client=None, group_ids=None, st
                     lifetime[r.get("ad_id")] = r
                 meta = await mb.graph_get("", {"ids": ",".join(ids), "fields": "created_time,effective_status"}, token)
             except mb.MetaError as e:
-                errors.append({"client": _client(g), "error": f"lifetime frequency / creative age: {e.message}"})
-        today = date.today()
+                errors.append({"client": _client(g), "error": f"lifetime frequency / creative age: {_short_error(e.message)}"})
+        from core.constants import agency_today
+        today = agency_today()
         rows = []
         for a in ads:
             a["days"].sort(key=lambda d: d["date"] or "")
@@ -898,7 +957,7 @@ async def get_breakdowns(db, user_id, mongo_client=None, breakdown="age", level=
                 "level": level, "breakdowns": BREAKDOWNS[breakdown], "fields": fields, **_time_range(start, end),
                 **mb.filtering(mb.campaign_scope(g))}, token, max_pages=10)
         except mb.MetaError as e:
-            errors.append({"client": _client(g), "error": e.message})
+            errors.append({"client": _client(g), "error": _short_error(e.message)})
             continue
         total = sum(mb.num(r.get("spend")) for r in rows) or 0.0
         shaped = []
@@ -949,9 +1008,11 @@ def account_flags(acc: dict, cur) -> tuple[dict, list[dict]]:
     # (QA3 W8: Aura's £55.40 was a "payment problem"); only a failed payment (grace period), a disabled account or
     # an unsettled balance past the threshold is one.
     ordinary_balance = status in ("UNSETTLED", "PENDING_SETTLEMENT") and (balance or 0) < PAYMENT_BALANCE_THRESHOLD
-    if status not in ("ACTIVE", "ANY_ACTIVE") and not ordinary_balance:
-        flags.append({"severity": "critical", "issue": f"Account is {status}"
-                      + (f" ({reason})" if acc.get("disable_reason") not in (None, 0) else "")})
+    if status not in ("ACTIVE", "ANY_ACTIVE") and not ordinary_balance and status != "IN_GRACE_PERIOD":
+        # Plain words, never Meta's codes (QA4 D8: health showed "IN_GRACE_PERIOD"); the grace period has its own
+        # payment flag below.
+        flags.append({"severity": "critical", "issue": f"Account is {status_words(status)}"
+                      + (f" ({reason_words(reason)})" if acc.get("disable_reason") not in (None, 0) else "")})
     cap, spent = mb.to_major(acc.get("spend_cap"), cur), mb.to_major(acc.get("amount_spent"), cur)
     cap_used = None
     if cap:
@@ -965,7 +1026,7 @@ def account_flags(acc: dict, cur) -> tuple[dict, list[dict]]:
     if not funding or ftype in ("UNSET", "FS_NULL"):
         flags.append({"severity": "warning", "issue": "No payment method readable on the account"})
     if status == "IN_GRACE_PERIOD":
-        flags.append({"severity": "critical", "issue": f"Payment failed: account in its grace period, balance due "
+        flags.append({"severity": "critical", "issue": f"Payment failed: payment in grace period, balance due "
                                                        f"{balance or 0:g}"})
     elif status == "DISABLED" and acc.get("disable_reason") == 3:
         flags.append({"severity": "critical", "issue": "Payment problem: account disabled for a payment risk"})
@@ -976,11 +1037,36 @@ def account_flags(acc: dict, cur) -> tuple[dict, list[dict]]:
         status_note = f"balance due {balance or 0:g}, billed at the account's threshold: not a payment problem"
     else:
         status_note = None
-    summary = {"status": status, **({"status_note": status_note} if status_note else {}), "disable_reason": reason, "spend_cap": cap, "amount_spent_vs_cap": spent if cap else None,
+    summary = {"status": status_words(status), "status_code": status, **({"status_note": status_note} if status_note else {}),
+               "disable_reason": reason_words(reason) if acc.get("disable_reason") not in (None, 0) else None, "spend_cap": cap, "amount_spent_vs_cap": spent if cap else None,
                "spend_cap_used_pct": cap_used, "balance_due": balance, "prepaid": acc.get("is_prepay_account"),
                "funding": funding.get("display_string") if funding else None, "funding_type": ftype,
                "timezone": acc.get("timezone_name")}
     return summary, flags
+
+
+STATUS_WORDS = {"ACTIVE": "active", "ANY_ACTIVE": "active", "DISABLED": "disabled", "UNSETTLED": "unsettled (balance due)",
+                "PENDING_RISK_REVIEW": "under Meta's risk review", "PENDING_SETTLEMENT": "waiting for a payment to settle",
+                "IN_GRACE_PERIOD": "payment in grace period", "PENDING_CLOSURE": "closing", "CLOSED": "closed",
+                "ANY_CLOSED": "closed"}
+REASON_WORDS = {"ADS_INTEGRITY_POLICY": "ads integrity policy", "ADS_IP_REVIEW": "intellectual property review",
+                "RISK_PAYMENT": "payment risk", "GRAY_ACCOUNT_SHUT_DOWN": "account shut down by Meta",
+                "ADS_AFC_REVIEW": "ads review", "BUSINESS_INTEGRITY_RAR": "business integrity review",
+                "PERMANENT_CLOSE": "permanently closed", "UNUSED_RESELLER_ACCOUNT": "unused reseller account",
+                "UNUSED_ACCOUNT": "unused account", "UMBRELLA_AD_ACCOUNT": "umbrella ad account",
+                "BUSINESS_MANAGER_INTEGRITY_POLICY": "Business Manager integrity policy",
+                "MISREPRESENTED_AD_ACCOUNT": "misrepresented ad account",
+                "AOAB_DESHARE_LEGAL_ENTITY": "legal entity unshared", "CTX_THREAD_REVIEW": "messaging review",
+                "COMPROMISED_AD_ACCOUNT": "account compromised"}
+
+
+def status_words(status) -> str:
+    """Meta's account status in plain words ('payment in grace period'), never the code."""
+    return STATUS_WORDS.get(str(status), str(status).replace("_", " ").lower())
+
+
+def reason_words(reason) -> str:
+    return REASON_WORDS.get(str(reason), str(reason).replace("_", " ").lower())
 
 
 async def _token_state(mongo_client, user_id, token) -> dict:
@@ -1012,8 +1098,8 @@ def _short_error(text) -> str | None:
     if not text:
         return None
     t = str(text)
-    if "NOT grant" in t or "#200" in t:
-        return "Birdy's Meta login no longer has ads_read on this ad account (the account owner removed access)"
+    if "NOT grant" in t or "#200" in t or "ads_read" in t or "ads_management" in t:
+        return "Birdy lost permission to read ads on this ad account (the account owner removed access)"
     if "190" in t or "expired" in t.lower():
         return "Meta token for this ad account expired: reconnect Meta"
     return t[:140]
@@ -1121,7 +1207,7 @@ async def _health_one(g: dict, token: str) -> tuple[dict | None, list[dict]]:
     try:
         acc = await mb.graph_get(g["act"], {"fields": _ACCOUNT_FIELDS}, token)
     except mb.MetaError as e:
-        return None, [{"client": _client(g), "error": _short_error(e.message) or e.message}]
+        return None, [{"client": _client(g), "error": _short_error(e.message)}]
     cur = acc.get("currency") or cur
     summary, flags = account_flags(acc, cur)
     ads, adsets = [], []
@@ -1140,7 +1226,7 @@ async def _health_one(g: dict, token: str) -> tuple[dict | None, list[dict]]:
                 adsets.append({"id": st.get("id"), "name": st.get("name"), "status": st.get("effective_status"),
                                "learning": learning, "issues": issues})
     except mb.MetaError as e:
-        errors.append({"client": _client(g), "error": f"ads / ad sets: {e.message}"})
+        errors.append({"client": _client(g), "error": f"ads / ad sets: {_short_error(e.message)}"})
     rejected = [a for a in ads if a["status"] == "DISAPPROVED"]
     if rejected:
         flags.append({"severity": "warning", "issue": f"{len(rejected)} ad(s) rejected in review"})
@@ -1314,7 +1400,7 @@ async def _spend_by(db, user_id, mongo_client, groups, level, start, end) -> tup
     try:
         token = await _token(db, user_id, mongo_client)
     except mb.MetaError as e:
-        return {}, [{"error": f"spend: {e.message}"}]
+        return {}, [{"error": f"spend: {_short_error(e.message)}"}]
     spend, errors = {}, []
     for g in groups:
         try:
@@ -1324,7 +1410,7 @@ async def _spend_by(db, user_id, mongo_client, groups, level, start, end) -> tup
                 if r.get(ids_field):
                     spend[r[ids_field]] = spend.get(r[ids_field], 0.0) + mb.num(r.get("spend"))
         except mb.MetaError as e:
-            errors.append({"client": _client(g), "error": f"spend: {e.message}"})
+            errors.append({"client": _client(g), "error": f"spend: {_short_error(e.message)}"})
     return spend, errors
 
 
@@ -1439,9 +1525,113 @@ async def get_cpl_targets(db, user_id, mongo_client=None, group_ids=None, **_):
                       "over the last 30 days). Never call a client fine against an agency default.")}
 
 
+# ── QA4 D6: top N ads by a metric, across every client ──────────────────────
+
+TOP_METRICS = {"spend": "Spend", "leads": "Leads", "cpl": "CPL", "ctr": "CTR", "cpm": "CPM",
+               "impressions": "Impressions", "clicks": "Clicks"}
+LOWEST_FIRST = ("cpl", "cpm")      # cheaper is better: the "top" ads are the lowest
+TOP_MIN_SPEND_FOR_COST = 20.0      # a CPL or CPM on less spend than this means nothing
+MAX_TOP_ADS = 25
+
+
+def _top_value(t: dict, metric: str):
+    return t.get("leads") if metric == "leads" else t.get(metric)
+
+
+def _metric_text(v, metric: str, cur) -> str:
+    if v is None:
+        return "—"
+    if metric in ("spend", "cpl", "cpm"):
+        return _money_text(v, cur)
+    if metric == "ctr":
+        return f"{v:.2f}%"
+    return f"{int(v):,}"
+
+
+async def get_top_ads(db, user_id, metric="spend", limit=5, group_ids=None, start_date=None, end_date=None,
+                      min_spend=None, **_):
+    """The top N ads by one metric across every client (QA4 D6: "top 5 ads by spend" was answered from the
+    kill / scale candidates only, so Palm Peach's £99.93 ad was missing). Every ad with spend in the window is
+    ranked: spend, leads, ctr, impressions and clicks highest first; cpl and cpm lowest first, among ads with at
+    least min_spend (and, for cpl, a lead). Returns the rows, a ready `table` and `answer_line`, and the window."""
+    from ai.tools import period_windows as pw
+    from ai.tools import window_check as wc
+    metric = str(metric or "spend").strip().lower()
+    metric = {"cost_per_lead": "cpl", "results": "leads", "amount_spent": "spend"}.get(metric, metric)
+    if metric not in TOP_METRICS:
+        return _fail(f"metric must be one of {', '.join(TOP_METRICS)}")
+    try:
+        limit = max(1, min(int(limit or 5), MAX_TOP_ADS))
+    except (TypeError, ValueError):
+        limit = 5
+    if not start_date and not end_date:
+        start, end = wc.preset_dates("last_7d")
+    else:
+        start, end, err = window(start_date, end_date, default_days=7)
+        if err:
+            return _fail(err)
+    rows, served, errors = await pw.ad_rows(db, user_id, start, end, group_ids)
+    if rows is None:
+        return _fail("; ".join(errors) or "Could not read the ads.")
+    currencies = await _display_currencies(db, user_id, group_ids)
+    ads = []
+    for r in rows.values():
+        t = pw.totals(r)
+        if not t or (t["spend"] <= 0 and t["impressions"] <= 0):
+            continue
+        ads.append({"ad": r.get("name") or r.get("id"), "ad_id": r.get("id"), "client": r.get("client_group_name"),
+                    "client_group_id": r.get("client_group_id"), "status": r.get("status") or r.get("effective_status"),
+                    "currency": currencies.get(r.get("client_group_id")),
+                    **{k: t[k] for k in ("spend", "leads", "cpl", "ctr", "cpm", "impressions", "clicks")}})
+    floor = None
+    if metric in LOWEST_FIRST:
+        floor = TOP_MIN_SPEND_FOR_COST if min_spend is None else float(min_spend)
+        pool = [a for a in ads if a["spend"] >= floor and _top_value(a, metric) is not None
+                and (metric != "cpl" or a["leads"])]
+        pool.sort(key=lambda a: (_top_value(a, metric), -a["spend"]))
+    else:
+        pool = [a for a in ads if min_spend is None or a["spend"] >= float(min_spend)]
+        pool.sort(key=lambda a: (-(_top_value(a, metric) or 0), -a["spend"]))
+    top = pool[:limit]
+    for i, a in enumerate(top, 1):
+        a["rank"] = i
+        a["spend_text"] = _money_text(a["spend"], a["currency"])
+        a["cpl_text"] = _money_text(a["cpl"], a["currency"]) if a["cpl"] is not None else None
+        a["value_text"] = _metric_text(_top_value(a, metric), metric, a["currency"])
+    label = TOP_METRICS[metric]
+    span = wc.short_span(served.get("start") or start, served.get("end") or end) if served else wc.short_span(start, end)
+    extra = metric not in ("spend", "leads", "cpl")      # the ranked metric gets its own column only when needed
+    lines = [f"| # | Ad · client | {label + ' | ' if extra else ''}Spend | Leads | CPL |",
+             "|---|---|---|---|---|" + ("---|" if extra else "")]
+    for a in top:
+        lines.append(f"| {a['rank']} | {a['ad']} · {a['client']} | {a['value_text'] + ' | ' if extra else ''}"
+                     f"{a['spend_text']} | {int(a['leads'])} | {a['cpl_text'] or '—'} |")
+    order = "lowest first" if metric in LOWEST_FIRST else "highest first"
+    if top:
+        answer = (f"**Top {len(top)} ads by {label} ({span}):** "
+                  + "; ".join(f"{a['ad']} · {a['client']} ({a['value_text']})" for a in top[:3])
+                  + ("; …" if len(top) > 3 else "") + ".")
+    else:
+        answer = f"**No ad had spend in {span}.**"
+    out = {"metric": metric, "order": order, "window": served or {"start": start, "end": end},
+           "window_text": wc.window_text(start, end), "ads": top, "ranked_ads": len(pool), "ads_with_spend": len(ads),
+           "clients": len({a["client_group_id"] for a in ads}), "table": "\n".join(lines), "answer_line": answer,
+           "basis": (f"Every ad with spend in the window, across {'the clients asked for' if group_ids else 'every client'}"
+                     f", ranked by {metric} {order}"
+                     + (f" among ads with at least {floor:g} spend" + (" and a lead" if metric == "cpl" else "")
+                        if floor is not None else "")
+                     + ". leads = Meta's results. Copy answer_line and table; these are one window's levels, "
+                       "not changes.")}
+    if len({a["currency"] for a in ads if a["currency"]}) > 1:
+        out["currency_note"] = "Ads spend in more than one currency: each row's money is in its own client's currency."
+    if errors:
+        out["errors"] = errors
+    return out
+
+
 # ── registration ─────────────────────────────────────────────────────────────
 
-READ_TOOLS = ("get_budget_pacing", "get_budgets", "get_ad_daily_series", "get_ad_changes", "get_breakdowns",
+READ_TOOLS = ("get_budget_pacing", "get_budgets", "get_ad_daily_series", "get_ad_changes", "get_top_ads", "get_breakdowns",
               "get_account_health",
               "get_lead_quality_by_ad", "get_cpl_targets")
 APPLY_TOOL = "apply_meta_change"
@@ -1489,6 +1679,19 @@ def register_buyer_tools(reg=registry):
                      "group_ids": GROUP_IDS, **DATES,
                      "limit": {"type": "integer", "description": "Ads to list, biggest spend first, max 15. Default 10."}}},
                  dated(get_ad_changes))
+    reg.register("get_top_ads",
+                 "The top N ads by one metric across every client (or the clients in group_ids): spend, leads, "
+                 "ctr, impressions or clicks highest first; cpl or cpm lowest first among ads with at least "
+                 "min_spend (default 20) and, for cpl, a lead. Every ad with spend in the window is ranked, not "
+                 "only kill / scale candidates. Returns ads (rank, ad, client, value_text, spend, leads, cpl), a "
+                 "ready `table` and `answer_line` to copy, and the window. Use for 'top 5 ads by spend', 'best ads "
+                 "by CPL', 'which ads got the most leads'. Default the last 7 full days.",
+                 {"type": "object", "properties": {
+                     "metric": {"type": "string", "enum": list(TOP_METRICS), "description": "Default spend"},
+                     "limit": {"type": "integer", "description": f"How many ads, 1 to {MAX_TOP_ADS}. Default 5."},
+                     "min_spend": {"type": "number", "description": "Leave out ads below this spend."},
+                     "group_ids": GROUP_IDS, **DATES}},
+                 dated(get_top_ads))
     reg.register("get_breakdowns",
                  "Meta insights split by audience or placement: age, gender, age_gender, country, region, "
                  "publisher_platform, placement (platform + position), device, device_platform or hourly. Spend, "

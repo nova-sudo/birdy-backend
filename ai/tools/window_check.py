@@ -20,17 +20,162 @@ from contextvars import ContextVar
 from datetime import date, timedelta
 
 LAST_N_PRESETS = {"last_7d": 7, "last_14d": 14, "last_30d": 30}
-# Presets a date-taking tool accepts in place of dates.
-WINDOW_PRESETS = ("yesterday", "last_7d", "last_14d", "last_30d", "this_week_mon_today", "this_month",
-                  "last_month", "this_quarter", "last_quarter")
+# Presets a date-taking tool accepts in place of dates (QA4 D1/D2/D5: the model passed 30 Oct-28 Nov for "this month
+# so far", and labelled 15-21 Nov "last week (16-22 Nov)"; the server works every one of these out instead).
+WINDOW_PRESETS = ("today", "yesterday", "last_7d", "last_14d", "last_30d", "this_week", "last_week", "mtd",
+                  "this_month", "last_month", "this_quarter", "last_quarter", "this_week_mon_today")
+# Other names for them. this_month_vs_last names a comparison; as one window it is the month to date.
+PRESET_NAMES = {"month_to_date": "mtd", "this_month_so_far": "mtd", "this_month_vs_last": "mtd",
+                "mtd_vs_last_month": "mtd", "this_week_mon_today": "this_week", "week_to_date": "this_week",
+                "last_week_mon_sun": "last_week", "previous_week": "last_week", "this_week_vs_last": "this_week",
+                "last_week_vs_previous": "last_week"}
 MAX_LAG_DAYS = 3
 
 PRESET_PARAM = {
-    "type": "string", "enum": list(WINDOW_PRESETS),
-    "description": ("The window by name, worked out by the server: last_7d = the 7 complete days ending "
-                    "yesterday (likewise last_14d, last_30d). Use it for 'last 7 days' and the like instead of "
-                    "computing dates; start_date / end_date are ignored when it is given."),
+    "type": "string", "enum": list(WINDOW_PRESETS) + ["this_month_vs_last"],
+    "description": ("The window by name, worked out by the server in the account's timezone; never compute "
+                    "dates yourself. last_7d = the 7 complete days ending yesterday (likewise last_14d, last_30d); "
+                    "last_week = Monday to Sunday of last week; this_week = Monday to today (today so far); mtd / "
+                    "this_month / this_month_vs_last = the 1st of this month to yesterday; today = today so far. "
+                    "start_date / end_date are ignored when it is given."),
 }
+
+
+def canonical_preset(preset) -> str | None:
+    """The WINDOW_PRESETS name for a preset or one of its other names, else None."""
+    p = str(preset or "").strip().lower()
+    p = PRESET_NAMES.get(p, p)
+    return p if p in WINDOW_PRESETS else None
+
+
+def account_day() -> date:
+    """Today in the agency's timezone (core.constants.agency_today)."""
+    from core.constants import agency_today
+    return agency_today()
+
+
+def partial_day_note(now=None) -> str:
+    """'includes today so far, until 14:05 account time'."""
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+    from core.constants import AGENCY_TZ
+    now = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo(AGENCY_TZ))
+    return f"includes today so far, until {now.strftime('%H:%M')} account time"
+
+
+def preset_dates(preset, day: date | None = None) -> tuple:
+    """(start, end) ISO strings for a WINDOW_PRESETS name (or another name for one), worked out from `day` (the
+    agency's today by default), or (None, None) for an unknown name. Every window ends yesterday except today and
+    this_week, which run to today (today so far)."""
+    from core.constants import ghl_date_bounds
+    p = canonical_preset(preset)
+    if p is None:
+        return None, None
+    day = day or account_day()
+    yesterday = day - timedelta(days=1)
+    monday = day - timedelta(days=day.weekday())
+    if p == "today":
+        return day.isoformat(), day.isoformat()
+    if p == "this_week":
+        return monday.isoformat(), day.isoformat()
+    if p == "last_week":
+        return (monday - timedelta(days=7)).isoformat(), (monday - timedelta(days=1)).isoformat()
+    if p in ("mtd", "this_month"):
+        return yesterday.replace(day=1).isoformat(), yesterday.isoformat()
+    if p == "this_quarter":
+        q = ((yesterday.month - 1) // 3) * 3 + 1
+        return yesterday.replace(month=q, day=1).isoformat(), yesterday.isoformat()
+    return ghl_date_bounds(p, day)
+
+
+def previous_for(preset, start: str, end: str) -> tuple:
+    """(start, end) of the window a preset's window is compared with: the same days of the month before for the
+    month to date (1-28 Nov against 1-28 Oct, cut at the end of a shorter month), the month before for last_month,
+    the same weekdays of the week before for this_week / last_week, else the same number of days just before."""
+    import calendar
+    p = canonical_preset(preset)
+    s, e = date.fromisoformat(start), date.fromisoformat(end)
+    month_end = (e + timedelta(days=1)).day == 1
+    if p is None and s.day == 1 and (s.year, s.month) == (e.year, e.month):
+        # Dates given that are a whole month, or the month to date (the 1st to yesterday), are compared the
+        # same way as the named windows.
+        if month_end:
+            p = "last_month"
+        elif e == account_day() - timedelta(days=1):
+            p = "mtd"
+    if p in ("mtd", "this_month") and s.day == 1:
+        prev_last = s - timedelta(days=1)
+        prev_start = prev_last.replace(day=1)
+        last_day = calendar.monthrange(prev_start.year, prev_start.month)[1]
+        return prev_start.isoformat(), prev_start.replace(day=min(e.day, last_day)).isoformat()
+    if p == "last_month" and s.day == 1 and month_end:
+        prev_last = s - timedelta(days=1)
+        return prev_last.replace(day=1).isoformat(), prev_last.isoformat()
+    if p in ("this_week", "last_week"):
+        return (s - timedelta(days=7)).isoformat(), (e - timedelta(days=7)).isoformat()
+    days = (e - s).days + 1
+    return (s - timedelta(days=days)).isoformat(), (s - timedelta(days=1)).isoformat()
+
+
+def short_span(start: str, end: str) -> str:
+    """'16-22 Nov', '30 Oct-5 Nov', '28 Nov' (an en dash between the days)."""
+    s, e = date.fromisoformat(str(start)[:10]), date.fromisoformat(str(end)[:10])
+
+    def one(d):
+        return f"{d.day} {d.strftime('%b')}"
+    if s == e:
+        return one(s)
+    if (s.year, s.month) == (e.year, e.month):
+        return f"{s.day}\u2013{one(e)}"
+    return f"{one(s)}\u2013{one(e)}"
+
+
+def window_text(start, end, now=None) -> str | None:
+    """One window's dates for the answer to copy: 'Mon 16 Nov to Sun 22 Nov 2026', with the partial-day note when
+    it runs to today. None without dates."""
+    if not start or not end:
+        return None
+    try:
+        s, e = date.fromisoformat(str(start)[:10]), date.fromisoformat(str(end)[:10])
+    except ValueError:
+        return None
+
+    def one(d):
+        return f"{d.strftime('%a')} {d.day} {d.strftime('%b')}"
+    text = one(s) if s == e else f"{one(s)} to {one(e)}"
+    text += f" {e.year}"
+    if e >= account_day():
+        text += f" ({partial_day_note(now)})"
+    return text
+
+
+def pair_text(start_a, end_a, start_b, end_b) -> str | None:
+    """Both windows of a comparison, the later first: '16-22 Nov against 9-15 Nov'."""
+    if not (start_a and end_a and start_b and end_b):
+        return None
+    return f"{short_span(start_b, end_b)} against {short_span(start_a, end_a)}"
+
+
+def overlaps(a: tuple, b: tuple) -> bool:
+    return bool(a[0] and b[0]) and a[0] <= b[1] and b[0] <= a[1]
+
+
+def separate_windows(a: tuple, b: tuple, preset_b=None) -> tuple:
+    """(a, b, note or None) with a the earlier window. Two windows that share days are never compared (QA4 D3:
+    last_14d against last_7d reported "leads -51%" for 15-28 Nov against 22-28 Nov, while the real change was 76 to
+    73): the later-ending window (the shorter one when they end together) is kept and compared with the window
+    just before it instead, with a note saying so."""
+    if not overlaps(a, b):
+        return a, b, None
+    def key(w):
+        return (w[1], w[0])   # later end first; on the same end, the later start (the shorter window)
+    keep, other = (b, a) if key(b) >= key(a) else (a, b)
+    prev = previous_for(preset_b if keep is b else None, keep[0], keep[1])
+    note = (f"The two windows asked for ({short_span(*other)} and {short_span(*keep)}) share days, so a change "
+            f"between them would count the same days twice. Compared {short_span(*keep)} with the "
+            f"{(date.fromisoformat(keep[1]) - date.fromisoformat(keep[0])).days + 1} days just before it "
+            f"({short_span(*prev)}) instead.")
+    return prev, keep, note
 
 
 CLAMP_NOTE = "Ends yesterday (today isn't complete)"
@@ -51,7 +196,7 @@ def clamp(start, end, today: date | None = None) -> tuple:
         s = None if not start else (start if isinstance(start, date) else date.fromisoformat(str(start)[:10]))
     except ValueError:
         return start, end, None, None
-    today = today or date.today()
+    today = today or account_day()
     yesterday = today - timedelta(days=1)
     if e < today:
         return start, end, None, None
@@ -71,16 +216,17 @@ def clamp_note(end) -> str | None:
 
 
 def resolve(preset, start_date, end_date) -> tuple:
-    """(start, end, preset or None, error or None). A preset wins over dates; explicit dates are clamped to end
-    yesterday (clamp)."""
+    """(start, end, preset or None, error or None). A preset wins over dates and is worked out here
+    (preset_dates); explicit dates are clamped to end yesterday (clamp)."""
     if not preset:
         start_date, end_date, _, err = clamp(start_date, end_date)
         return start_date, end_date, None, err
-    from core.constants import check_preset, ghl_date_bounds
-    canonical, err = check_preset(preset)
-    if err or canonical not in WINDOW_PRESETS:
-        return None, None, None, (err or f"preset must be one of {', '.join(WINDOW_PRESETS)}")
-    s, e = ghl_date_bounds(canonical)
+    canonical = canonical_preset(preset)
+    if canonical is None:
+        return None, None, None, f"preset must be one of {', '.join(WINDOW_PRESETS)}"
+    s, e = preset_dates(canonical)
+    if s and e and s > e:
+        return None, None, canonical, f"{canonical} has no complete day yet (today is {account_day().isoformat()})."
     return s, e, canonical, None
 
 
@@ -93,7 +239,7 @@ def check(start: str | None, end: str | None, today: date | None = None) -> dict
     except ValueError:
         return None
     from core.constants import ghl_date_bounds
-    today = today or date.today()
+    today = today or account_day()
     yesterday = today - timedelta(days=1)
     days = (e - s).days + 1
     out = {"since": s.isoformat(), "until": e.isoformat(), "days": days, "yesterday": yesterday.isoformat()}
@@ -125,4 +271,9 @@ def stamp(result: dict, start, end, preset=None) -> dict:
         if preset:
             info["asked_preset"] = preset
         result["window_check"] = info
+        # Every windowed result states its dates in words (QA4 D5), and says when today is still filling in.
+        if text := window_text(start, end):
+            result.setdefault("window_text", text)
+        if str(end)[:10] >= account_day().isoformat():
+            result["partial_day"] = partial_day_note()
     return result

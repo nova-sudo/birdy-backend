@@ -6,6 +6,7 @@ The date line every agent's prompt ends with: today with its weekday, and the ca
 """
 
 from datetime import date, timedelta
+from core.constants import agency_today
 
 
 def _d(day: date) -> str:
@@ -14,7 +15,7 @@ def _d(day: date) -> str:
 
 def week_windows(today: date | None = None) -> dict:
     """This week (Monday to today), last week (the previous Monday to Sunday) and last Monday, as ISO dates."""
-    today = today or date.today()
+    today = today or agency_today()
     monday = today - timedelta(days=today.weekday())
     last_monday = monday - timedelta(days=7)
     return {"today": today, "this_week": (monday, today), "last_week": (last_monday, monday - timedelta(days=1)),

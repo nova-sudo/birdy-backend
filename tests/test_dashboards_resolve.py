@@ -9,6 +9,7 @@ malformed request is a 422.
 
 import asyncio
 from datetime import date, timedelta
+from core.constants import agency_today
 
 import pytest
 from fastapi.testclient import TestClient
@@ -47,7 +48,7 @@ def _group(gid, name, *, maximum, this_month=None, last_month=None, daily=None,
 
 @pytest.fixture
 def seeded(mock_db):
-    today = date.today()
+    today = agency_today()
     d = lambda n: (today - timedelta(days=n)).isoformat()  # noqa: E731
     groups = [
         _group(

@@ -110,8 +110,10 @@ async def funnel(client: str | None = None, start_date: str | None = None, end_d
         client: The client's id (from get_client_groups) or its name (a unique part of it is enough). Omit for all.
         start_date: Start of the window, YYYY-MM-DD. Defaults to 7 days before end_date.
         end_date: End of the window, YYYY-MM-DD. Defaults to yesterday (today is still filling in).
-        preset: The window by name instead of dates (last_7d = the 7 complete days ending yesterday, the
-            default; also last_14d, last_30d, this_month, last_month). Use it for "last 7 days".
+        preset: The window by name instead of dates, worked out by the server (last_7d = the 7 complete days
+            ending yesterday, the default; also last_14d, last_30d, last_week (Mon-Sun), mtd / this_month /
+            this_month_vs_last (the 1st to yesterday, against the same days of last month), last_month). Use it
+            for "last 7 days", "this month so far" and the like; never work the dates out yourself.
     """
     from ai.tools import window_check
     from services import full_funnel
@@ -120,11 +122,11 @@ async def funnel(client: str | None = None, start_date: str | None = None, end_d
     start_date, end_date, preset, perr = window_check.resolve(preset, start_date, end_date)
     if perr:
         raise ToolError(perr)
-    result = await _funnel(db, mongo_client, user_id, client, start_date, end_date)
+    result = await _funnel(db, mongo_client, user_id, client, start_date, end_date, preset)
     return window_check.stamp(result, result.get("start"), result.get("end"), preset)
 
 
-async def _funnel(db, mongo_client, user_id, client, start_date, end_date) -> dict:
+async def _funnel(db, mongo_client, user_id, client, start_date, end_date, preset=None) -> dict:
     from services import full_funnel
     try:
         start, end = full_funnel.default_window(
@@ -136,8 +138,10 @@ async def _funnel(db, mongo_client, user_id, client, start_date, end_date) -> di
         raise ToolError("start must not be after end")
     group = await _group(db, user_id, client) if client else None
     out = await full_funnel.build(db, user_id, mongo_client, [group["id"]] if group else None, start, end)
-    # QA3 G2: the same funnel for the days just before, so the leak is a real change and the table is ready.
-    prev_start, prev_end = full_funnel.previous_window(start, end)
+    # QA3 G2: the same funnel for the window before, so the leak is a real change and the table is ready. The
+    # month to date is compared with the same days of last month (QA4 D1: 1-29 Nov was set against 3-31 Oct).
+    from ai.tools.window_check import previous_for
+    prev_start, prev_end = previous_for(preset, start, end)
     try:
         before = await full_funnel.build(db, user_id, mongo_client, [group["id"]] if group else None,
                                          prev_start, prev_end)

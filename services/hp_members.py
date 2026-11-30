@@ -12,6 +12,8 @@ Members tab is real-time for them.
 import logging
 from datetime import date, datetime, timedelta
 
+from core.constants import agency_today
+
 from pymongo import UpdateOne
 
 from core.database import DB_NAME
@@ -140,7 +142,7 @@ async def backfill_member_year(user_id, integration, mongo_client, days_per_run=
         {"user_id": user_id}, {"integrations.hotprospector.member_backfill": 1})
     mb = (((udoc or {}).get("integrations") or {}).get("hotprospector") or {}).get("member_backfill") or {}
 
-    today = date.today()
+    today = agency_today()
     end = today - timedelta(days=1)  # yesterday; today/yesterday are served live
     prog = mb.get("progress_date")
     if prog:
@@ -171,7 +173,7 @@ async def backfill_member_year(user_id, integration, mongo_client, days_per_run=
 
 async def finalize_member_yesterday(user_id, integration, mongo_client):
     """Fetch yesterday's dashboard and upsert it into the store."""
-    y = (date.today() - timedelta(days=1)).isoformat()
+    y = (agency_today() - timedelta(days=1)).isoformat()
     ok, dash = await integration.get_member_dashboard_data(y)
     n = await save_member_dashboard_day(user_id, y, dash.get("results", []), mongo_client) if ok else 0
     await _set_member_backfill(user_id, {"last_finalized_date": y}, mongo_client)
@@ -187,7 +189,7 @@ async def get_member_dashboard_range(user_id, start_date, end_date, integration,
     Store serves days <= today-2; YESTERDAY and TODAY (when in range) are live-fetched.
     Returns a list of {agentId, agentName, agentEmail, dashboard:{...}}.
     """
-    today = date.today()
+    today = agency_today()
     start = start_date or date(today.year, 1, 1).isoformat()
     end = end_date or today.isoformat()
     store_end = min(end, (today - timedelta(days=2)).isoformat())
@@ -281,7 +283,7 @@ async def aggregate_account_member_metrics(user_id, start_date, end_date, mongo_
     alert evaluation cron. Returns a flat dict keyed by the public hp_agent_* metric
     ids used in the metric registry / alert engine.
     """
-    today = date.today()
+    today = agency_today()
     start = start_date or date(today.year, 1, 1).isoformat()
     end = end_date or today.isoformat()
 

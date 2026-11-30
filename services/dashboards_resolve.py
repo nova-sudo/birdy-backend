@@ -26,6 +26,8 @@ reaches back that far. By-day series never carry `previous`.
 import logging
 import math
 from datetime import date, timedelta
+
+from core.constants import agency_today
 from typing import Callable, Iterable, Optional
 
 from core.constants import PRESET_ALIAS, ghl_date_bounds, previous_preset
@@ -218,7 +220,7 @@ def _previous_for(metric: dict, binding: dict, preset: str) -> Optional[_Previou
         # before it, [today-2N, today-N-1]. (ghl_date_bounds is inclusive of
         # today, N+1 days; by-day series keep those bounds, like the Leads page.)
         n = _DAILY_PREVIOUS_PRESETS[preset]
-        today = date.today()
+        today = agency_today()
         p_start = (today - timedelta(days=2 * n)).isoformat()
         p_end = (today - timedelta(days=n + 1)).isoformat()
         field, row_key = source["field"], source["key"]
