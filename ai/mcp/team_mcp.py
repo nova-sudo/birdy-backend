@@ -9,7 +9,7 @@ once like a web chat reply, and the conversation is archived under that agent: i
 chat list in Birdy and the other agents can recall it.
 
 What comes back is plain text: the agent's answer, a short trail of the route (who worked on it, the
-tools they used, seconds, credits), any proposals the reply made, and the conversation id to continue.
+tools they used, seconds), any proposals the reply made, and the conversation id to continue.
 Proposals are only listed: approving or declining one is the owner's, in Birdy. Nothing here touches them.
 
 Read and propose only: the "user message" here is written by an assistant outside Birdy, so the reply runs
@@ -103,11 +103,11 @@ def format_trail(route: dict | None) -> str:
                 who += f' ("{team_route.clip(s["question"], QUESTION_QUOTE)}")'
         else:
             who += ", asked by you"
-        line = f"{i}. {who} · used {_tools_text(s.get('tools') or [])} · {_num(s.get('seconds'))} s · {_num(s.get('credits'))} credits"
+        line = f"{i}. {who} · used {_tools_text(s.get('tools') or [])} · {_num(s.get('seconds'))} s"
         if s.get("status") not in (None, "done"):
             line += f" · {s['status']}"
         lines.append(line)
-    total = f"Total: {_num(route.get('seconds'))} s · {_num(route.get('credits'))} credits"
+    total = f"Total: {_num(route.get('seconds'))} s"
     if route.get("limit_hit"):
         total += f" · stopped early ({route['limit_hit']} limit)"
     lines.append(total)
@@ -233,8 +233,8 @@ _WHEN = (
     "data tools instead: they are quick and much cheaper. Each ask is a full chat reply in Birdy: it can take a "
     "few minutes, it costs credits like a chat reply there, and the conversation shows in the agent's chat in "
     "Birdy.\n\n"
-    "The result is the agent's answer, then a short route trail (who worked on it, tools used, seconds, "
-    "credits), then any proposals it made. An asked agent only reads and proposes: it never changes anything "
+    "The result is the agent's answer, then a short route trail (who worked on it, tools used, seconds), "
+    "then any proposals it made. An asked agent only reads and proposes: it never changes anything "
     "itself. Its proposals wait for the owner's approval in Birdy: tell the user, with the link, and never say "
     "they are done; this tool cannot approve or decline them. A client name that matches several clients "
     "returns the candidates and nothing is asked.\n\n"

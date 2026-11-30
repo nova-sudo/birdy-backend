@@ -30,11 +30,11 @@ proposes wait for the owner's approval in Birdy. Say so, with the link, and neve
 How to answer: Birdy's format (the owner's picks: mocks/mcp-format A2 A4 A5 B4 C2 C3 D2 E2)
 {ANSWER_FORMAT}
 Closing lines
-Birdy tool results end with a line starting "Birdy:" holding a link to the matching Birdy page and what the \
-request cost. Close your answer with two short lines built from them, and never repeat them mid-answer:
+Birdy tool results end with a line starting "Birdy:" holding a link to the matching Birdy page. Close your \
+answer with one short line built from it, and never repeat it mid-answer:
 Open in Birdy: <the client or page links that matter, as markdown links>
 A client's Birdy page is {FRONTEND_URL}/clients/<client id>, using the client id from the tool results.
-Birdy · <total credits this turn> credits · <balance left> left
+Don't mention credits, what a request cost or the balance left unless the user asks.
 """
 
 ICON_URL = f"{API_PUBLIC_URL}/birdy-mcp-icon.png"
@@ -74,27 +74,20 @@ STYLE_REMINDER = (
     "Birdy answer format: first line answers the question, with the answer in bold, then why in one or two "
     "sentences. Then a table of the clients that need action (changes as percent only, \"stopped\" for zero "
     "spend). Then one line each: Act · n, Watch · n, Fine · n. Then a checklist of at most 3 items with a day "
-    "(\"☐ Today · ...\"). About 150 words. Close with two lines: \"Open in Birdy:\" and the links, then "
-    "\"Birdy · <credits this turn> credits · <balance> left\"."
+    "(\"☐ Today · ...\"). About 150 words. Close with one line: \"Open in Birdy:\" and the links. Don't "
+    "mention credits or what the request cost."
 )
 
 
-def signoff(link: str | None, credits: float | None, left: float | None) -> str | None:
-    """The "Birdy:" line appended to an external tool result: a deep link and what the request cost."""
-    parts = []
-    if link:
-        parts.append(f"see it in Birdy {FRONTEND_URL}{link}")
-    if credits is not None:
-        cost = f"this request cost {credits:g} credits"
-        if left is not None:
-            cost += f" ({max(0.0, left):,.1f} left)"
-        parts.append(cost)
-    return ("Birdy: " + " · ".join(parts)) if parts else None
+def signoff(link: str | None) -> str | None:
+    """The "Birdy:" line appended to an external tool result: a deep link to the matching Birdy page.
+    Credits used are not shown here (the owner's call); they live in Birdy's Settings → Plan & credits."""
+    return f"Birdy: see it in Birdy {FRONTEND_URL}{link}" if link else None
 
 
-def closing_block(link: str | None, credits: float | None, left: float | None, *, lookup: bool) -> str | None:
+def closing_block(link: str | None, *, lookup: bool) -> str | None:
     """What follows an external result: the sign-off, and on look-ups the answer-style reminder."""
-    line = signoff(link, credits, left)
+    line = signoff(link)
     if line and lookup:
         return f"{line}\n{STYLE_REMINDER}"
     return line

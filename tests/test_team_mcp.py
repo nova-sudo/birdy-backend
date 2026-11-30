@@ -83,8 +83,8 @@ async def test_media_buyer_answer_then_trail(mock_db, owner, use, registry):
     lines = trail.split("\n")
     assert lines[0] == "Route:"
     assert lines[1].startswith(f"1. Marketing Guru, asked by you · used Campaign figures ({preset_label('last_7d')}) · ")
-    assert lines[1].endswith(" credits") and " s · " in lines[1]
-    assert lines[2].startswith("Total: ") and lines[2].endswith(" credits")
+    assert lines[1].endswith(" s") and "credit" not in lines[1]
+    assert lines[2].startswith("Total: ") and "credit" not in lines[2]
     sid = convo.split()[2]
     assert convo == (f"Conversation id: {sid} (pass it as conversation_id to ask_media_buyer "
                      "to continue this conversation)")
@@ -125,9 +125,9 @@ def test_format_result_exact_text():
     assert text == (
         "Pause ad 12.\n\n"
         "Route:\n"
-        "1. Marketing Guru, asked by you · used Campaign figures (last_7d) · 21.4 s · 0.9 credits\n"
-        '2. Birdy, asked by Marketing Guru ("Calls for Aura?") · used no tools · 4 s · 0.334 credits\n'
-        "Total: 21.4 s · 1.234 credits\n\n"
+        "1. Marketing Guru, asked by you · used Campaign figures (last_7d) · 21.4 s\n"
+        '2. Birdy, asked by Marketing Guru ("Calls for Aura?") · used no tools · 4 s\n'
+        "Total: 21.4 s\n\n"
         "Proposals waiting for the owner's approval in Birdy. Nothing has changed: only the owner can approve "
         f"or decline them, at {url}\n"
         "1. Pause the tired ad: Ad 12: active → paused (Marketing Guru would make it once approved)\n"
@@ -170,8 +170,7 @@ async def test_external_call_adds_no_mcp_fee_and_signs_off_with_the_chat_cost(mc
     rows = await mock_db["ai_usage"].find({}).to_list(None)
     assert [r["source"] for r in rows] == ["birdy"]          # the reply's charge, no MCP per-call fee
     sid = res.text.rsplit("Conversation id: ", 1)[1].split()[0]
-    assert res.signoff == (f"Birdy: see it in Birdy {FRONTEND_URL}/sales-coach/chat?c={sid} · "
-                           f"this request cost {rows[0]['credits']:g} credits ({100.0 - rows[0]['credits']:,.1f} left)")
+    assert res.signoff == f"Birdy: see it in Birdy {FRONTEND_URL}/sales-coach/chat?c={sid}"
     activity = await mock_db["mcp_activity"].find_one({"tool": "ask_sales_coach"})
     assert activity["credits"]["total"] == round(rows[0]["credits"], 4)
 

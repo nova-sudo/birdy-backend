@@ -52,10 +52,11 @@ def test_icon_is_served_as_png(mock_mongo_client):
 
 
 def test_signoff_line():
-    assert voice.signoff("/alerts", 0.24, 412.13) == (
-        f"Birdy: see it in Birdy {FRONTEND_URL}/alerts · this request cost 0.24 credits (412.1 left)")
-    assert voice.signoff(None, 0.2, None) == "Birdy: this request cost 0.2 credits"
-    assert voice.signoff(None, None, None) is None
+    assert voice.signoff("/alerts") == f"Birdy: see it in Birdy {FRONTEND_URL}/alerts"
+    assert voice.signoff(None) is None
+    # The owner's call: the connector never shows credits used or the balance left.
+    assert "credits this turn" not in voice.INSTRUCTIONS and "balance left>" not in voice.INSTRUCTIONS
+    assert "credits this turn" not in voice.STYLE_REMINDER
 
 
 @pytest.mark.asyncio
@@ -63,8 +64,9 @@ async def test_external_result_ends_with_signoff(mcp_call, mock_db):
     await _give(mock_db, 50)
     res = await mcp_call("get_alerts", {}, user=USER, scope=RW, token_type="mcp")
     assert not res.is_error
-    assert res.signoff.startswith(f"Birdy: see it in Birdy {FRONTEND_URL}/alerts · this request cost ")
-    assert "left)" in res.signoff and "Birdy:" not in res.text
+    assert res.signoff.startswith(f"Birdy: see it in Birdy {FRONTEND_URL}/alerts")
+    first = res.signoff.splitlines()[0]
+    assert "credit" not in first and "cost" not in first and "Birdy:" not in res.text
     assert voice.STYLE_REMINDER in res.signoff  # a look-up carries the answer-style reminder
 
 
@@ -110,6 +112,6 @@ async def test_prompt_menu_titles():
 
 
 def test_closing_block_reminds_style_on_lookups_only():
-    assert voice.closing_block("/alerts", 0.2, None, lookup=True).endswith(voice.STYLE_REMINDER)
-    assert voice.STYLE_REMINDER not in voice.closing_block("/alerts", 0.2, None, lookup=False)
-    assert voice.closing_block(None, None, None, lookup=True) is None
+    assert voice.closing_block("/alerts", lookup=True).endswith(voice.STYLE_REMINDER)
+    assert voice.STYLE_REMINDER not in voice.closing_block("/alerts", lookup=False)
+    assert voice.closing_block(None, lookup=True) is None

@@ -220,27 +220,22 @@ async def _finish_call(db, claims, tool_name, tags, args, result, error, started
         logger.warning("MCP charge/activity log did not finish for %s: %r", tool_name, exc)
 
 
-async def _with_signoff(db, tool_name: str, tags: set, args: dict, result, available: float | None):
-    """The result plus Birdy's sign-off line (a "see it in Birdy" link and what the request cost).
+async def _with_signoff(tool_name: str, tags: set, args: dict, result):
+    """The result plus Birdy's sign-off line: a "see it in Birdy" link. It never shows credits (the owner's call).
 
-    Built after the charge, from the same price formula, so the line never counts toward the size charged.
     A refused, failed or error result is returned as it is. Never raises: no sign-off is better than no result."""
     try:
         outcome = get_outcome() or {}
         if outcome.get("kind") in _FREE_OUTCOMES or is_error_result(getattr(result, "structured_content", None)):
             return result
         if outcome.get("kind") == CHAT_BILLED:
-            # What the chat reply was billed, and the page that reply lives on.
-            cost = round(float(outcome.get("credits") or 0.0), 4)
+            # The page the chat reply lives on.
             link = outcome.get("link") or mcp_activity.link_for(tool_name, args)
             lookup = False
         else:
-            live = outcome.get("kind") == "live_executed" and "live" in tags
-            cost = (await mcp_billing.charge_breakdown(db, response_chars(result), live))["total"]
             link = mcp_activity.link_for(tool_name, args)
             lookup = "write" not in tags
-        left = available - cost if available is not None else None
-        line = voice.closing_block(link, cost, left, lookup=lookup)
+        line = voice.closing_block(link, lookup=lookup)
         if not line:
             return result
         return ToolResult(content=[*result.content, TextContent(type="text", text=line)],
@@ -264,7 +259,6 @@ class BirdyAccessMiddleware(Middleware):
         external = claims.get("type") != "access"
         args = getattr(context.message, "arguments", None) or {}
         db = get_db(get_shared_mongo_client()) if external else None
-        available = None  # the balance before this call, when known (for the sign-off line)
 
         try:
             if external:
@@ -295,7 +289,7 @@ class BirdyAccessMiddleware(Middleware):
                         f"Your Birdy subscription is inactive. Reactivate it at {FRONTEND_URL}/settings?tab=billing "
                         "to keep using Birdy here. No credits were used."
                     )
-                allowed, available = await mcp_billing.credit_state(db, claims.get("sub"))
+                allowed, _ = await mcp_billing.credit_state(db, claims.get("sub"))
                 if not allowed:
                     set_outcome("refused", reason="out_of_credits")
                     raise ToolError(mcp_billing.OUT_OF_CREDITS_MESSAGE)
@@ -307,5 +301,5 @@ class BirdyAccessMiddleware(Middleware):
             raise
         if external:
             await _finish_call(db, claims, context.message.name, tool.tags or set(), args, result, None, started, started_at)
-            return await _with_signoff(db, context.message.name, tool.tags or set(), args, result, available)
+            return await _with_signoff(context.message.name, tool.tags or set(), args, result)
         return result
