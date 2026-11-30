@@ -1,6 +1,7 @@
 """QA round 2 (2026-11-29), AGENT group: the server-side checks on an agent's reply (ai/team/grounding.py)."""
 
 from ai.team import grounding as g
+from core.constants import agency_today
 
 
 # ── A1: the format's example line ────────────────────────────────────────────
@@ -191,7 +192,7 @@ async def test_bookings_read_a_client_without_a_call_centre_and_name_the_ads(moc
     await _groups(mock_db)
     await mock_db[TEAM_AGENTS].insert_one({"_id": f"sales_coach:{U}", "user_id": U, "key": "sales_coach", "settings": {
         "outcomes": {"booked": {"kind": "tag", "value": "booked call"}}}})
-    day = (date.today() - timedelta(days=2)).isoformat() + "T10:00:00Z"
+    day = (agency_today() - timedelta(days=2)).isoformat() + "T10:00:00Z"
     await mock_db["ghl_contacts"].insert_one({"user_id": U, "client_group_id": G3, "match_keys": ["p:9"], "contact_data": {
         "id": "c9", "dateAdded": day, "tags": ["booked call"],
         "attributionSource": {"adId": "526", "campaign": "777"}}})
@@ -262,7 +263,7 @@ async def test_an_ad_made_two_days_ago_is_too_early(mock_db, no_live):  # noqa: 
     from tests.test_period_changes import U, _ad, _group, _ins
     ads7 = [_ad("kill", 60, 2, 4000), _ad("fresh", 60, 2, 4000)]
     await mock_db["client_groups"].insert_one(_group("g1", "Acme", _ins(1, 1), _ins(2, 2), ads7, list(ads7), target=5))
-    made = (date.today() - timedelta(days=2)).isoformat() + "T10:00:00"
+    made = (agency_today() - timedelta(days=2)).isoformat() + "T10:00:00"
     await mock_db["meta_ad_state"].insert_one({"user_id": U, "ad_id": "fresh", "created_time": made})
     out = await buyer_tools.get_ad_changes(mock_db, U)
     by = {a["ad_id"]: a for a in out["ads"]}

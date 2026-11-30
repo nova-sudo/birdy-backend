@@ -23,6 +23,7 @@ import uuid
 from datetime import date, datetime, timedelta
 
 from ai.tools.date_args import DateArgError, describe, parse_window, previous_window, window_info
+from core.constants import agency_today as _agency_today
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,12 @@ def resolve_window(preset=None, start_date=None, end_date=None, default="last_7d
     if start_date or end_date:
         return parse_window(start_date or end_date, end_date)
     from core.constants import META_CACHE_PRESETS, ghl_date_bounds
+    from ai.tools import window_check as wc
     preset = preset or default
+    if wc.canonical_preset(preset) in ("mtd", "this_month", "last_week", "this_week", "this_quarter"):
+        # Worked out on the server, the same windows as every other tool (QA4 D1/D2).
+        s, e = wc.preset_dates(preset)
+        return date.fromisoformat(s), date.fromisoformat(e)
     if preset not in META_CACHE_PRESETS:
         raise DateArgError(f"Unknown preset {preset!r}. Use one of: {', '.join(META_CACHE_PRESETS)}, "
                            "or start_date/end_date.")
@@ -193,7 +199,9 @@ async def rep_reconcile(db, user_id, start: date | None, end: date | None, rep_c
     line = (f"Reps logged {rep_calls:,} calls; the agency total is {agency:,} (the call log of the "
             f"{totals['clients_counted']} active clients with a call centre linked)")
     if other:
-        line += f", plus {other:,} on clients not counted (no call centre linked or paused)"
+        # Named, with their calls (QA4 D9), the same clients get_call_center_stats lists as not counted.
+        line += (f", plus {other:,} on clients not counted ("
+                 + ", ".join(f"{r['client']} {r['calls']:,}, {r['reason']}" for r in left_out) + ")")
     if gap > 0:
         line += (f". The other {gap:,} are dials in Hot Prospector's Members data that no client's call log holds"
                  + (f" ({rep_hangups:,} of the reps' calls were hangups)" if rep_hangups else "")
@@ -202,7 +210,8 @@ async def rep_reconcile(db, user_id, start: date | None, end: date | None, rep_c
         line += f". The call log holds {-gap:,} more calls than the reps' Members data (calls not credited to a rep)."
     else:
         line += "."
-    return {"rep_calls": rep_calls, "agency_calls": agency, "not_counted_calls": other, "gap": gap, "line": line}
+    return {"rep_calls": rep_calls, "agency_calls": agency, "not_counted_calls": other, "gap": gap, "line": line,
+            "not_counted": left_out}
 
 
 async def _member_rows(db, user_id, start: date | None, end: date | None, mongo_client) -> tuple[list[dict], bool]:
@@ -530,7 +539,7 @@ async def _uncalled(db, user_id: str, group: dict, start, end) -> tuple[list[dic
 async def get_uncalled_leads(db, user_id, group_id=None, since=None, preset="last_7d", **_):
     """New leads (contacts added since a date, or in a preset window) that no rep has called yet, oldest first."""
     try:
-        start, end = resolve_window(None if since else preset, since, date.today().isoformat() if since else None)
+        start, end = resolve_window(None if since else preset, since, _agency_today().isoformat() if since else None)
     except DateArgError as e:
         return {"error": str(e)}
     groups = await call_centre_groups(db, user_id, [group_id] if group_id else None)

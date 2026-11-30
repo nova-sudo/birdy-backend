@@ -5,6 +5,7 @@ HotProspector integration endpoints extracted from main.py.
 """
 
 import asyncio
+from core.constants import agency_today
 import logging
 import os
 import time
@@ -792,7 +793,7 @@ async def get_hp_call_center(
                 backfilled = group.get("hp_backfill_status") == "complete"
                 # Windows that include today/yesterday get a short TTL (near real-time);
                 # purely historical windows use the long TTL.
-                window_has_recent = (not end_date) or end_date >= date.today().isoformat()
+                window_has_recent = (not end_date) or end_date >= agency_today().isoformat()
                 ttl = 900 if window_has_recent else HP_CALL_CENTER_TTL  # 15 min vs 6h
                 is_fresh = bool(
                     last_refresh

@@ -12,6 +12,7 @@ ending yesterday in another (Meta). It is the 7 complete days ending yesterday.
 """
 
 from datetime import date, timedelta
+from core.constants import agency_today
 
 import pytest
 
@@ -20,7 +21,7 @@ from core.constants import ghl_date_bounds, preset_window, window_range
 from core.utils import preset_date_bounds
 
 U = "u@example.com"
-TODAY = date.today()
+TODAY = agency_today()
 YESTERDAY = TODAY - timedelta(days=1)
 
 

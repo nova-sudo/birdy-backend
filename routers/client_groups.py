@@ -11,6 +11,7 @@ import time
 import re
 from collections import Counter
 from datetime import date as _date, datetime, timedelta
+from core.constants import agency_today
 from typing import Optional, List
 from urllib.parse import unquote
 
@@ -119,7 +120,7 @@ def _fresh_call_stats(call_cache: dict, stats: dict, daily_calls, preset: str) -
     from core.constants import ghl_date_bounds
     from core.constants import stamp_local_day
     stamp = stamp_local_day((call_cache or {}).get("updated_at"))
-    if not stats or not stamp or stamp == _d.today().isoformat() or not isinstance(daily_calls, list):
+    if not stats or not stamp or stamp == agency_today().isoformat() or not isinstance(daily_calls, list):
         return stats
     since, until = ghl_date_bounds(preset)
     lo, hi = since or "", until or "9999-12-31"
@@ -191,6 +192,28 @@ async def get_client_groups_daily(current_user: str = Depends(get_current_user))
 # ---------------------------------------------------------------------------
 # GET /api/client-groups
 # ---------------------------------------------------------------------------
+
+def _not_counted_meta(groups: list, preset) -> list:
+    """hp_tools.not_counted for the preset's window, from the docs this request read."""
+    from ai.tools.hp_tools import not_counted_rows
+    from core.constants import ghl_date_bounds
+    try:
+        since, until = ghl_date_bounds(preset) if preset else (None, None)
+        return not_counted_rows(groups, since, until)
+    except Exception:
+        return []
+
+
+def _account_days() -> dict:
+    """{account_today, account_yesterday, account_timezone}: the day every preset window counts from, in the
+    agency's timezone (QA4 F1: Bird's Eye used the browser's date, so at 00:50 EET its "last 7 days" ran 23-29 Nov,
+    a partial today included, while the tools served 22-28 Nov). last_Nd ends on account_yesterday."""
+    from core.constants import AGENCY_TZ, agency_today
+    from datetime import timedelta as _td
+    today = agency_today()
+    return {"account_today": today.isoformat(), "account_yesterday": (today - _td(days=1)).isoformat(),
+            "account_timezone": AGENCY_TZ}
+
 
 @router.get("/api/client-groups")
 async def get_client_groups(
@@ -379,6 +402,8 @@ async def get_client_groups(
                         "total_ghl_locations": 0,
                         "total_meta_ad_accounts": 0,
                         "total_hotprospector_enabled": 0,
+                        **_account_days(),
+                        "not_counted": [],
                     },
                     "message": "No client groups found",
                 }
@@ -611,6 +636,10 @@ async def get_client_groups(
                     ),
                     # One set of client counts for every surface (QA3 W5).
                     "client_counts": _client_counts(client_groups),
+                    # The backend's day, so the frontend's preset windows match the tools' (QA4 F1).
+                    **_account_days(),
+                    # Clients the agency call totals leave out, with their calls and why (QA4 F2/F3).
+                    "not_counted": _not_counted_meta(client_groups, resolved_preset),
                 },
                 "message": f"Successfully fetched {len(result)} client groups from cache",
             }

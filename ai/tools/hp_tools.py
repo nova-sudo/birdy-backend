@@ -58,7 +58,8 @@ async def call_groups(db, user_id, group_ids=None, fields=None) -> list[dict]:
 def _cache_is_today(cache: dict) -> bool:
     """A preset bucket is only right on the day it was computed: last_7d computed on 23 Nov is 16-22 Nov."""
     from core.constants import stamp_local_day
-    return stamp_local_day((cache or {}).get("updated_at")) == date.today().isoformat()
+    from core.constants import agency_today
+    return stamp_local_day((cache or {}).get("updated_at")) == agency_today().isoformat()
 
 
 async def _stats_for_window(db, user_id, since: str | None, until: str | None, group_ids, *, preset=None):
@@ -105,24 +106,33 @@ async def _stats_for_window(db, user_id, since: str | None, until: str | None, g
     return results, totals
 
 
+def not_counted_rows(groups, since: str | None, until: str | None) -> list[dict]:
+    """not_counted over client docs already read (needs id, name, client_status, call_log_provider,
+    hp_daily_calls): also /api/client-groups meta.not_counted (QA4 F2/F3)."""
+    from services.call_centre import has_call_centre, is_active
+    lo, hi = since or "", until or "9999-12-31"
+    out = []
+    for g in groups:
+        if has_call_centre(g) and is_active(g):
+            continue
+        rows = g.get("hp_daily_calls")
+        calls = sum(r.get("calls") or 0 for r in rows if isinstance(r, dict) and lo <= (r.get("date") or "") <= hi) \
+            if isinstance(rows, list) else 0
+        if calls:
+            out.append({"client": g.get("name"), "client_group_id": g.get("id"), "calls": calls,
+                        "reason": "no call centre linked" if not has_call_centre(g) else "paused"})
+    return sorted(out, key=lambda r: -r["calls"])
+
+
 async def not_counted(db, user_id, since: str | None, until: str | None, group_ids=None) -> list[dict]:
     """Clients left out of the call totals that still logged calls in the window (QA3 W3): set to "no call
     centre" or paused, with their calls, so nothing disappears silently. Empty when group_ids names clients."""
     if group_ids:
         return []
-    from services.call_centre import has_call_centre, is_active
-    lo, hi = since or "", until or "9999-12-31"
-    out = []
-    async for g in db["client_groups"].find({"user_id": user_id}, {"_id": 0, "id": 1, "name": 1, "client_status": 1,
-                                                                   "call_log_provider": 1, "hp_daily_calls": 1}):
-        if has_call_centre(g) and is_active(g):
-            continue
-        rows = g.get("hp_daily_calls")
-        calls = sum(r.get("calls") or 0 for r in rows if lo <= (r.get("date") or "") <= hi) if isinstance(rows, list) else 0
-        if calls:
-            out.append({"client": g.get("name"), "client_group_id": g.get("id"), "calls": calls,
-                        "reason": "no call centre linked" if not has_call_centre(g) else "paused"})
-    return sorted(out, key=lambda r: -r["calls"])
+    groups = await db["client_groups"].find({"user_id": user_id}, {"_id": 0, "id": 1, "name": 1, "client_status": 1,
+                                                                   "call_log_provider": 1, "hp_daily_calls": 1}
+                                            ).to_list(None)
+    return not_counted_rows(groups, since, until)
 
 
 async def _stats_for_dates(db, user_id, start_date, end_date, group_ids):
@@ -145,7 +155,105 @@ async def _stats_for_dates(db, user_id, start_date, end_date, group_ids):
     return out
 
 
-async def get_call_center_stats(db, user_id, preset="last_7d", group_ids=None, start_date=None, end_date=None, **_):
+SERVER_WINDOWS = ("mtd", "this_month", "last_week", "this_week", "this_quarter")
+
+
+async def _stats_for_preset_window(db, user_id, start: str, end: str, group_ids) -> dict:
+    """get_call_center_stats for a named window that runs to today (this week so far), from the per-day rows."""
+    results, totals = await _stats_for_window(db, user_id, start, end, group_ids)
+    from ai.tools import window_check as wc
+    out = {"call_center": results[:MAX_RESULT_ITEMS], "total": len(results),
+           "shown": min(len(results), MAX_RESULT_ITEMS), "totals": totals,
+           "window": window_info(date.fromisoformat(start), date.fromisoformat(end)),
+           "partial_day": wc.partial_day_note(), "note": f"{CLIENT_SET_NOTE} {ANSWERED_NOTE}"}
+    left_out = await not_counted(db, user_id, start, end, group_ids)
+    if left_out:
+        out["not_counted"] = left_out
+    return out
+
+
+def counted_line(out: dict, group_ids=None) -> str | None:
+    """The call total and the clients it covers in one line the answer copies (QA4 D9: chat said "no clients were
+    left out" while not_counted held three): '3,691 calls across 19 active clients with a call centre; not counted:
+    Lizzie Jayne's 9, Beaulea 1, The Bodi Genie 1 (no call centre linked)'."""
+    t = out.get("totals") or {}
+    if "total_calls" not in t:
+        return None
+    n = t.get("clients_counted", 0)
+    who = (f"the {n} client{'s' if n != 1 else ''} asked for" if group_ids else
+           f"{n} active client{'s' if n != 1 else ''} with a call centre")
+    line = f"{t['total_calls']:,} calls across {who}"
+    if not group_ids and t.get("clients_with_calls") is not None and t["clients_with_calls"] != n:
+        line += f" ({t['clients_with_calls']} with calls)"
+    left = out.get("not_counted") or []
+    if left:
+        by_reason: dict = {}
+        for r in left:
+            by_reason.setdefault(r.get("reason") or "not counted", []).append(f"{r['client']} {r['calls']:,}")
+        line += "; not counted: " + "; ".join(f"{', '.join(v)} ({k})" for k, v in by_reason.items())
+    else:
+        line += "; no client with calls was left out"
+    w = out.get("window") or {}
+    if isinstance(w, dict) and w.get("since"):
+        from ai.tools.window_check import short_span
+        line += f" ({short_span(w['since'], w['until'])})"
+    return line + "."
+
+
+async def _named_rows(db, user_id, ids, since, until, shown_ids) -> list[dict]:
+    """Rows for clients named to compare with the agency (QA4 D12: "compare Lizzie with the agency" gave her a row
+    of "-"), from their own per-day call rows even when they are not in the agency total."""
+    from services.call_centre import has_call_centre, is_active
+    lo, hi = since or "", until or "9999-12-31"
+    rows = []
+    async for g in db["client_groups"].find({"user_id": user_id, "id": {"$in": list(ids)}},
+                                            {"_id": 0, "id": 1, "name": 1, "client_status": 1,
+                                             "call_log_provider": 1, "hp_daily_calls": 1}):
+        if g["id"] in shown_ids:
+            continue
+        counted = has_call_centre(g) and is_active(g)
+        daily = g.get("hp_daily_calls") if isinstance(g.get("hp_daily_calls"), list) else []
+        t = _window_totals(daily, lo, hi)
+        row = {"client_group_id": g["id"], "client_group_name": g.get("name"), "total_calls": t["calls"],
+               "inbound_count": t["inbound"], "outbound_count": t["outbound"], "transfers": t["transfers"],
+               "answered_calls": t["answered"], "total_talk_min": t["talk_min"],
+               "connect_rate": t["connect_rate"] if t["connect_rate"] is not None else 0.0,
+               "counted_in_totals": counted}
+        if not counted:
+            row["reason"] = "no call centre linked" if not has_call_centre(g) else "paused"
+        if not daily:
+            row["note"] = "No call rows are stored for this client."
+        rows.append(row)
+    return rows
+
+
+async def get_call_center_stats(db, user_id, preset="last_7d", group_ids=None, start_date=None, end_date=None,
+                                compare_with=None, **_):
+    """get_call_center_stats with the line the answer copies (counted_line) and, for clients named in
+    compare_with, their own rows next to the agency's (QA4 D9, D12)."""
+    out = await _call_center_stats(db, user_id, preset, group_ids, start_date, end_date)
+    if not isinstance(out, dict) or out.get("error"):
+        return out
+    if compare_with:
+        ids = [compare_with] if isinstance(compare_with, str) else list(compare_with)
+        w = out.get("window") if isinstance(out.get("window"), dict) else {}
+        shown = {r.get("client_group_id") for r in out.get("call_center") or []}
+        extra = await _named_rows(db, user_id, ids, w.get("since"), w.get("until"), shown)
+        for r in out.get("call_center") or []:
+            if r.get("client_group_id") in ids:
+                r["counted_in_totals"] = True
+        out["call_center"] = [*(out.get("call_center") or []), *extra]
+        out["compared_clients"] = [r for r in out["call_center"] if r.get("client_group_id") in ids]
+    if line := counted_line(out, group_ids):
+        out["counted_line"] = line
+    w = out.get("window") if isinstance(out.get("window"), dict) else {}
+    if w.get("since"):
+        from ai.tools.window_check import window_text
+        out["window_text"] = window_text(w["since"], w["until"])   # with the partial-day note for today (D5)
+    return out
+
+
+async def _call_center_stats(db, user_id, preset="last_7d", group_ids=None, start_date=None, end_date=None):
     """Per-client HotProspector call stats for a date-window preset or explicit dates (start_date/end_date), and
     the total across them. Every window is summed from the per-day call rows, the source Bird's Eye and the
     Dashboard use, over one client set (call_groups), so the three agree (QA round 2, C3). The per-preset cache
@@ -156,6 +264,16 @@ async def get_call_center_stats(db, user_id, preset="last_7d", group_ids=None, s
         return nl
     if start_date or end_date:
         return await _stats_for_dates(db, user_id, start_date or end_date, end_date, group_ids)
+    from ai.tools import window_check as wc
+    if wc.canonical_preset(preset) in SERVER_WINDOWS:
+        # Worked out on the server (QA4 D1/D2): last week Mon-Sun, this month the 1st to yesterday.
+        s, e = wc.preset_dates(preset)
+        if e < wc.account_day().isoformat():
+            out = await _stats_for_dates(db, user_id, s, e, group_ids)
+        else:
+            out = await _stats_for_preset_window(db, user_id, s, e, group_ids)
+        out["preset"] = wc.canonical_preset(preset)
+        return out
     if preset not in META_CACHE_PRESETS:
         # An unknown window used to come back empty, which read as "no data" (e.g. "last_week").
         return {"error": f"Unknown preset {preset!r}. Use one of: {', '.join(META_CACHE_PRESETS)}. "
@@ -204,7 +322,7 @@ MAX_TREND_PERIODS = 12
 TREND_CLIENTS = 10
 
 
-def _explicit_windows(start_date, end_date, compare_start_date, compare_end_date, periods, today):
+def _explicit_windows(start_date, end_date, compare_start_date, compare_end_date, periods, today, same_length=True):
     """[(since, until)] newest first for explicit dates: the window given, then either the compare window
     given or `periods - 1` windows of the same length before it."""
     start, end = parse_window(start_date, end_date, today=today)
@@ -212,7 +330,7 @@ def _explicit_windows(start_date, end_date, compare_start_date, compare_end_date
     if compare_start_date or compare_end_date:
         c_start, c_end = parse_window(compare_start_date or compare_end_date, compare_end_date, today=today,
                                       name="compare")
-        if (c_end - c_start) != (end - start):
+        if same_length and (c_end - c_start) != (end - start):
             raise DateArgError("The two windows must be the same length to compare them "
                                f"({(end - start).days + 1} days against {(c_end - c_start).days + 1}).")
         windows.append((c_start, c_end))
@@ -223,10 +341,11 @@ def _explicit_windows(start_date, end_date, compare_start_date, compare_end_date
 
 
 TREND_SORTS = ("drop", "rise", "busiest")
+TREND_TABLE_ROWS = 8
 
 
 async def get_call_trend(db, user_id, days=7, periods=2, group_ids=None, start_date=None, end_date=None,
-                         compare_start_date=None, compare_end_date=None, sort="drop", **_):
+                         compare_start_date=None, compare_end_date=None, sort="drop", period=None, **_):
     """Call-centre activity in consecutive periods of `days` full days, newest first: the last
     `days` days, the `days` before them, and so on for `periods` periods (7 x 4 = the last four
     weeks, week by week). With start_date (and end_date) the newest period is those dates instead, and
@@ -240,6 +359,19 @@ async def get_call_trend(db, user_id, days=7, periods=2, group_ids=None, start_d
     from services.call_centre import not_linked
     if (nl := await not_linked(db, user_id, group_ids)) is not None:
         return nl
+    if period:
+        # A named window against the one before it, both worked out here (QA4 D1): mtd = the 1st to yesterday
+        # against the same days of last month, last_week = Mon-Sun against the week before.
+        from ai.tools import window_check as wc
+        if wc.canonical_preset(period) is None:
+            return {"error": f"period must be one of {', '.join(wc.WINDOW_PRESETS)} (or this_month_vs_last)"}
+        s, e = wc.preset_dates(period)
+        e = min(e, (wc.account_day() - timedelta(days=1)).isoformat())
+        if s > e:
+            return {"error": f"{period} has no complete day yet; use last_week or last_7d."}
+        start_date, end_date = s, e
+        compare_start_date, compare_end_date = wc.previous_for(period, s, e)
+        periods = 2
     sort = str(sort or "drop").strip().lower()
     if sort not in TREND_SORTS:
         return {"error": f"sort must be one of {', '.join(TREND_SORTS)}"}
@@ -252,13 +384,14 @@ async def get_call_trend(db, user_id, days=7, periods=2, group_ids=None, start_d
         return {"error": f"days must be between 1 and {MAX_TREND_DAYS}"}
     if periods < 2 or periods > MAX_TREND_PERIODS:
         return {"error": f"periods must be between 2 and {MAX_TREND_PERIODS}"}
-    today = date.today()
+    from core.constants import agency_today
+    today = agency_today()
     if explicit:
         if not (start_date or end_date):
             return {"error": "Pass start_date (and end_date) for the newest window as well as the compare window."}
         try:
             spans = _explicit_windows(start_date or end_date, end_date, compare_start_date, compare_end_date,
-                                      periods, today)
+                                      periods, today, same_length=not period)
         except DateArgError as e:
             return {"error": str(e), "today": describe(today)}
         days = (spans[0][1] - spans[0][0]).days + 1
@@ -284,6 +417,8 @@ async def get_call_trend(db, user_id, days=7, periods=2, group_ids=None, start_d
         clients.append({
             "client_group_id": g.get("id"), "client_group_name": g.get("name"),
             "calls": [p["calls"] for p in per], "answered": [p["answered"] for p in per],
+            # Each client's own connect rate per period (QA4 D11: every row showed the agency's 29.8%).
+            **({"connect_rate": [p["connect_rate"] for p in per]} if len(per) == 2 else {}),
             "calls_change": per[0]["calls"] - per[1]["calls"],
             "calls_change_pct": _change(per[0]["calls"], per[1]["calls"]),
         })
@@ -291,15 +426,18 @@ async def get_call_trend(db, user_id, days=7, periods=2, group_ids=None, start_d
         return {"error": "No call centre data is stored for these clients yet."}
 
     totals = [{**window_info(a, b, today), **_window_totals(all_rows, a.isoformat(), b.isoformat())} for a, b in spans]
+    # By the size of the % change (QA4 D11: Marika's -100% came last, below BBL's -19.7%, when it was sorted by
+    # calls lost); a client with no calls before has no % and goes after, by calls.
     if sort == "drop":
-        clients.sort(key=lambda c: (c["calls_change"], -c["calls"][1]))
+        clients.sort(key=lambda c: (c["calls_change_pct"] is None, c["calls_change_pct"] or 0, c["calls_change"]))
     elif sort == "rise":
-        clients.sort(key=lambda c: (-c["calls_change"], -c["calls"][0]))
+        clients.sort(key=lambda c: (c["calls_change_pct"] is None, -(c["calls_change_pct"] or 0), -c["calls_change"]))
     else:
         clients.sort(key=lambda c: c["calls"][0], reverse=True)
     fell = sum(1 for c in clients if c["calls_change"] < 0)
     rose = sum(1 for c in clients if c["calls_change"] > 0)
-    order = {"drop": "biggest drop first", "rise": "biggest rise first", "busiest": "busiest first"}[sort]
+    order = {"drop": "biggest % drop first", "rise": "biggest % rise first", "busiest": "busiest first"}[sort]
+    table = _trend_table(clients[:TREND_TABLE_ROWS], spans)
     return {
         "today": describe(today),
         "days_per_period": days,
@@ -309,12 +447,34 @@ async def get_call_trend(db, user_id, days=7, periods=2, group_ids=None, start_d
         "window_text": compare_window_text(spans[0][0], spans[0][1], spans[1][0], spans[1][1]),
         "clients": clients[:TREND_CLIENTS], "total_clients": len(clients), "shown_clients": min(len(clients), TREND_CLIENTS),
         "clients_order": order, "clients_fell": fell, "clients_rose": rose,
+        **({"table": table} if len(spans) == 2 else {}),
         "note": "Newest first; periods carry weekdays (from/to), window_text both windows: state them "
                 "with any change. Full days only unless dates are given. "
                 f"{ANSWERED_NOTE} calls_change = newest period minus the one before; to explain a drop, name only "
                 "clients whose calls_change is negative. Active clients with a call centre only. Calls only: deals "
                 "come from get_ghl_opportunity_stats or get_ghl_opp_stats_windowed; no lead counts here.",
     }
+
+
+def _trend_table(clients: list, spans) -> str:
+    """The clients' calls in the two newest periods as the answer's table, in the order given, each with its own
+    connect rate (QA4 D11)."""
+    from ai.tools.window_check import short_span
+    now_h, before_h = short_span(*[d.isoformat() for d in spans[0]]), short_span(*[d.isoformat() for d in spans[1]])
+    lines = [f"| Client | Calls {now_h} | Calls {before_h} | Change | Connect rate {now_h} | Connect rate {before_h} |",
+             "|---|---|---|---|---|---|"]
+
+    def rate(v):
+        return "—" if v is None else f"{v:g}%"
+    for c in clients:
+        pct = c["calls_change_pct"]
+        change = (f"{pct:+g}%" if pct is not None else ("new" if c["calls"][0] else "—"))
+        if c["calls"][1] and not c["calls"][0]:
+            change = "-100% (no calls)"
+        cr = c.get("connect_rate") or [None, None]
+        lines.append(f"| {c['client_group_name']} | {c['calls'][0]:,} | {c['calls'][1]:,} | {change} | "
+                     f"{rate(cr[0])} | {rate(cr[1])} |")
+    return "\n".join(lines)
 
 
 # ── Schema ──────────────────────────────────────────────────────────────────
@@ -326,14 +486,21 @@ _CALL_CENTER_PARAMS = {
             "type": "string",
             "description": (
                 "Date-window preset. One of: today, yesterday, last_7d, last_14d, "
-                "last_30d, this_month, last_month, this_quarter, last_quarter, "
-                "this_year, last_year, maximum. Default last_7d."
+                "last_30d, last_week (Mon-Sun), mtd / this_month (the 1st to yesterday), this_week (Monday to "
+                "today so far), last_month, this_quarter, last_quarter, this_year, last_year, maximum. "
+                "Default last_7d. The server works out the dates."
             ),
         },
         "group_ids": {
             "type": "array",
             "items": {"type": "string"},
             "description": "Optional client group ids to filter to (from get_client_groups).",
+        },
+        "compare_with": {
+            "type": "array", "items": {"type": "string"},
+            "description": ("Client group ids to show next to the agency total: each gets its own row with its "
+                            "numbers (counted_in_totals says whether it is in the total). Use it for 'compare X "
+                            "with the agency' instead of group_ids."),
         },
         "start_date": {"type": "string", "description": "Explicit window start, YYYY-MM-DD (any dates, e.g. one "
                                                          "Monday). Overrides preset."},
@@ -383,6 +550,11 @@ def register_hp_tools():
                 "compare_start_date": {"type": "string", "description": "The window to compare with, first day. "
                                        "Default: the same length just before."},
                 "compare_end_date": {"type": "string", "description": "The compare window's last day, inclusive."},
+                "period": {"type": "string", "description": (
+                    "A named window against the one before it, both worked out by the server: mtd or "
+                    "this_month_vs_last (the 1st to yesterday against the same days of last month), last_week "
+                    "(Mon-Sun against the week before), this_week (Monday to yesterday against the same days last "
+                    "week), last_7d. Use it instead of days/periods or dates for those questions.")},
                 "sort": {"type": "string", "enum": list(TREND_SORTS),
                          "description": "Client order: drop (default, biggest fall first: 'why did calls drop'), "
                                         "rise (biggest rise first) or busiest."},

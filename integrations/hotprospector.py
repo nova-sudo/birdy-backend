@@ -4,6 +4,7 @@ import random
 import time
 import re
 from datetime import datetime, date, timedelta
+from core.constants import agency_today
 import logging
 import os
 from dotenv import load_dotenv
@@ -904,7 +905,7 @@ class HotProspectorIntegration:
     @classmethod
     def call_windows(cls, lookback_days: int = 400, window_days: int = 30, today: date | None = None):
         """[(key, from_date, to_date)] covering the lookback, newest first."""
-        today = today or date.today()
+        today = today or agency_today()
         oldest = today - timedelta(days=lookback_days)
         k = (today - cls.CALL_WINDOW_ANCHOR).days // window_days
         out = []

@@ -2,6 +2,7 @@
 
 import json
 from datetime import date, timedelta
+from core.constants import agency_today
 
 from ai import orchestrator as orch
 from ai.team import delegation, forms, grounding as g, premise, route
@@ -241,7 +242,7 @@ def test_complaint_asks_read_the_calls_first():
 # ── G13: windows end yesterday; month to date against the same days ──────────
 
 def test_windows_end_yesterday_and_month_to_date_compares_same_days():
-    today = date.today()
+    today = agency_today()
     w = delegation._complete_days({"start_date": (today - timedelta(days=5)).isoformat(),
                                    "end_date": today.isoformat()})
     assert w["end_date"] == (today - timedelta(days=1)).isoformat()

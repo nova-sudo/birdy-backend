@@ -129,5 +129,7 @@ async def test_d5_connections_come_from_each_clients_own_sync(mock_db, meta):
     con = out["connections"]
     assert con["counts"] == {"no_access": 2, "stale": 0, "ok": 1}
     assert [c["client"]["name"] for c in con["clients"]] == ["Contoured Body Bedford", "BBL Lanarkshire"]
-    assert "ads_read" in con["clients"][0]["issue"] and con["clients"][1]["active"] is False
+    # Plain words, never the scope name (QA4 D8).
+    assert "lost permission to read ads" in con["clients"][0]["issue"] and con["clients"][1]["active"] is False
+    assert "ads_read" not in con["clients"][0]["issue"]
     assert "token" not in out and "connections" in out["owner_login"]["note"]

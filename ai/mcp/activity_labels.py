@@ -33,6 +33,7 @@ LABELS: dict[str, dict] = {
     "get_campaign_insights": _l("Looked at campaign results"),
     "get_adset_insights": _l("Looked at ad set results"),
     "get_ad_insights": _l("Looked at ad results"),
+    "get_top_ads": _l("Looked at the top ads"),
     "get_facebook_leads": _l("Looked at Facebook leads"),
     "get_meta_insights_live": _l("Pulled live Meta results"),
     "get_meta_leads_live": _l("Pulled live Meta leads"),

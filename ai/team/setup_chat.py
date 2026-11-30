@@ -21,6 +21,7 @@ the agent proposes sub-agents with the existing propose_sub_agent tool.
 """
 
 import logging
+from core.constants import agency_today
 
 from ai.team import definitions as defs
 from ai.team import setup as team_setup
@@ -322,5 +323,5 @@ async def system_prompt(db, user_id: str, agent: str) -> str:
                  "`current` is the step to ask now (null when every step is done).\n")
     parts.append(json_block("setup_state", saved) + "\n")
     parts.append(json_block("birdy_knows", await birdy_knows(db, user_id)) + "\n")
-    parts.append(f"\nToday's date is {date.today().isoformat()}.\n")
+    parts.append(f"\nToday's date is {agency_today().isoformat()}.\n")
     return "".join(parts)

@@ -10,6 +10,8 @@ import os
 import logging
 from collections import Counter
 from datetime import datetime, date, timedelta, timezone
+
+from core.constants import agency_today
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pymongo import UpdateOne
@@ -359,7 +361,7 @@ async def apply_answered_rule(groups: list, mongo_client) -> list:
             continue
         if not (g.get("hp_daily_calls") or g.get("hotprospector_call_cache")):
             continue
-        today = date.today().isoformat()
+        today = agency_today().isoformat()
         key = (g["user_id"], g["ghl_location_id"], today)
         if any(k[2] != today for k in _REBUILT):
             _REBUILT.clear()   # windows move with the day
@@ -780,7 +782,7 @@ async def fetch_and_cache_hp_call_center(
             synced = await client_groups_collection.find_one(
                 {"user_id": user_id, "ghl_location_id": ghl_location_id}, {"last_hp_refresh": 1})
             lookback = incremental_lookback_days(
-                existing, (synced or {}).get("last_hp_refresh"), date.today(), recent_days)
+                existing, (synced or {}).get("last_hp_refresh"), agency_today(), recent_days)
             if lookback > recent_days:
                 logger.info(f"HP incremental for {ghl_location_id}: reaching back {lookback} days to fill a gap")
         rec_ok, recent_raw = await integration.fetch_call_logs_for_location(

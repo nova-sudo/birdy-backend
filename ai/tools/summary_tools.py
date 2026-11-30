@@ -138,14 +138,14 @@ def _bucket_summary(rows: list) -> dict:
 
 
 LAST_WEEK_NAMES = ("last_week", "last_week_mon_sun")
+# Named windows read for exactly their dates (period_windows.client_totals) rather than a cached bucket.
+SERVER_WINDOWS = ("last_week", "this_week", "mtd", "this_month", "this_quarter")
 
 
 def last_week_window(today=None) -> tuple[str, str]:
-    """(Monday, Sunday) of the calendar week before this one."""
-    from datetime import date, timedelta
-    today = today or date.today()
-    monday = today - timedelta(days=today.weekday())
-    return (monday - timedelta(days=7)).isoformat(), (monday - timedelta(days=1)).isoformat()
+    """(Monday, Sunday) of the calendar week before this one, in the agency's timezone (QA4 D2)."""
+    from ai.tools.window_check import preset_dates
+    return preset_dates("last_week", today)
 
 
 def _previous_month(month: str) -> str:
@@ -154,7 +154,9 @@ def _previous_month(month: str) -> str:
 
 
 async def _previous_rows(db, user_id, window: dict, month: str | None, group_ids):
-    """({group_id: totals or None}, previous window, errors) for the window before `window`."""
+    """({group_id: totals or None}, previous window, errors) for the window before `window`: the month before a
+    month, the same days of last month for the month to date, the week before a week (window_check.previous_for),
+    else the same number of days just before."""
     from ai.tools import period_windows as pw
     if month:
         prev = _previous_month(month)
@@ -165,13 +167,14 @@ async def _previous_rows(db, user_id, window: dict, month: str | None, group_ids
         s, e = month_window(prev)
         return ({gid: pw.totals(r) for gid, r in rows.items()},
                 {"start": s, "end": e, "source": "meta_monthly"}, errors)
-    start, end = pw.previous_window(window["start"], window["end"])
+    from ai.tools.window_check import previous_for
+    start, end = previous_for(window.get("preset"), window["start"], window["end"])
     by_gid, _, served, errors = await pw.client_totals(db, user_id, start, end, group_ids)
     return by_gid, served, errors
 
 
 async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sort_by=None, min_spend=None,
-                              vs_previous=False):
+                              vs_previous=False, compare_with=None):
     """
     High-level dashboard summary across all or selected client groups.
     Reads pre-aggregated metrics from facebook_cache and gohighlevel_cache, or Meta's monthly
@@ -179,13 +182,16 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
     """
     from core.constants import check_preset, month_window, preset_window
 
+    from ai.tools import window_check as wc
     month = month_window(preset)
-    week = last_week_window() if str(preset or "").strip().lower() in LAST_WEEK_NAMES else None
+    named = wc.canonical_preset(preset)
+    # Windows the server works out (QA4 D1/D2): last week is Mon-Sun, never last_7d (QA3 W2); this month is the 1st
+    # to yesterday, never a bucket that runs into today; this week is Monday to today so far.
+    week = wc.preset_dates(named) if named in SERVER_WINDOWS else None
     if week:
-        # "Last week" is the Monday to Sunday before this week, never last_7d (QA3 W2: Thee Vision Studio got
-        # the same -90.3% for both, because there was no last-week window and last_7d was read for it).
         canonical = None
-        window = {"preset": "last_week", "start": week[0], "end": week[1], "includes_today": False}
+        window = {"preset": named, "start": week[0], "end": week[1],
+                  "includes_today": week[1] >= wc.account_day().isoformat()}
     elif month:
         canonical = None
         window = {"preset": preset, "start": month[0], "end": month[1], "includes_today": False}
@@ -340,6 +346,10 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         ranked, rank_note = _rank(per_group, sort_by, min_spend)
     # A row with its change is twice the size: fewer rows, while `buckets` still covers every client.
     shown = ranked[:MAX_CHANGE_ROWS if vs_previous else MAX_RESULT_ITEMS]
+    if compare_with:
+        # A client named to compare with the agency always has its own row (QA4 D12), wherever it ranks.
+        named = [compare_with] if isinstance(compare_with, str) else list(compare_with)
+        shown = [*shown, *(r for r in ranked if r["group_id"] in named and r not in shown)]
     extra = {}
     if vs_previous:
         extra = {
@@ -356,9 +366,15 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
     else:
         extra = {"note": ("These are one window's levels, not changes: never write them as a % change. For "
                           "changes against the previous period call get_account_summary with vs_previous=true.")}
+    window["window_text"] = wc.window_text(window.get("start"), window.get("end"))
+    if previous and previous.get("start"):
+        extra["dates_line"] = wc.pair_text(previous["start"], previous["end"], window["start"], window["end"])
+    if window.get("includes_today"):
+        extra["partial_day"] = wc.partial_day_note()
     return {
         "overall": overall,
         "totals_by_currency": by_currency,
+        "window_text": window["window_text"],
         "groups": shown,
         "preset": canonical or preset,
         "window": window,
@@ -396,7 +412,7 @@ def register_summary_tools():
                     "type": "string",
                     "description": (f"Date range preset. Valid values: {_PRESET_LIST}. Default: last_7d (the 7 "
                                     "complete days ending yesterday). last_week = the Monday to Sunday before this week (a different "
-                                    "window from last_7d: use it for 'last week'). A calendar month as YYYY-MM (e.g. 2026-10) "
+                                    "window from last_7d: use it for 'last week'). mtd / this_month = the 1st of this month to yesterday, compared with the same days of last month under vs_previous: use it for 'this month so far'. A calendar month as YYYY-MM (e.g. 2026-10) "
                                     "reads Meta's monthly figures. Anything else is an error."),
                 },
                 "sort_by": {
@@ -411,6 +427,11 @@ def register_summary_tools():
                     "description": ("Add per-client % changes against the same-length window just before, and "
                                     "act/watch/fine buckets. Ranks by the size of the change in leads unless "
                                     "sort_by is given."),
+                },
+                "compare_with": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": ("Client group ids that must have their own row next to the agency totals "
+                                    "(for 'compare X with the agency'), wherever they rank."),
                 },
                 "min_spend": {
                     "type": "number",

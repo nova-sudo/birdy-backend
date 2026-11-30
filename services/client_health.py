@@ -22,6 +22,7 @@ the window is whole days and every client is judged on the same elapsed period.
 """
 
 import calendar
+from core.constants import agency_today
 import logging
 from datetime import date, datetime, timedelta
 
@@ -184,7 +185,7 @@ def health_for_group(group: dict, through: date | None = None) -> dict:
     When no cached figure measures that window the result has health None and
     the caller keeps the previous band rather than guessing.
     """
-    through = through or previous_sunday(date.today())
+    through = through or previous_sunday(agency_today())
     days_elapsed, days_in_month = month_progress(through)
 
     target = ((group.get("targets") or {}).get("monthly_wins"))
@@ -209,7 +210,7 @@ async def recompute_all(db, through: date | None = None) -> dict:
     writes and `health_updated_at` means "when this last moved" rather than
     "when the job last ran".
     """
-    through = through or previous_sunday(date.today())
+    through = through or previous_sunday(agency_today())
     cursor = db["client_groups"].find(
         {}, {"id": 1, "user_id": 1, "targets": 1, "ghl_opp_cache.this_month": 1,
              "ghl_opp_cache.health_window": 1, "ghl_opp_cache.updated_at": 1,

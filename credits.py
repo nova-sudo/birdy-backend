@@ -318,6 +318,11 @@ async def _load_and_sync(db, user_id: str) -> tuple[dict, dict]:
     return credits, (user or {}).get("subscription") or {}
 
 
+def _period_end_now(sub):
+    from services.billing_period import period_end_now
+    return period_end_now(sub)
+
+
 def _status_payload(credits: dict, sub: dict, rate_mode: Optional[str] = None, enforce: Optional[bool] = None) -> dict:
     allowance = credits.get("allowance", 0) or 0
     used = credits.get("used", 0.0) or 0.0
@@ -336,7 +341,8 @@ def _status_payload(credits: dict, sub: dict, rate_mode: Optional[str] = None, e
         "plan_id": (sub or {}).get("plan_id", "free"),
         "plan_name": (sub or {}).get("plan_name"),
         "subscribed": (sub or {}).get("status") in ACTIVE_STATUSES,
-        "current_period_end": (sub or {}).get("current_period_end"),
+        # Never a past end for a live subscription (QA4 D14; services/billing_period).
+        **_period_end_now(sub),
         "rate_mode": rate_mode or DEFAULT_RATE_MODE,
         "enforced": CREDITS_ENFORCE if enforce is None else enforce,
         "low": balance <= low_threshold,

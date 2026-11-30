@@ -8,7 +8,7 @@ import pytest
 
 EXPECTED_TOOLS_BY_MODULE = {
     "alert_mcp": {"get_alerts", "create_alert", "update_alert"},
-    "meta_mcp": {"get_campaign_insights", "get_adset_insights", "get_ad_insights", "get_facebook_leads"},
+    "meta_mcp": {"get_campaign_insights", "get_adset_insights", "get_ad_insights", "get_facebook_leads", "get_top_ads"},
     "ghl_mcp": {
         "get_ghl_contacts", "get_ghl_opportunity_stats", "get_ghl_opp_stats_windowed",
         "get_ghl_opp_stats_monthly", "get_ghl_tag_breakdown", "get_tag_rollup_by_campaign",

@@ -51,6 +51,7 @@ TOOL_LABELS = {
     "get_campaign_insights": "Campaign figures",
     "get_adset_insights": "Ad set figures",
     "get_ad_insights": "Ad figures",
+    "get_top_ads": "Top ads",
     "get_meta_insights_live": "Live Meta figures",
     "get_meta_insights_monthly": "Monthly Meta figures",
     "get_facebook_leads": "Meta leads",

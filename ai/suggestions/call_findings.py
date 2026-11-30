@@ -22,6 +22,7 @@ adding a new one, and close_stale_open resolves what the pass no longer reproduc
 from __future__ import annotations
 
 import hashlib
+from core.constants import agency_today
 import logging
 import time
 from datetime import date, timedelta
@@ -194,7 +195,7 @@ async def rep_findings(db, user_id: str, *, today: date, rules: list[dict]) -> l
 # ── the pass ──────────────────────────────────────────────────────────────────
 
 async def run_for_user(db, user_id: str, *, today: date | None = None, notify: bool = True) -> dict:
-    today = today or date.today()
+    today = today or agency_today()
     from ai.team import setup as team_setup
     from ai.tools.coach_tools import CALL_ALERTS, call_centre_groups
     rules = await db[CALL_ALERTS].find({"user_id": user_id, "active": True}).to_list(200)

@@ -29,6 +29,7 @@ the card waiting for it instead of adding a duplicate (ai/team/delegation.propos
 """
 
 import uuid
+from core.constants import agency_today
 
 from pydantic import ValidationError
 
@@ -224,7 +225,7 @@ def figures_window(template: dict | None, trigger: dict | None = None, today=Non
     yesterday, a weekly one the 7 complete days ending yesterday (services/report_template.PERIODS)."""
     from datetime import date, timedelta
     from services.report_template import PERIODS
-    today = today or date.today()
+    today = today or agency_today()
     frequency = (template or {}).get("frequency")
     if frequency not in PERIODS:
         frequency = "weekly" if (trigger or {}).get("frequency") == "weekly" else "daily"

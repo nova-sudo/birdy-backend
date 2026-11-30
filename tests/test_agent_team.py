@@ -8,6 +8,7 @@ scripted providers: no model calls, no live DB.
 """
 
 import asyncio
+from core.constants import agency_today
 import contextlib
 import json
 
@@ -805,7 +806,7 @@ async def test_call_trend_compares_periods_and_stays_small(mock_db):
     from ai.tools.hp_tools import get_call_center_stats, get_call_trend
 
     def day(n):
-        return (date.today() - timedelta(days=n)).isoformat()
+        return (agency_today() - timedelta(days=n)).isoformat()
 
     rows = [{"date": day(n), "calls": 10, "answered": 8, "transfers": 1, "inbound": 2, "outbound": 8, "talk_time": 5}
             for n in range(1, 8)]
@@ -829,7 +830,7 @@ async def test_call_trend_compares_periods_and_stays_small(mock_db):
     for bad in ({"days": 0}, {"periods": 1}, {"periods": 99}, {"days": 90, "periods": 12}, {"group_ids": ["none"]}):
         assert "error" in await get_call_trend(mock_db, "u1", **bad)
     # an unknown window is an error that names the valid ones, not an empty result
-    bad = await get_call_center_stats(mock_db, "u1", preset="last_week")
+    bad = await get_call_center_stats(mock_db, "u1", preset="last_fortnight")
     assert "last_7d" in bad["error"] and "get_call_trend" in bad["error"]
 
 

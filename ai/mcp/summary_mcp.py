@@ -44,7 +44,7 @@ _GET_ACCOUNT_SUMMARY_DESCRIPTION = (
 @mcp.tool(description=_GET_ACCOUNT_SUMMARY_DESCRIPTION, **READ, meta=card("summary"))
 async def get_account_summary(preset: str = "last_7d", group_ids: list[str] | None = None,
                               sort_by: str | None = None, min_spend: float | None = None,
-                              vs_previous: bool = False) -> dict:
+                              vs_previous: bool = False, compare_with: list[str] | None = None) -> dict:
     """
     High-level dashboard summary across all or selected client groups.
     Reads pre-aggregated metrics from facebook_cache and gohighlevel_cache.
@@ -54,8 +54,12 @@ async def get_account_summary(preset: str = "last_7d", group_ids: list[str] | No
             last_7d, last_14d, last_30d, this_month, last_month, this_quarter, last_quarter,
             this_year, last_year, or a calendar month as YYYY-MM (e.g. 2026-10). Default: last_7d
             (the 7 complete days ending yesterday). last_week is the Monday to Sunday before this week, a
-            different window from last_7d. An unknown preset is an error.
+            different window from last_7d. mtd (or this_month) is the 1st of this month to
+            yesterday, compared with the same days of last month under vs_previous: use it for 'this month so far'.
+            An unknown preset is an error.
         group_ids: Filter to specific group IDs. Omit for all groups.
+        compare_with: Client group ids that must have their own row next to the agency totals (for "compare X
+            with the agency"), wherever they rank.
         sort_by: spend (default), leads, ctr, cpm (highest first) or cpl (lowest first, among clients
             with spend >= min_spend). Use cpl for "top performers".
         min_spend: Leave out clients below this spend (default 20 when sort_by is cpl).
@@ -65,4 +69,5 @@ async def get_account_summary(preset: str = "last_7d", group_ids: list[str] | No
     user_id = _current_user_id()
     db = get_db(get_shared_mongo_client())
     return await summary_tools.get_account_summary(db, user_id, preset=preset, group_ids=group_ids,
-                                                   sort_by=sort_by, min_spend=min_spend, vs_previous=vs_previous)
+                                                   sort_by=sort_by, min_spend=min_spend, vs_previous=vs_previous,
+                                                   compare_with=compare_with)

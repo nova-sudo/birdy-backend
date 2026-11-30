@@ -44,6 +44,8 @@ from pydantic import BaseModel
 
 from whop_sdk import AsyncWhop
 
+from services.billing_period import period_end_now
+
 # whop-sdk is unpinned in requirements.txt, so a Vercel build installs whatever
 # is current — 1.x in production while this checkout has 0.0.41. A hard
 # `from whop_sdk import APIStatusError` therefore risks an ImportError at module
@@ -470,7 +472,8 @@ async def _status(user_id: str, mc) -> dict:
         "client_limit_override": override,
         "extra_clients_paid": extra_paid,
         "can_add_extra_slots": plan["id"] in EXTRA_CLIENTS_ALLOWED_PLANS,
-        "current_period_end": sub.get("current_period_end"),
+        # Never a past end for a live subscription (QA4 D14): rolled forward, estimated, until Whop says otherwise.
+        **period_end_now(sub),
         "cancel_at_period_end": sub.get("cancel_at_period_end", False),
         "whop_membership_id": sub.get("whop_membership_id"),
         "_user_id": user_id,
@@ -730,6 +733,11 @@ async def _handle_payment(data: dict, mongo_client):
     pack_credits = topup_plan_credits(plan_id)
 
     if not pack_credits:
+        if plan_id in PLAN_METADATA:
+            # A subscription renewal: the membership's period moved on, but no membership event may come with it
+            # (QA4 D14: a converted trial kept its trial end, 4 Oct, for two months). Re-read and store it.
+            await _refresh_membership(data, mongo_client)
+            return
         logger.info(f"💳 Whop payment {payment_id}: plan {plan_id or '—'} is not a top-up pack; skipping credit")
         return
     if not payment_id:
@@ -752,6 +760,37 @@ async def _handle_payment(data: dict, mongo_client):
         return
 
     await add_topup(_db(mongo_client), user_id, pack_credits, payment_id)
+
+
+def _as_dict(obj) -> dict:
+    """A Whop SDK model (or a dict) as a plain dict."""
+    if isinstance(obj, dict):
+        return obj
+    for attr in ("model_dump", "to_dict", "dict"):
+        fn = getattr(obj, attr, None)
+        if callable(fn):
+            try:
+                return fn()
+            except TypeError:
+                continue
+    return {}
+
+
+async def _refresh_membership(payment: dict, mongo_client) -> None:
+    """Re-read the membership a subscription payment belongs to and store it as a membership event would."""
+    membership = payment.get("membership")
+    membership_id = (membership.get("id") if isinstance(membership, dict) else membership) or payment.get("membership_id")
+    if not membership_id:
+        logger.info(f"💳 Whop payment {payment.get('id')}: subscription payment without a membership id")
+        return
+    try:
+        async with _whop() as whop:
+            fresh = _as_dict(await whop.memberships.retrieve(membership_id))
+    except Exception as e:  # a failed refresh must not fail the webhook; the status read rolls the end forward
+        logger.warning(f"💳 Whop membership {membership_id}: refresh after payment failed: {e}")
+        return
+    if fresh.get("id"):
+        await _handle_membership(fresh, mongo_client)
 
 
 async def _handle_membership(data: dict, mongo_client):

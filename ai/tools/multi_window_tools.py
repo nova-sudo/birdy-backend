@@ -224,7 +224,8 @@ async def get_metrics_by_day_windows(db, user_id, windows_days, group_ids=None, 
     # Meta money in the owner's currency, like the cached presets (D1).
     await annotate_groups(db, user_id, groups)
 
-    today = date.today()
+    from core.constants import agency_today
+    today = agency_today()
     today_iso = today.isoformat()
     max_days = max(windows_days)
     since_iso = (today - timedelta(days=max_days)).isoformat()
@@ -439,7 +440,8 @@ async def get_daily_metrics(db, user_id, days=30, group_ids=None, mongo_client=N
     # Meta money in the owner's currency, like the cached presets (D1).
     await annotate_groups(db, user_id, groups)
 
-    today = date.today()
+    from core.constants import agency_today
+    today = agency_today()
     until_iso = (today - timedelta(days=1)).isoformat()  # today is still filling in
     since_iso = (today - timedelta(days=days)).isoformat()
     prev_since_iso = (today - timedelta(days=2 * days)).isoformat()  # for summary.previous_period

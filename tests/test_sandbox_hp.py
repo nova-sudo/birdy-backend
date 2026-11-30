@@ -5,6 +5,7 @@ credentials and the in-memory database. Nothing may leave the process (`outgoing
 """
 
 import time
+from core.constants import agency_today
 from datetime import date, datetime, timedelta
 
 import httpx
@@ -368,7 +369,7 @@ async def test_hp_members_tick_cron_backfills_from_the_fake(mock_db, outgoing, m
     r = _client().get("/api/cron/hp-members-tick", headers={"Authorization": "Bearer s"})
     assert r.status_code == 200 and r.json()["succeeded"] == 1, r.text
     days = await mock_db["hotprospector_member_daily"].distinct("date", {"user_id": SBX})
-    assert len(days) == min(20, (date.today() - date(date.today().year, 1, 1)).days)
+    assert len(days) == min(20, (agency_today() - date(agency_today().year, 1, 1)).days)
     w = _world()
     stored = await mock_db["hotprospector_member_daily"].count_documents({"user_id": SBX})
     assert stored == len(days) * len(w.members())

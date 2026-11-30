@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import calendar
 import logging
-from datetime import date
+from datetime import date, timedelta
 
 from ai.tools.registry import registry
 
@@ -95,7 +95,8 @@ async def check_targets(db, user_id, mongo_client=None, client=None, group_id=No
     group, err = await _resolve(db, user_id, client or group_id)
     if err:
         return {"tool": TOOL, "error": err}
-    today = date.today()
+    from core.constants import agency_today
+    today = agency_today()
     span = _month(month, today)
     if span is None:
         return {"tool": TOOL, "error": "month must be YYYY-MM, this month or earlier."}
@@ -107,12 +108,15 @@ async def check_targets(db, user_id, mongo_client=None, client=None, group_id=No
         return {**base, "overall": "no_targets", "targets": [],
                 "verdict_line": f"{name} has no targets set, so there is nothing to be on or off track against."}
 
-    summary = await get_account_summary(db, user_id, preset="this_month" if current else m, group_ids=[group["id"]])
+    # This month is the 1st to yesterday, the window the funnel and every other tool use, so wins are one number
+    # (QA4 D4). On the 1st there is no complete day yet, so it is today so far.
+    preset = (("mtd" if today.day > 1 else "today") if current else m)
+    summary = await get_account_summary(db, user_id, preset=preset, group_ids=[group["id"]])
     row = next(iter(summary.get("groups") or []), {}) if isinstance(summary, dict) else {}
     window = (summary or {}).get("window") or {}
     cur = row.get("currency") or group.get("ad_account_currency")
     spend, leads, cpl = row.get("spend"), row.get("leads"), row.get("cpl")
-    end = min(last, today)
+    end = min(last, today - timedelta(days=1)) if current and today.day > 1 else min(last, today)
     opp_end = end.isoformat()
     wins = revenue = None
     notes = []

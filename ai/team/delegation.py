@@ -22,6 +22,7 @@ and the asking agent is told to answer with what it has.
 """
 
 import asyncio
+from core.constants import agency_today
 import json
 import logging
 import re
@@ -273,8 +274,8 @@ def window_line(start, end) -> tuple[str, str]:
         return "", f"Dates must be real days as YYYY-MM-DD; got {start} and {end}."
     if a > b:
         return "", "start_date is after end_date."
-    if b > date.today():
-        return "", f"end_date {end} is in the future; the latest is today, {date.today().isoformat()}."
+    if b > agency_today():
+        return "", f"end_date {end} is in the future; the latest is today, {agency_today().isoformat()}."
     return (f"Window: {a.strftime('%a')} {a.isoformat()} to {b.strftime('%a')} {b.isoformat()} ({(b - a).days + 1} "
             "days). Read exactly these dates and say them in your answer.", "")
 
@@ -593,7 +594,7 @@ def _complete_days(window: dict | None) -> dict | None:
         s, e = date.fromisoformat(window["start_date"]), date.fromisoformat(window["end_date"])
     except (KeyError, TypeError, ValueError):
         return window
-    today = date.today()
+    today = agency_today()
     if e >= today and s < today:
         return {**window, "start_date": s.isoformat(), "end_date": (today - timedelta(days=1)).isoformat()}
     return window

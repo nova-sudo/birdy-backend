@@ -1,3 +1,5 @@
+from datetime import date, timedelta
+
 from ai.tools.registry import registry
 from ai.tools.derived_metrics import enrich, _safe_float
 from ai.config import MAX_RESULT_ITEMS
@@ -29,6 +31,12 @@ def _compute_changes(a: dict, b: dict) -> dict:
                 pct = round((delta / val_a) * 100, 2)
 
         changes[key] = {"value_a": val_a, "value_b": val_b, "delta": delta, "pct_change": pct}
+        if key == "spend" and val_a and val_a > 0 and val_b is not None and val_b <= 0:
+            # Spend that went to zero is "stopped", never "-100%" (QA4 D13).
+            changes[key].update(pct_change=None, stopped=True, text="stopped")
+        elif val_a is not None and val_b is not None:
+            from ai.tools.period_windows import pct_text
+            changes[key]["text"] = pct_text(val_b, val_a)
     return changes
 
 
@@ -98,42 +106,122 @@ def overlap_warning(preset_a, preset_b):
     return None
 
 
+# Presets whose cached bucket is a complete window: two of them that don't overlap are compared from the cache.
+_COMPLETE_PRESETS = ("yesterday", "last_7d", "last_14d", "last_30d", "last_month", "last_quarter", "last_year")
+
+
+def resolve_pair(preset_a=None, preset_b=None, period=None) -> tuple:
+    """((start_a, end_a), (start_b, end_b), note, asked) or (None, None, error, None): the two windows a comparison
+    by name covers, worked out on the server (QA4 D1/D2/D3), window a the earlier.
+
+      period                  that window against the one before it (window_check.previous_for): mtd /
+                              this_month_vs_last = 1st to yesterday against the same days of last month,
+                              last_week = Mon-Sun against the week before, last_7d = against the 7 days before
+      preset_b alone          the same as period=preset_b
+      last_month + this_month the month to date against the same days of last month, never 1-29 Nov against
+                              all of October
+      two that share days     the later one against the window just before it, with a note (never a change
+                              between overlapping windows)
+    """
+    from ai.tools import window_check as wc
+    if not period and preset_b and not preset_a:
+        period = preset_b
+    if not period and preset_a and preset_b:
+        ca, cb = wc.canonical_preset(preset_a), wc.canonical_preset(preset_b)
+        if cb in ("mtd", "this_month") and ca in ("last_month", "mtd", "this_month"):
+            period = preset_b
+        elif cb in ("this_week",) and ca in ("last_week", "this_week"):
+            period = preset_b
+        elif cb == "last_week" and ca == "last_week":
+            period = preset_b
+    if period:
+        p = wc.canonical_preset(period)
+        if p is None:
+            return None, None, f"period must be one of {', '.join(wc.WINDOW_PRESETS)} (or this_month_vs_last).", None
+        b = wc.preset_dates(p)
+        if p == "this_week":   # a comparison counts complete days: Monday to yesterday
+            b = (b[0], (date.fromisoformat(b[1]) - timedelta(days=1)).isoformat())
+            if b[0] > b[1]:
+                return None, None, "This week has no complete day yet (today is Monday): compare last_week instead.", None
+        a = wc.previous_for(p, *b)
+        return a, b, None, {"period": str(period)}
+    from core.constants import check_preset, ghl_date_bounds
+    windows = []
+    for name in (preset_a, preset_b):
+        if wc.canonical_preset(name) is not None:
+            windows.append(wc.preset_dates(name))
+            continue
+        canonical, err = check_preset(name)
+        bounds = ghl_date_bounds(canonical) if canonical else (None, None)
+        if err or not bounds[0]:
+            return None, None, (err or f"{name!r} has no dates to compare (all time has no period before it)."), None
+        if canonical.startswith("this_"):   # this year so far: complete days only
+            bounds = (bounds[0], min(bounds[1], (wc.account_day() - timedelta(days=1)).isoformat()))
+        windows.append(bounds)
+    a, b = windows
+    a, b, note = wc.separate_windows(a, b, preset_b)
+    return a, b, note, {"preset_a": str(preset_a), "preset_b": str(preset_b)}
+
+
 async def gather_pair(db, user_id, preset_a=None, preset_b=None, group_ids=None,
-                      start_a=None, end_a=None, start_b=None, end_b=None):
-    """(rows, header, error): per-client period_a/period_b rows from two presets or two explicit windows,
-    and the result's header (which presets or windows, and any warning)."""
+                      start_a=None, end_a=None, start_b=None, end_b=None, period=None):
+    """(rows, header, error): per-client period_a/period_b rows from two presets, one named period against the one
+    before it, or two explicit windows, and the result's header (which windows, any note). Two windows that share
+    days are never compared: the later one is compared with the window just before it instead (QA4 D3)."""
     from ai.tools import period_windows as pw
-    if any((start_a, end_a, start_b, end_b)):
-        a, b, err = pw.check_windows(start_a, end_a, start_b, end_b)
-        if err:
-            return None, None, err
-        rows, window_a, window_b, errors = await pw.window_pair(db, user_id, a, b, group_ids)
-        header = {"window_a": window_a, "window_b": window_b}
-        from ai.tools import window_check
-        info = window_check.check(b[0], b[1])
-        if info and (info.get("warning") or info.get("clamped")):  # a wrong "last N days" (W1) or clamped (W14)
-            header["window_check"] = info
-        if errors:
-            header["errors"] = errors
-        return rows, header, None
-    # An unknown preset used to read as zeros (O2); an alias (this_week) must be its cache key.
+    from ai.tools import window_check as wc
     from core.constants import check_preset
-    if not preset_a or not preset_b:
-        return None, None, "Pass preset_a and preset_b, or start_a, end_a, start_b and end_b."
-    preset_a, err_a = check_preset(preset_a, default="last_7d")
-    preset_b, err_b = check_preset(preset_b, default="last_7d")
-    if err_a or err_b:
-        return None, None, err_a or err_b
-    rows = await _preset_pair(db, user_id, preset_a, preset_b, group_ids)
-    from core.constants import preset_window
-    header = {"preset_a": preset_a, "preset_b": preset_b,
-              # The dates each preset covers, for the answer to state (W1).
-              "window_a": {k: preset_window(preset_a)[k] for k in ("start", "end")},
-              "window_b": {k: preset_window(preset_b)[k] for k in ("start", "end")}}
-    warning = overlap_warning(preset_a, preset_b)
-    if warning:
-        header["warning"] = warning
+    note, asked = None, None
+    if not any((start_a, end_a, start_b, end_b)):
+        if not (preset_a or preset_b or period):
+            return None, None, "Pass period, or preset_a and preset_b, or start_a, end_a, start_b and end_b."
+        ca, cb = check_preset(preset_a)[0] if preset_a else None, check_preset(preset_b)[0] if preset_b else None
+        if (not period and ca in _COMPLETE_PRESETS and cb in _COMPLETE_PRESETS
+                and not wc.overlaps(wc.preset_dates(ca), wc.preset_dates(cb))):
+            # Two complete cached windows that don't share days: straight from the cache.
+            rows = await _preset_pair(db, user_id, ca, cb, group_ids)
+            from core.constants import preset_window
+            header = {"preset_a": ca, "preset_b": cb,
+                      "window_a": {k: preset_window(ca)[k] for k in ("start", "end")},
+                      "window_b": {k: preset_window(cb)[k] for k in ("start", "end")}}
+            _label(header)
+            return rows, header, None
+        a, b, note, asked = resolve_pair(preset_a, preset_b, period)
+        if a is None:
+            return None, None, note
+        start_a, end_a, start_b, end_b = a[0], a[1], b[0], b[1]
+    # A named window that runs to today (today, this week so far) keeps today; explicit dates end yesterday.
+    keep_today = note is None and asked is not None and end_b >= wc.account_day().isoformat()
+    a, b, err = pw.check_windows(start_a, end_a, start_b, end_b, allow_today=keep_today)
+    if err:
+        return None, None, err
+    a, b, sep_note = wc.separate_windows(a, b)
+    note = note or sep_note
+    rows, window_a, window_b, errors = await pw.window_pair(db, user_id, a, b, group_ids)
+    header = {"window_a": window_a, "window_b": window_b, **(asked or {})}
+    info = wc.check(b[0], b[1])
+    if info and (info.get("warning") or info.get("clamped")):  # a wrong "last N days" (W1) or clamped (W14)
+        header["window_check"] = info
+    if note:
+        header["note"] = note
+        header["windows_moved"] = True
+    if b[1] >= wc.account_day().isoformat():
+        header["partial_day"] = wc.partial_day_note()
+    if errors:
+        header["errors"] = errors
+    _label(header)
     return rows, header, None
+
+
+def _label(header: dict) -> None:
+    """label_a / label_b ('15-21 Nov') and the one line both windows are stated in, from the dates served, so a
+    heading can never name other days than the figures under it (QA4 D2)."""
+    from ai.tools import window_check as wc
+    wa, wb = header.get("window_a") or {}, header.get("window_b") or {}
+    if wa.get("start") and wb.get("start"):
+        header["label_a"] = wc.short_span(wa["start"], wa.get("end") or wa["start"])
+        header["label_b"] = wc.short_span(wb["start"], wb.get("end") or wb["start"])
+        header["dates_line"] = f"{header['label_b']} against {header['label_a']}"
 
 
 _TOTAL_KEYS = ("spend", "impressions", "clicks", "reach", "results", "total_leads")
@@ -160,12 +248,13 @@ def window_text_for(header: dict | None, preset_a=None, preset_b=None, start_a=N
 
 
 async def compare_periods(db, user_id, preset_a=None, preset_b=None, group_ids=None,
-                          start_a=None, end_a=None, start_b=None, end_b=None):
+                          start_a=None, end_a=None, start_b=None, end_b=None, period=None):
     """
     Compare two periods side-by-side with absolute and percentage change: two date presets, or two explicit
     windows (start_a..end_a the baseline, start_b..end_b the comparison). Period a is the baseline.
     """
-    rows, header, err = await gather_pair(db, user_id, preset_a, preset_b, group_ids, start_a, end_a, start_b, end_b)
+    rows, header, err = await gather_pair(db, user_id, preset_a, preset_b, group_ids, start_a, end_a, start_b, end_b,
+                                          period=period)
     if err:
         return {"error": err}
 
@@ -211,11 +300,23 @@ async def compare_periods(db, user_id, preset_a=None, preset_b=None, group_ids=N
 
 
 COMPARE_DESCRIPTION = (
-    "Compare two periods per client with absolute and percentage change for each metric: two date presets "
-    "(preset_a the baseline, preset_b the comparison), or two explicit windows (start_a..end_a the earlier "
-    "baseline, start_b..end_b the later one), which must not overlap. For 'last 7 days vs the 7 before' pass "
-    "the two 7-day windows. Use when the user says 'vs', 'compared to', 'change from', etc."
+    "Compare two periods per client with absolute and percentage change for each metric. Name the window with "
+    "`period` and the server picks both windows: period='mtd' (or 'this_month_vs_last') for 'this month so far vs "
+    "last month' (1st to yesterday against the same days of last month), 'last_week' for last week (Mon-Sun) vs "
+    "the week before, 'this_week' for this week so far vs the same days last week, 'last_7d' for the last 7 days "
+    "vs the 7 before. Never work the dates out yourself. Two presets (preset_a the baseline, preset_b the "
+    "comparison) or two explicit windows (start_a..end_a, start_b..end_b) also work; windows that share days are "
+    "never compared: the later one is compared with the window just before it, and `note` says so. Quote the "
+    "dates from label_a / label_b / dates_line. Use when the user says 'vs', 'compared to', 'change from', etc."
 )
+PERIOD_PARAM = {
+    "type": "string",
+    "enum": ["mtd", "this_month_vs_last", "this_month", "last_month", "last_week", "this_week", "last_7d",
+             "last_14d", "last_30d", "yesterday", "today", "this_quarter", "last_quarter"],
+    "description": ("One window by name, compared with the window before it; the server works out both "
+                    "(mtd = 1st of the month to yesterday against the same days of last month; last_week = "
+                    "Mon-Sun against the week before). Use this instead of presets or dates."),
+}
 WINDOW_PARAMS = {
     "start_a": {"type": "string", "description": "Baseline (earlier) window's first day, YYYY-MM-DD. Use with end_a, start_b, end_b instead of presets."},
     "end_a": {"type": "string", "description": "Baseline window's last day, YYYY-MM-DD (inclusive)."},
@@ -239,6 +340,7 @@ def register_compare_tools():
                     "type": "string",
                     "description": f"Comparison period preset. Valid: {_PRESET_LIST}.",
                 },
+                "period": PERIOD_PARAM,
                 **WINDOW_PARAMS,
                 "group_ids": {
                     "type": "array",

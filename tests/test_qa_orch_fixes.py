@@ -10,6 +10,7 @@ No model calls: prompts are built, tools run on the mock database.
 import contextlib
 import json
 from datetime import date, datetime, timedelta
+from core.constants import agency_today
 
 import pytest
 
@@ -69,7 +70,7 @@ async def test_the_date_line_has_the_weekday_and_the_weeks(mock_db):
     assert week_windows(date(2026, 11, 23))["last_monday"] == date(2026, 11, 16)
     text = await defs.build_instructions(defs.SALES_COACH, mock_db, U, client_group_id=None, client_name=None,
                                          asked_by=None)
-    assert f"Today is {date.today().strftime('%A')} {date.today().isoformat()}" in text
+    assert f"Today is {agency_today().strftime('%A')} {agency_today().isoformat()}" in text
 
 
 def test_last_week_is_never_mapped_to_overlapping_presets():
@@ -111,8 +112,8 @@ def test_an_ask_states_its_window():
     assert delegation.window_line("2026-11-16", None)[1]
     assert delegation.window_line("2026-11-31", "2026-12-01")[1]          # 31 November is not a day
     assert delegation.window_line("2026-11-22", "2026-11-16")[1]
-    future = (date.today() + timedelta(days=2)).isoformat()
-    assert "future" in delegation.window_line(date.today().isoformat(), future)[1]
+    future = (agency_today() + timedelta(days=2)).isoformat()
+    assert "future" in delegation.window_line(agency_today().isoformat(), future)[1]
     # the ask itself goes through the same checks (31 November is refused there too)
     assert delegation.ask_window({"start_date": "2026-11-31", "end_date": "2026-12-01"}, None)[1]
 

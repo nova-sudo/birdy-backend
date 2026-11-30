@@ -22,6 +22,7 @@ from datetime import date, timedelta
 DEFAULT_DAYS = 7
 MAX_CLIENT_ROWS = 12
 
+WINS_LABEL = "Won (wins in the window)"
 STAGES = (
     ("impressions", "Impressions"), ("clicks", "Clicks"), ("leads", "Leads"),
     ("tracked_leads", "Leads matched in Birdy"), ("contacted", "Contacted"), ("booked", "Booked"), ("showed", "Showed"), ("won", "Won (of these leads)"),
@@ -31,7 +32,8 @@ CRM_STAGES = ("contacted", "booked", "showed", "won")
 
 def default_window(start: str | None, end: str | None) -> tuple[str, str]:
     """(start, end): end defaults to yesterday (today is still filling in), start to DEFAULT_DAYS before."""
-    e = date.fromisoformat(end) if end else date.today() - timedelta(days=1)
+    from core.constants import agency_yesterday
+    e = date.fromisoformat(end) if end else agency_yesterday()
     s = date.fromisoformat(start) if start else e - timedelta(days=DEFAULT_DAYS - 1)
     if s > e:
         raise ValueError("start_date is after end_date")
@@ -45,16 +47,17 @@ def money(value: float | None, currency: str | None) -> str | None:
     return f"{_symbol(currency)}{value:,.0f}" if abs(value) >= 100 else f"{_symbol(currency)}{value:,.2f}"
 
 
-def stages_from(counts: dict) -> tuple[list[dict], dict | None]:
+def stages_from(counts: dict, labels: dict | None = None) -> tuple[list[dict], dict | None]:
     """[{key, label, count, from_previous_pct, lost}] for the stages that have data, and the biggest leak: the
     step after the lead (contacted, booked, showed, won) keeping the smallest share of the one before it."""
     rows, prev, leak = [], None, None
     for key, label in STAGES:
+        label = (labels or {}).get(key, label)
         n = counts.get(key)
         if n is None:
             continue
         row = {"key": key, "label": label, "count": n}
-        if prev is not None and prev["count"]:
+        if prev is not None and prev["count"] and not (key == "won" and n > prev["count"]):
             kept = 100 * n / prev["count"]
             row["from_previous_pct"] = round(kept, 1)
             row["lost"] = max(0, prev["count"] - n)
@@ -124,7 +127,15 @@ async def build(db, user_id, mongo_client, group_ids: list[str] | None, start: s
             if not c["showed"] and c["won"]:
                 # Wins with nobody "showed": attendance isn't tracked here, so it is no stage (not a 100% leak).
                 counts.pop("showed")
-        stages, leak = stages_from(counts)
+        # One wins figure (QA4 D4: check_targets said 4 wins, the funnel's Won stage 3, and the answer quoted the
+        # stage): the Won stage IS the wins check_targets gives, opportunities won in the window. The window's own
+        # leads that are won now stay a separate figure (won_from_window_leads), never a stage called Won.
+        w = await wins_in_window(db, user_id, docs.get(gid) or {"id": gid}, start, end, live=single)
+        cohort_won = counts.get("won")
+        as_wins = w["wins"] is not None and cohort_won is not None
+        if as_wins:
+            counts["won"] = int(w["wins"])
+        stages, leak = stages_from(counts, {"won": WINS_LABEL} if as_wins else None)
         cur = (await resolve_currency(db, user_id, {"id": gid, "ad_account_currency": m.get("currency"),
                                                     "facebook_cache": {"currency": m.get("currency")}})
                if m.get("currency") else await resolve_currency(db, user_id, {"id": gid}))
@@ -137,10 +148,11 @@ async def build(db, user_id, mongo_client, group_ids: list[str] | None, start: s
         if t is not None:
             row["spend"] = t["spend"]
             row["spend_text"] = money(t["spend"], cur)
-        w = await wins_in_window(db, user_id, docs.get(gid) or {"id": gid}, start, end, live=single)
         if w["wins"] is not None:
             row["wins"] = w["wins"]
             row["wins_source"] = w["source"]
+            if cohort_won is not None:
+                row["won_from_window_leads"] = cohort_won
         if c.get("won"):
             row["won_revenue"] = round(c["revenue"], 2)
             row["won_revenue_text"] = money(c["revenue"], cur)
@@ -151,9 +163,10 @@ async def build(db, user_id, mongo_client, group_ids: list[str] | None, start: s
     clients.sort(key=lambda r: -max([s["count"] for s in r["stages"] if s["key"] == "leads"] or [0]))
     return {"window": {"start": start, "end": end, **({"source": served.get("source")} if served else {})},
             "clients": clients, "definitions": defs, **({"errors": errors} if errors else {}),
-            "wins_definition": ("wins: GoHighLevel opportunities marked won in the window, whenever the lead arrived "
-                                "(the figure check_targets gives; quote it for 'how many wins'). The Won stage is "
-                                "different: the window's leads that are won now, so it can be lower."),
+            "wins_definition": ("wins: GoHighLevel opportunities marked won in the window, whenever the lead arrived: "
+                                "the figure check_targets gives, and the Won stage when wins could be read (one "
+                                "number; quote it for 'how many wins'). won_from_window_leads is a different "
+                                "figure (the window's own leads that are won now): never call it wins."),
             "basis": ("Meta stages: the window's impressions, clicks and leads (Meta's count). CRM stages: the leads "
                       "that arrived in the window and Birdy could match (tracked_leads, which can be fewer than "
                       "Meta's leads), with their state now; recent leads have had less time to book. "

@@ -4,6 +4,7 @@ the template errors that teach the fix, and the agents' report rules (ai/team/de
 Runs on mongomock: no model, Slack or GoHighLevel calls.
 """
 from datetime import date, datetime, timedelta, timezone
+from core.constants import agency_today
 
 import pytest
 
@@ -17,7 +18,7 @@ from services import slack_report_ops as ops
 USER = "agency@x.com"
 NAMES = {"g1": "Aura", "g2": "Bloom"}
 NOW = datetime.now(timezone.utc)
-YESTERDAY = (date.today() - timedelta(days=1)).isoformat()
+YESTERDAY = (agency_today() - timedelta(days=1)).isoformat()
 
 
 async def _seed(db, *, setup=True, target=5):

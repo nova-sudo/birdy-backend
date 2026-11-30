@@ -6,6 +6,7 @@ only; no model, Whisper or Hot Prospector call is made.
 """
 
 from datetime import date, datetime, timedelta, timezone
+from core.constants import agency_today
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -13,7 +14,7 @@ import pytest
 from ai.team import user_turn
 
 U = "owner@example.com"
-TODAY = date.today()
+TODAY = agency_today()
 
 
 def _d(n: int) -> str:
@@ -74,7 +75,7 @@ async def test_call_trend_lists_biggest_drop_first(mock_db):
     out = await get_call_trend(mock_db, U, days=7, periods=2)
     assert [c["client_group_name"] for c in out["clients"]] == ["Bloom", "Calm", "Aura"]
     assert [c["calls_change"] for c in out["clients"]] == [-80, -10, 30]
-    assert out["clients_fell"] == 2 and out["clients_rose"] == 1 and out["clients_order"] == "biggest drop first"
+    assert out["clients_fell"] == 2 and out["clients_rose"] == 1 and out["clients_order"] == "biggest % drop first"
     rise = await get_call_trend(mock_db, U, days=7, periods=2, sort="rise")
     assert rise["clients"][0]["client_group_name"] == "Aura"
     assert "error" in await get_call_trend(mock_db, U, sort="sideways")

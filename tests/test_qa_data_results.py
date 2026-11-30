@@ -38,7 +38,7 @@ def _g(gid, name, spend, results, currency="GBP", preset="last_7d", **extra):
     lambda db: summary_tools.get_account_summary(db, U, preset="last_fortnight"),
     lambda db: ghl_tools.get_ghl_opportunity_stats(db, U, preset="Oct 2026"),
     lambda db: ghl_tools.get_ghl_tag_breakdown(db, U, preset="last_90d"),
-    lambda db: compare_tools.compare_periods(db, U, "last_week", "this_week"),
+    lambda db: compare_tools.compare_periods(db, U, "last_fortnight", "this_week"),
 ])
 async def test_unknown_presets_are_errors_listing_the_valid_ones(mock_db, call):
     out = await call(mock_db)
@@ -47,7 +47,9 @@ async def test_unknown_presets_are_errors_listing_the_valid_ones(mock_db, call):
 
 async def test_compare_accepts_the_this_week_alias(mock_db):
     out = await compare_tools.compare_periods(mock_db, U, "last_7d", "this_week")
-    assert "error" not in out and out["preset_b"] == "this_week_mon_today"
+    from ai.tools.window_check import preset_dates
+    assert "error" not in out and out["preset_b"] == "this_week"
+    assert (out["window_b"]["start"], out["window_b"]["end"]) == preset_dates("this_week_mon_today")
 
 
 async def test_a_calendar_month_reads_the_monthly_insights(mock_db, monkeypatch):
@@ -63,7 +65,8 @@ async def test_a_calendar_month_reads_the_monthly_insights(mock_db, monkeypatch)
     monkeypatch.setattr("ai.tools.meta_live_tools.get_meta_insights_monthly", monthly)
     out = await summary_tools.get_account_summary(mock_db, U, preset="2026-10")
     assert seen == {"year": 2026}
-    assert out["window"] == {"preset": "2026-10", "start": "2026-10-01", "end": "2026-10-31", "includes_today": False}
+    assert out["window"] == {"preset": "2026-10", "start": "2026-10-01", "end": "2026-10-31", "includes_today": False,
+                             "window_text": "Thu 1 Oct to Sat 31 Oct 2026"}
     row = out["groups"][0]
     assert (row["spend"], row["leads"], row["cpl"]) == (300.0, 20.0, 15.0)
 

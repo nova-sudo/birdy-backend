@@ -5,6 +5,7 @@ from ai.tools.registry import registry
 from ai.tools.derived_metrics import enrich
 from ai.config import MAX_RESULT_ITEMS
 from core.utils import mongo_to_dict
+from core.constants import agency_today as _agency_today
 from services.facebook_cache_shape import read_preset
 
 
@@ -111,7 +112,7 @@ def _range_of(start_date, end_date):
     """(start, end) ISO strings, end defaulting to today; ValueError on a malformed date."""
     from datetime import date as _date
     s = _date.fromisoformat(start_date).isoformat() if start_date else None
-    e = _date.fromisoformat(end_date).isoformat() if end_date else _date.today().isoformat()
+    e = _date.fromisoformat(end_date).isoformat() if end_date else _agency_today().isoformat()
     if s and s > e:
         raise ValueError(f"start_date {s} is after end_date {e}")
     return s, e
