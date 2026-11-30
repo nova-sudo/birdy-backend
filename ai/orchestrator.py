@@ -557,7 +557,8 @@ _MEDIA_BUYING_PAGES = {None, "campaigns", "dashboard", "client_detail", "opportu
 
 
 def _build_client_detail_prompt(client_name: str, client_group_id: str) -> str:
-    today = date.today().isoformat()
+    from core.constants import agency_today
+    today = agency_today().isoformat()   # the accounts' day (Europe/London), not the server's (QA4)
     prompt = f"""You are Birdy AI, a marketing analyst assistant scoped exclusively to the client "{client_name}" (group ID: {client_group_id}).
 
 Today's date is {today}. Work out every relative period ("last 30 days", "this month") from it. Any year up to {today[:4]} is history, not the future.
