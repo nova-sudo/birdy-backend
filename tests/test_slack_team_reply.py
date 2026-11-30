@@ -11,19 +11,19 @@ def _route(*steps, seconds=6.0, credits=38.0):
 
 
 def test_route_line_alone():
-    assert str_.route_line(_route()) == "Birdy · 6s · 38 credits"
+    assert str_.route_line(_route()) == "Birdy · 6s"
 
 
 def test_route_line_delegated_and_rounding():
     r = _route({"agent": "sales_coach", "name": "Sales Coach", "status": "done"}, seconds=11.6, credits=41.4)
-    assert str_.route_line(r) == "Birdy asked Sales Coach · 12s · 41 credits"
+    assert str_.route_line(r) == "Birdy asked Sales Coach · 12s"
 
 
 def test_route_line_two_agents_failed_skipped_and_small_credits():
     r = _route({"agent": "media_buyer", "name": "Marketing Guru", "status": "done"},
                {"agent": "sales_coach", "name": "Sales Coach", "status": "failed"},
                {"agent": "sub:x", "name": "Scout", "status": "skipped"}, seconds=95, credits=0.44)
-    assert str_.route_line(r) == "Birdy asked Marketing Guru, Sales Coach (no answer) · 1m 35s · 0.4 credits"
+    assert str_.route_line(r) == "Birdy asked Marketing Guru, Sales Coach (no answer) · 1m 35s"
 
 
 def test_route_line_omits_zero_credits_and_handles_missing_route():

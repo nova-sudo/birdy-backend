@@ -16,8 +16,8 @@ The reply is the usual answer blocks (services/slack_block_formatter.py), then:
   - one section per proposal (title + what it would change), and one context
     line saying they wait for approval in Birdy, linking to the page where the
     owning agent's proposals are approved. No approve buttons in Slack.
-  - one context line built from the route: "Birdy asked Sales Coach · 12s ·
-    41 credits" (alone: "Birdy · 6s · 38 credits").
+  - one context line built from the route: "Birdy asked Sales Coach · 12s" (alone: "Birdy · 6s").
+    Credits used are not shown in Slack (the owner asked for that).
 """
 
 from core.config import FRONTEND_URL
@@ -51,19 +51,8 @@ def _seconds(value) -> str | None:
     return f"{s // 60}m {s % 60}s" if s >= 60 else f"{s}s"
 
 
-def _credits(value) -> str | None:
-    try:
-        c = float(value)
-    except (TypeError, ValueError):
-        return None
-    if c <= 0:
-        return None
-    shown = f"{c:,.0f}" if c >= 10 else f"{round(c, 1):g}"
-    return f"{shown} credit" + ("" if shown == "1" else "s")
-
-
 def route_line(route: dict | None) -> str | None:
-    """"Birdy asked Sales Coach · 12s · 41 credits", or "Birdy · 6s · 38 credits" when it worked alone.
+    """"Birdy asked Sales Coach · 12s", or "Birdy · 6s" when it worked alone. No credits in Slack.
     Agents the route skipped (a limit stopped the ask) are left out; one that was asked but gave
     no answer says so."""
     if not isinstance(route, dict):
@@ -82,7 +71,7 @@ def route_line(route: dict | None) -> str | None:
         if name not in asked:
             asked.append(name)
     head = f"{root} asked {', '.join(asked)}" if asked else root
-    parts = [head, _seconds(route.get("seconds")), _credits(route.get("credits"))]
+    parts = [head, _seconds(route.get("seconds"))]
     return " · ".join(p for p in parts if p)
 
 

@@ -321,7 +321,7 @@ async def test_delegated_reply_shows_route_line_and_proposal_in_one_edit(signed_
     mock_update.assert_awaited_once()    # the reply replaces it, once
     blocks = mock_update.call_args.kwargs["blocks"]
     assert blocks[-1] == {"type": "context", "block_id": "team_route",
-                          "elements": [{"type": "mrkdwn", "text": "Birdy asked Sales Coach · 12s · 41 credits"}]}
+                          "elements": [{"type": "mrkdwn", "text": "Birdy asked Sales Coach · 12s"}]}
     texts = [b.get("text", {}).get("text", "") for b in blocks if b["type"] == "section"]
     assert any("Pause ad 'Spring promo' in Aura" in t and "CPL is 3x" in t for t in texts)
     note = next(b for b in blocks if b.get("block_id") == "team_proposals_note")["elements"][0]["text"]
@@ -426,7 +426,7 @@ async def test_end_to_end_team_turn_bills_once_and_archives_route_and_proposal(s
     mock_update.assert_awaited_once()
     blocks = mock_update.call_args.kwargs["blocks"]
     line = blocks[-1]["elements"][0]["text"]
-    assert line.startswith("Birdy asked Marketing Guru · ") and line.endswith(" credits")
+    assert line.startswith("Birdy asked Marketing Guru · ") and "credit" not in line
     assert any("Pause ad 'Spring promo'" in (b.get("text") or {}).get("text", "") for b in blocks)
     # the thread now points at this session, so the next message continues it
     saved = await mock_db["slack_thread_sessions"].find_one({"_id": "T1:D1:5.5"})

@@ -264,5 +264,5 @@ async def test_form_submit_goes_back_to_birdy_and_shows_the_route(signed_post, d
     assert kw["agent"] == "birdy" and kw["source"] == "slack" and kw["session_id"] == "chat_abc"
     mock_post_message.assert_awaited_once()
     blocks = mock_post_message.call_args.kwargs["blocks"]
-    assert blocks[-1]["elements"][0]["text"] == "Birdy · 6s · 38 credits"
+    assert blocks[-1]["elements"][0]["text"] == "Birdy · 6s"
     assert not any(b.get("block_id") == "team_proposals_note" for b in blocks)
