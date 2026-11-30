@@ -100,6 +100,11 @@ def _error_from(resp) -> MetaError:
         msg = "Meta API rate limit reached. Try again in a few minutes."
     elif code == 190:
         msg = "The Meta connection has expired or was revoked. Reconnect Meta in Birdy's settings."
+    elif code == 200 or (code == 10 and "permission" in msg.lower()):
+        # The token lacks ads_management, or the person who connected Meta can't manage this ad account.
+        msg = (f"Meta says Birdy's connection isn't allowed to change this ({msg}). Reconnect Meta in Birdy's "
+               "settings, allow managing ads (ads_management), and check that the connected Facebook user can "
+               "manage this ad account.")
     return MetaError(msg, code=code, status=resp.status_code)
 
 

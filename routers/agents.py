@@ -5,7 +5,8 @@ BirdyHub agents API (Phase 1: the Media Buying Agent).
 
 Every route is owner-scoped: another user's agent is a 404, never a 403.
 `status` and `training` are not editable here (activate / practice own them).
-Budgets are never writable: `permissions.budgets` is forced to false.
+`permissions.budgets` ("Change budgets") is off by default and only the owner turns it on here; even on, every
+budget or bid change waits for the owner's approval on a card (ai/tools/buyer_apply.py).
 """
 
 import logging
@@ -283,8 +284,9 @@ async def patch_agent(agent_id: str, body: AgentPatch, current_user: str = Depen
             unknown = set(body.permissions) - set(DEFAULT_PERMISSIONS)
             if unknown:
                 raise HTTPException(status_code=400, detail=f"Unknown permission(s): {sorted(unknown)}")
+            if not all(isinstance(v, bool) for v in body.permissions.values()):
+                raise HTTPException(status_code=400, detail="Permissions must be true or false")
             merged = {**(agent.get("permissions") or {}), **body.permissions}
-            merged["budgets"] = False  # Phase 1: no budget writes, ever
             patch["permissions"] = merged
 
         if body.guardrails is not None:

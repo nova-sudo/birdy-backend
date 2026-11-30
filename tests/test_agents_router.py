@@ -119,15 +119,21 @@ def test_patch_rejects_status_training_unknown(api):
         assert api.patch(f"/api/agents/{a['id']}", json=body).status_code == 422
 
 
-async def test_budgets_forced_false(api, mock_db):
+async def test_budgets_off_by_default_and_the_owner_can_turn_them_on(api, mock_db):
     await group(mock_db, "g1")
     a = make_agent(api)
+    assert a["permissions"]["budgets"] is False                         # off by default
     r = api.patch(f"/api/agents/{a['id']}", json={"permissions": {"budgets": True, "campaigns": True},
                                                  "guardrails": {"max_pauses_per_client_day": 5},
                                                  "client_caps": {"g1": 2}})
     assert r.status_code == 200
     p = r.json()["permissions"]
-    assert p["budgets"] is False and p["campaigns"] is True
+    assert p["budgets"] is True and p["campaigns"] is True              # the owner's switch sticks
+    assert api.get(f"/api/agents/{a['id']}").json()["permissions"]["budgets"] is True
+    # another permission saved later leaves it as it is; it goes off only when switched off
+    assert api.patch(f"/api/agents/{a['id']}", json={"permissions": {"ads": False}}).json()["permissions"]["budgets"] is True
+    assert api.patch(f"/api/agents/{a['id']}", json={"permissions": {"budgets": False}}).json()["permissions"]["budgets"] is False
+    assert api.patch(f"/api/agents/{a['id']}", json={"permissions": {"budgets": "yes"}}).status_code == 400
     assert r.json()["guardrails"]["max_pauses_per_client_day"] == 5
     assert r.json()["guardrails"]["protect_last_live_ad"] is True
     assert r.json()["client_caps"] == {"g1": 2}

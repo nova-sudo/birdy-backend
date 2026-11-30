@@ -36,6 +36,7 @@ from ai.tools.attribution_tools import register_attribution_tools
 from ai.tools.buyer_tools import register_buyer_tools
 from ai.tools.target_check_tools import register_target_check_tools
 from ai.orchestrator import run_chat
+from ai.team import buyer_proposals
 from ai.team import definitions as team_defs
 from ai.team import proposals as team_proposals
 from ai.team import route as team_route
@@ -413,6 +414,13 @@ async def list_proposals(status: str = PROPOSAL_PENDING, agent: str | None = Non
         return {"proposals": await team_proposals.list_proposals(db, current_user, status=status, agent=agent)}
 
 
+def _public_reason(reason) -> dict:
+    """{code, message} only: a stored refusal can carry internal ids (the agent's)."""
+    if isinstance(reason, dict):
+        return {"code": reason.get("code") or "blocked", "message": reason.get("message") or ""}
+    return {"code": "blocked", "message": str(reason)}
+
+
 @router.post("/api/chat/proposals/{proposal_id}/apply", response_model=None)
 async def apply_proposal(proposal_id: str, current_user: str = Depends(get_current_user)):
     """Approve a pending proposal: its owning agent makes the change in a new turn of its own chat
@@ -530,7 +538,17 @@ async def apply_proposal(proposal_id: str, current_user: str = Depends(get_curre
         if "applied" not in fields or fields["applied"]["type"] == team_proposals.CHANGES:
             # the owner's "yes" in this chat lands in a later turn: keep what that turn changes too
             await team_proposals.mark_apply_session(db, current_user, result.get("session_id"), proposal_id)
-        return ChatResponse(**result)
+        # A refusal the owner's agent hit while applying it (Meta's error, a guardrail): the card shows it at once.
+        after = await team_proposals.find(db, current_user, proposal_id)
+        stored = after[2] if after else {}
+        blocked = stored.get("blocked_reason") if not stored.get("executed") else None
+        if (blocked or {}).get("code") == buyer_proposals.BUDGETS_LOCKED \
+                and not await buyer_proposals.budgets_locked(db, current_user):
+            # The pending card's "Change budgets is off" notice, from before the owner turned it on.
+            from ai.tools.buyer_apply import clear_block
+            await clear_block(db, current_user, proposal_id)
+            blocked = None
+        return ChatResponse(**result, **({"blocked_reason": _public_reason(blocked)} if blocked else {}))
 
 
 @router.post("/api/chat/proposals/{proposal_id}/dismiss")

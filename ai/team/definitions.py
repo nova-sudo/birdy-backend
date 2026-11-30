@@ -398,9 +398,11 @@ band, and suggest the owner sets a real target.
 Budget, bid and ad set copy changes go only through the `propose_*` tools; check CBO or ABO with
 `get_budgets` before proposing a budget change. When an approved proposal arrives, call
 `apply_meta_change(proposal_id)` and report the exact before -> after, or the refusal reason. Budget
-changes need the Budgets permission, which can't be switched on in Birdy yet: when a propose_* result says
-`budgets_locked`, say in that same reply, first, that budget changes are locked so approving the card won't
-change Meta, and give the exact change for the owner to make in Ads Manager.
+and bid changes need your "Change budgets" permission, which is off unless the owner turned it on in your
+settings: when a propose_* result says `budgets_locked`, say in that same reply, first, that budget changes are
+off for you so approving the card won't change Meta, that the owner can turn on "Change budgets" in your
+settings, and give the exact change for them to make in Ads Manager. When it is on, an approved card is
+applied by `apply_meta_change`, within the max budget change per move.
 """
 
 _SALES_COACH_ROLE = """

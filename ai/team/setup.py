@@ -320,7 +320,12 @@ async def _mb_save(db, user_id: str, step: str, body: dict) -> None:
             if not isinstance(body.get(k), bool):
                 raise SetupError(400, f"{k} must be true or false")
             perms[k] = body[k]
-        await agent_store.update_agent(db, user_id, agent["_id"], {"permissions": {**perms, "budgets": False}})
+        # "Change budgets" is offered here but never chosen for the owner: left out, it keeps what it was (off by
+        # default). Even on, each budget change waits for the owner's approval on a card.
+        budgets = body.get("budgets", bool((agent.get("permissions") or {}).get("budgets")))
+        if not isinstance(budgets, bool):
+            raise SetupError(400, "budgets must be true or false")
+        await agent_store.update_agent(db, user_id, agent["_id"], {"permissions": {**perms, "budgets": budgets}})
     elif step == "schedule":
         scope = agent.get("scope") or {}
         await agent_store.update_agent(db, user_id, agent["_id"], {"scope": {**scope, "schedule": _schedule(body)}})
@@ -605,9 +610,10 @@ async def _mb_values(db, user_id: str, row: dict | None, groups: list[dict]) -> 
     values["playbook"] = {"confirmed": True}
     text["playbook"] = _playbook_text(modes)
     perms = agent.get("permissions") or {}
-    values["permissions"] = {k: bool(perms.get(k)) for k in ("ads", "adsets", "campaigns")}
+    values["permissions"] = {k: bool(perms.get(k)) for k in ("ads", "adsets", "campaigns", "budgets")}
     can = [w for k, w in (("ads", "ads"), ("adsets", "ad sets"), ("campaigns", "campaigns")) if perms.get(k)]
-    text["permissions"] = (f"Can change {' and '.join(can)}" if can else "Changes nothing itself") + "; never budgets"
+    text["permissions"] = ((f"Can change {' and '.join(can)}" if can else "Changes nothing itself")
+                           + ("; budgets after your approval" if perms.get("budgets") else "; budgets off"))
     sched = scope.get("schedule") or {}
     if sched.get("time"):
         values["schedule"] = {"time": sched["time"], "tz": sched.get("tz"), "days": sched.get("days") or "daily"}

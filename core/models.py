@@ -267,6 +267,10 @@ class ChatResponse(BaseModel):
     # null when no other agent was involved, and changes they proposed.
     route: Optional[dict] = None
     proposals: list = []
+    # Approving a proposal (POST /api/chat/proposals/{id}/apply): why the approved change was NOT made
+    # ({code, message}, e.g. Meta refused it or the "Change budgets" permission is off), so the card says
+    # "Not made" straight away. None when it went through or nothing refused it.
+    blocked_reason: Optional[dict] = None
 
 
 # ── Capabilities (per-user agent toggles) ─────────────────────────────────────

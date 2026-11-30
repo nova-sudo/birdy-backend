@@ -131,8 +131,8 @@ async def check_guardrails(db, agent: dict, doc: dict, *, now_utc: datetime,
     if atype in BUDGET_ACTIONS:
         if not permissions.get("budgets"):
             return GuardrailResult.blocked(
-                "no_permission", "This agent isn't allowed to change budgets or bids. Turn on Budgets in its "
-                                 "permissions to let approved changes through.")
+                "no_permission", "This agent isn't allowed to change budgets or bids. Turn on 'Change budgets' in its "
+                                 "settings to let approved changes through.")
         cap = guardrails.get("max_budget_change_pct")
         for move in ((action.get("params") or {}).get("budget_moves") or []):
             before, after = move.get("before") or 0, move.get("after") or 0

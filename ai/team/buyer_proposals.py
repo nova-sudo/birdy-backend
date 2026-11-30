@@ -122,16 +122,17 @@ async def _stock_agent(db, user_id) -> dict | None:
     return await db[AGENTS].find_one({"user_id": user_id, "type": TYPE_STOCK})
 
 
-# QA2 A8: budget and bid changes need the Budgets permission, which can't be switched on in Birdy yet. The card
-# still goes up (the exact change, for the owner to make in Ads Manager), but says honestly that approving it
-# changes nothing on Meta: the app shows `blocked_reason.message` in place of "Marketing Guru makes the change".
+# QA2 A8: budget and bid changes need Marketing Guru's "Change budgets" permission (off by default; the owner turns
+# it on in the agent's settings). While it is off the card still goes up (the exact change, for the owner to make in
+# Ads Manager), but says honestly that approving it changes nothing on Meta: the app shows
+# `blocked_reason.message` in place of "Marketing Guru makes the change". Once it is on, approving the card makes the
+# change through ai/tools/buyer_apply.apply_meta_change.
 BUDGETS_LOCKED = "budgets_locked"
-LOCKED_CARD = ("Budget changes are locked in Birdy, not by Meta: Birdy doesn't let Marketing Guru change budgets "
-               "yet, so approving this won't change anything on Meta. To make this change now, do it yourself in "
-               "Ads Manager.")
-LOCKED_NOTE = ("Budget changes are locked in Birdy, not by Meta (Marketing Guru's Budgets permission is off and "
-               "can't be switched on in Birdy yet), so approving this card won't change Meta. Say that in this reply, first, and give "
-               "the exact change for the owner to make in Ads Manager.")
+LOCKED_CARD = ("Budget changes are off for Marketing Guru. Turn on 'Change budgets' in its settings, or make this "
+               "change yourself in Ads Manager.")
+LOCKED_NOTE = ("Budget changes are off for Marketing Guru (its 'Change budgets' permission is off), so approving this "
+               "card won't change Meta. Say that in this reply, first: the owner can turn on 'Change budgets' in "
+               "Marketing Guru's settings, or make the change themselves in Ads Manager; give the exact change.")
 
 
 async def budgets_locked(db, user_id) -> bool:
@@ -156,7 +157,7 @@ def with_lock(proposal: dict, locked: bool) -> dict:
     reason = proposal.get("blocked_reason") or {}
     current = reason.get("code") == BUDGETS_LOCKED
     if locked and (not current or reason.get("message") != LOCKED_CARD):
-        # Cards stored with older wording read with today's (it says the lock is Birdy's, not Meta's).
+        # Cards stored with older wording read with today's (where to turn it on).
         return {**proposal, "blocked_reason": {"code": BUDGETS_LOCKED, "message": LOCKED_CARD}}
     if not locked and current:
         return {k: v for k, v in proposal.items() if k != "blocked_reason"}

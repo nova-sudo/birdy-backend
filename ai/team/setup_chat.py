@@ -98,7 +98,8 @@ async def block(db, user_id: str, agent: str, step: str) -> dict:
         perms = stock.get("permissions") or {}
         if out["value"] is None:   # what it may change today: offered, not chosen
             out["suggestion"] = {k: bool(perms.get(k)) for k in ("ads", "adsets", "campaigns")}
-        out["budgets"] = False
+        # "Change budgets" is offered as a switch but never suggested: the owner turns it on themselves.
+        out["budgets"] = bool(perms.get("budgets"))
     elif step == "schedule":
         if out["value"] is None:
             user = await db["users"].find_one({"user_id": user_id}, {"timezone": 1}) or {}
@@ -263,7 +264,7 @@ _STAGES = {
     defs.MEDIA_BUYER: """1. clients: which clients you run ads for. Clients without a Meta ad account can't be run.
 2. cpl: the cost per lead to aim for, one number for every client and, where it differs, one per client, each in that client's own currency. Use the CPL targets Birdy already has as the starting suggestion. A client is green under its number and red over it by your loser multiple.
 3. playbook: how you work, in plain words, from the form's data: for pausing, adding and reviving ads whether you only flag, ask first or act on your own, how many ads you keep live, when an ad counts as a winner or a loser. Ask them to confirm. If they want a rule different (for example "judge an ad after 10 days, not 7", "keep 6 ads live", "pause losers on your own"), change it straight away with save_setup_step("playbook", {"changes": {...}}) using only the fields that change, then call show_setup_step("playbook") so the form shows the new rules, say in one line what changed, and ask them to confirm. Never say a rule is changed unless the tool said ok, and never ask them to confirm the old value after they asked for a new one.
-4. permissions: what you may change: ads, ad sets, campaigns. You never touch budgets.
+4. permissions: what you may change: ads, ad sets, campaigns, and budgets. Budgets stay off: never suggest them, and turn them on only when the owner asks. Even when on, every budget change waits for their approval on a card and stays within the max budget change per move.
 5. schedule: when you check and report each day, in their timezone, every day or weekdays only.
 6. slack: the Slack channel you post to, or not in Slack.
 

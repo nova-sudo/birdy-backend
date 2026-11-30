@@ -161,7 +161,7 @@ async def test_media_buyer_finishes_turns_on_and_unlocks_sales_coach(mock_db):
     assert {k["step"]: k["value"] for k in mb["known"]} == {
         "clients": "2 clients: Aura, Beaulea", "cpl": "£10 for every client; Beaulea £8",
         "playbook": "Asks first before pausing, adding or reviving ads",
-        "permissions": "Can change ads; never budgets", "schedule": "08:30 Europe/London, weekdays",
+        "permissions": "Can change ads; budgets off", "schedule": "08:30 Europe/London, weekdays",
         "slack": "C123"}
     # editing later is allowed and keeps it done
     again = await s.save_step(mock_db, U, s.MEDIA_BUYER, "slack", {"channel_id": None})
@@ -281,9 +281,19 @@ async def test_permissions_schedule_and_slack_land_on_the_stock_agent(mock_db):
         await s.save_step(mock_db, U, s.MEDIA_BUYER, step, body)
     agent = await _stock(mock_db)
     assert agent["permissions"] == {"ads": True, "adsets": False, "campaigns": False, "budgets": False}
+    # "Change budgets" is offered, never chosen: off unless the owner switches it on, and kept when left out
+    await s.save_step(mock_db, U, s.MEDIA_BUYER, "permissions", {"ads": True, "adsets": False, "campaigns": False,
+                                                                  "budgets": True})
+    assert (await _stock(mock_db))["permissions"]["budgets"] is True
+    await s.save_step(mock_db, U, s.MEDIA_BUYER, "permissions", {"ads": True, "adsets": False, "campaigns": False})
+    assert (await _stock(mock_db))["permissions"]["budgets"] is True
+    await s.save_step(mock_db, U, s.MEDIA_BUYER, "permissions", {"ads": True, "adsets": False, "campaigns": False,
+                                                                  "budgets": False})
+    assert (await _stock(mock_db))["permissions"]["budgets"] is False
     assert agent["scope"]["schedule"] == {"time": "08:30", "tz": "Europe/London", "days": "weekdays"}
     assert agent["settings"]["slack"]["channel_id"] == "C123"
     for step, bad in (("permissions", {"ads": "yes", "adsets": True, "campaigns": False}),
+                      ("permissions", {"ads": True, "adsets": True, "campaigns": False, "budgets": "yes"}),
                       ("schedule", {"time": "8am", "tz": "Europe/London"}),
                       ("schedule", {"time": "08:00", "tz": "Mars/Base"}),
                       ("schedule", {"time": "08:00", "tz": "UTC", "days": "sundays"}),
@@ -581,7 +591,7 @@ async def test_setup_chat_step_blocks_carry_their_form_data(mock_db):
     assert playbook["modes"] == {"remove": "ask", "add": "ask", "revive": "ask"} and playbook["creative"]["max_ads_live"]
     perms = await setup_chat.block(mock_db, U, "media_buyer", "permissions")
     assert perms["value"] is None and perms["budgets"] is False    # offered, not chosen
-    assert perms["suggestion"] == {"ads": True, "adsets": True, "campaigns": False}
+    assert perms["suggestion"] == {"ads": True, "adsets": True, "campaigns": False}   # never suggests budgets
     sched = await setup_chat.block(mock_db, U, "media_buyer", "schedule")
     assert sched["value"] is None and sched["default"] == {"time": "07:00", "tz": "Europe/London", "days": "daily"}
     slack = await setup_chat.block(mock_db, U, "media_buyer", "slack")

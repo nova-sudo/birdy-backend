@@ -60,6 +60,16 @@ async def _release(db, user_id: str, pid: str, reason: dict) -> None:
             return
 
 
+async def clear_block(db, user_id: str, pid: str) -> None:
+    """Drop a stored refusal: the change went through (a retry), or the card was just approved and its
+    "Change budgets is off" notice was about the pending card (apply sets a new one if it is refused)."""
+    for coll, _ in team_proposals._collections():
+        res = await db[coll].update_one({"user_id": user_id, "proposals.id": pid},
+                                        {"$unset": {"proposals.$.blocked_reason": ""}})
+        if res.matched_count:
+            return
+
+
 def _targets(change: dict) -> list[dict]:
     otype = change.get("level") or "adset"
     if change.get("type") == ACTION_SHIFT_BUDGET:
@@ -194,6 +204,7 @@ async def apply_meta_change(db, user_id, mongo_client=None, proposal_id=None, **
         raise
     executed = {"at": datetime.utcnow(), "type": change["type"], **res}
     await team_proposals.set_fields(db, user_id, pid, {"executed": executed})
+    await clear_block(db, user_id, pid)
     team_proposals.record({"op": OP[change["type"]], "proposal_id": pid, "change": change, **res})
     try:
         from ai.suggestions import store

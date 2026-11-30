@@ -14,7 +14,8 @@ async def test_a_budget_card_says_it_is_locked(mock_db, meta):  # noqa: F811
     [prop] = frame.turn.proposals
     # the field the app shows in place of "Marketing Guru makes the change"
     assert prop["blocked_reason"] == {"code": "budgets_locked", "message": bp.LOCKED_CARD}
-    assert "won't change anything on Meta" in prop["blocked_reason"]["message"]
+    assert prop["blocked_reason"]["message"] == ("Budget changes are off for Marketing Guru. Turn on 'Change budgets' "
+                                                 "in its settings, or make this change yourself in Ads Manager.")
     # QA3 G4: the banner says it once; the card body is the change itself
     assert bp.LOCKED_CARD not in prop["detail"] and not prop["detail"].startswith("Budget changes are locked")
     # the agent is told to say so in this reply
@@ -69,4 +70,6 @@ def test_an_old_locked_card_reads_with_todays_wording():
                               "message": "Budget changes are locked for Marketing Guru, so approving this won't change anything on Meta."}}
     out = bp.with_lock(old, True)
     assert out["blocked_reason"]["message"] == bp.LOCKED_CARD
-    assert "not by Meta" in out["blocked_reason"]["message"]
+    assert "Turn on 'Change budgets' in its settings" in out["blocked_reason"]["message"]
+    # and the wording that said it could not be switched on is gone
+    assert "can't be switched on" not in bp.LOCKED_NOTE and "yet" not in bp.LOCKED_CARD
