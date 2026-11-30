@@ -5,7 +5,9 @@ from ai.config import MAX_RESULT_CHARS
 
 
 # Fields a tool works out over all its data for the answer to copy (ai/team/grounding.py reads them).
-READY_FIELDS = ("answer_line", "bucket_line", "counted_line", "window_text", "table", "leak", "leak_text", "answer_note")
+READY_FIELDS = ("answer_line", "bucket_line", "counted_line", "window_text", "table", "leak", "leak_text", "answer_note",
+                "partial_day", "speed_table", "objection_line", "meta_access_line", "windows_moved", "label_a",
+                "label_b")
 
 
 def serialize_with_truncation(result: Any) -> str:

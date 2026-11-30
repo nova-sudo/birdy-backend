@@ -76,15 +76,17 @@ def previous_window(start: date, end: date) -> tuple[date, date]:
 
 def compare_window_text(now_start, now_end, before_start, before_end) -> str | None:
     """Both windows of a comparison in one line the answer copies (QA3 G8: a "-30.2%" Monday-against-Monday
-    answer gave no dates): 'Mon 2026-11-23 against Mon 2026-11-16', or 'Mon 2026-11-16 to Sun 2026-11-22
-    against Mon 2026-11-09 to Sun 2026-11-15'. The later window first. None when a date is missing."""
+    answer gave no dates): 'Mon 23 Nov 2026 against Mon 16 Nov 2026', or 'Mon 16 – Sun 22 Nov 2026 against
+    Mon 9 – Sun 15 Nov 2026'. The later window first. None when a date is missing."""
     try:
         days = [d if isinstance(d, date) else date.fromisoformat(str(d)[:10])
                 for d in (now_start, now_end, before_start, before_end)]
     except (TypeError, ValueError):
         return None
 
+    from ai.team.windows import human_span
+
     def span(a: date, b: date) -> str:
-        return describe(a) if a == b else f"{describe(a)} to {describe(b)}"
+        return human_span(a, b, weekdays=True)   # in words, never ISO (QA5 A3)
 
     return f"{span(days[0], days[1])} against {span(days[2], days[3])}"

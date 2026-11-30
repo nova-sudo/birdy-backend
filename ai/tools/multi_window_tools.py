@@ -462,6 +462,11 @@ async def get_daily_metrics(db, user_id, days=30, group_ids=None, mongo_client=N
         "groups": per_group[:MAX_RESULT_ITEMS],
         "total_groups": len(per_group),
     }
+    if any(r.get("meta_error") for r in per_group):
+        # The clients whose Meta can't be read, named from one source (QA5 A12).
+        from ai.tools.buyer_tools import meta_access_line
+        if access := await meta_access_line(db, user_id, group_ids):
+            out["meta_access_line"] = access
     # A combined series only when every client with data shares one currency.
     if len([r for r in per_group if r.get("days")]) > 1 and len(currencies) == 1:
         combined, previous = _split_series(all_rows, prev_since_iso, since_iso, until_iso)

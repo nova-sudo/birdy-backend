@@ -131,7 +131,7 @@ def short_span(start: str, end: str) -> str:
 
 
 def window_text(start, end, now=None) -> str | None:
-    """One window's dates for the answer to copy: 'Mon 16 Nov to Sun 22 Nov 2026', with the partial-day note when
+    """One window's dates for the answer to copy: 'Mon 16 – Sun 22 Nov 2026', with the partial-day note when
     it runs to today. None without dates."""
     if not start or not end:
         return None
@@ -140,10 +140,9 @@ def window_text(start, end, now=None) -> str | None:
     except ValueError:
         return None
 
-    def one(d):
-        return f"{d.strftime('%a')} {d.day} {d.strftime('%b')}"
-    text = one(s) if s == e else f"{one(s)} to {one(e)}"
-    text += f" {e.year}"
+    from ai.team.windows import human_span
+    # In words, never ISO (QA5 A3): 'Mon 23 – Sun 29 Nov 2026'.
+    text = human_span(s, e, weekdays=True)
     if e >= account_day():
         text += f" ({partial_day_note(now)})"
     return text
@@ -171,11 +170,31 @@ def separate_windows(a: tuple, b: tuple, preset_b=None) -> tuple:
         return (w[1], w[0])   # later end first; on the same end, the later start (the shorter window)
     keep, other = (b, a) if key(b) >= key(a) else (a, b)
     prev = previous_for(preset_b if keep is b else None, keep[0], keep[1])
-    note = (f"The two windows asked for ({short_span(*other)} and {short_span(*keep)}) share days, so a change "
-            f"between them would count the same days twice. Compared {short_span(*keep)} with the "
-            f"{(date.fromisoformat(keep[1]) - date.fromisoformat(keep[0])).days + 1} days just before it "
-            f"({short_span(*prev)}) instead.")
+    # The move said the way the answer copies it (QA5 A4): "Compared 23-29 Nov with 16-22 Nov, because the last
+    # 14 days include the last 7."
+    note = (f"Compared {short_span(*keep)} with {short_span(*prev)}, because {_overlap_words(other, keep)}. Two "
+            f"windows that share days are never compared: a change between them would count the same days twice.")
     return prev, keep, note
+
+
+def _window_words(w: tuple) -> str:
+    """'the last 7 days', 'last week', 'this week', 'this month', else '16-22 Nov'."""
+    for name, words in (("last_7d", "the last 7 days"), ("last_14d", "the last 14 days"), ("last_30d", "the last 30 days"),
+                        ("last_week", "last week"), ("this_week", "this week"), ("mtd", "this month")):
+        if tuple(preset_dates(name)) == tuple(w):
+            return words
+    return short_span(*w)
+
+
+def _overlap_words(other: tuple, keep: tuple) -> str:
+    """Why two windows were moved apart: 'the last 14 days include the last 7'."""
+    o, k = _window_words(other), _window_words(keep)
+    contains = other[0] <= keep[0] and keep[1] <= other[1]
+    if o.startswith("the last ") and k.startswith("the last ") and contains:
+        return f"{o} include {k[:-len(' days')]}"
+    if contains:
+        return f"{o} {'include' if o.startswith('the last ') else 'includes'} {k}"
+    return f"{o} and {k} share days"
 
 
 CLAMP_NOTE = "Ends yesterday (today isn't complete)"

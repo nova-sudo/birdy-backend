@@ -406,6 +406,8 @@ async def get_sales_outcomes(db, user_id, group_ids=None, preset=DEFAULT_PRESET,
     out = {
         "preset": None if explicit else preset, "window": {"start": start, "end": end}, "totals": totals,
         "speed_summary": speed_rows, "speed_totals": speed_totals,
+        # The speed answer's table, ready to copy and swapped in by the server (QA5 A9: p90 and counts were left out).
+        "speed_table": speed_table(speed_rows, speed_totals),
         **({"previous_window": {"start": prev[0], "end": prev[1]}} if prev else {}),
         "definitions": {k: outcomes.get(k) for k in ("booked", "closed")}, "speed_target_minutes": target,
         "clients": rows,
@@ -449,6 +451,27 @@ def speed_summary(rows: list[dict], groups: list[dict]) -> tuple[list[dict], dic
         totals["median"] = _hm(_quantile(seconds, 0.5) / 60)
         totals["p90"] = _hm(_quantile(seconds, 0.9) / 60)
     return out, totals
+
+
+def speed_table(rows: list[dict], totals: dict) -> str | None:
+    """Client | Leads | Called | Not called | % within target | Median | p90, one row per client and the total."""
+    if not rows:
+        return None
+
+    def cell(v, pct=False):
+        if v is None:
+            return "—"
+        return f"{v:.0f}%" if pct else (f"{v:,}" if isinstance(v, int) else str(v))
+    lines = ["| Client | Leads | Called | Not called | % within target | Median | p90 |", "|---|---|---|---|---|---|---|"]
+    for r in rows:
+        lines.append(f"| {r.get('client')} | {cell(r.get('leads'))} | {cell(r.get('called'))} | "
+                     f"{cell(r.get('not_called'))} | {cell(r.get('within_target_pct'), True)} | {cell(r.get('median'))} | "
+                     f"{cell(r.get('p90'))} |")
+    t = totals or {}
+    lines.append(f"| All {t.get('clients', len(rows))} clients | {cell(t.get('leads'))} | {cell(t.get('called'))} | "
+                 f"{cell(t.get('not_called'))} | {cell(t.get('within_target_pct'), True)} | {cell(t.get('median'))} | "
+                 f"{cell(t.get('p90'))} |")
+    return "\n".join(lines)
 
 
 def _fit(out: dict) -> dict:

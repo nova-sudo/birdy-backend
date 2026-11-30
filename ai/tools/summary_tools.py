@@ -371,6 +371,11 @@ async def get_account_summary(db, user_id, preset="last_7d", group_ids=None, sor
         extra["dates_line"] = wc.pair_text(previous["start"], previous["end"], window["start"], window["end"])
     if window.get("includes_today"):
         extra["partial_day"] = wc.partial_day_note()
+    if errors:
+        # The clients whose Meta can't be read, named from one source (QA5 A12).
+        from ai.tools.buyer_tools import meta_access_line
+        if access := await meta_access_line(db, user_id, group_ids):
+            extra["meta_access_line"] = access
     return {
         "overall": overall,
         "totals_by_currency": by_currency,

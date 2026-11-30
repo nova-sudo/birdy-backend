@@ -768,13 +768,25 @@ async def get_objection_patterns(db, user_id, group_id=None, preset="last_30d", 
     known = [c for c in calls.values() if c["booked"] is not None]
     sources = {k: sum(1 for c in calls.values() if c["source"] == k) for k in ("analysis", "grade", "transcript")}
     return {"window": _label(start, end), "calls_read": len(calls), "calls_by_source": sources,
-            "calls_with_objection": with_objection,
+            "calls_with_objection": with_objection, "objection_line": objection_line(len(calls), with_objection, rows),
             "booking_rate_all_pct": _pct(sum(1 for c in known if c["booked"]), len(known)), "patterns": rows[:12],
             "cost": "none: stored analyses, grades and transcripts",
             "note": ("A sample, not every call: calls analysed or graded, plus every other transcribed call "
                      "(objections said in so many words). Quotes are the call's own words, checked against its "
                      "transcript. booking_rate_pct is over the calls whose outcome is known (outcome_known); a "
                      "transcript alone has no outcome. Say how many calls this read.")}
+
+
+def objection_line(calls_read: int, with_objection: int, rows: list[dict]) -> str:
+    """The counts in one line the answer copies, worded so the two can't be confused (QA5 A13: "timing (3) and not
+    interested (2)… found in 4 out of the 5 calls"): '4 of the 5 calls read raised at least one objection. By type
+    (calls raising it; one call can raise more than one): timing 3, not interested 2.'"""
+    head = (f"{with_objection} of the {calls_read} call{'s' if calls_read != 1 else ''} read raised at least one "
+            f"objection.")
+    if not rows:
+        return head
+    types = ", ".join(f"{p['objection']} {p['calls']}" for p in rows[:6]) + (", …" if len(rows) > 6 else "")
+    return f"{head} By type (calls raising it; one call can raise more than one): {types}."
 
 
 # ── S16 / S13: grading ────────────────────────────────────────────────────────

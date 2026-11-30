@@ -66,7 +66,7 @@ async def test_a_calendar_month_reads_the_monthly_insights(mock_db, monkeypatch)
     out = await summary_tools.get_account_summary(mock_db, U, preset="2026-10")
     assert seen == {"year": 2026}
     assert out["window"] == {"preset": "2026-10", "start": "2026-10-01", "end": "2026-10-31", "includes_today": False,
-                             "window_text": "Thu 1 Oct to Sat 31 Oct 2026"}
+                             "window_text": "Thu 1 – Sat 31 Oct 2026"}   # in words (QA5 A3)
     row = out["groups"][0]
     assert (row["spend"], row["leads"], row["cpl"]) == (300.0, 20.0, 15.0)
 

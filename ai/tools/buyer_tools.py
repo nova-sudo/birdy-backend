@@ -693,6 +693,14 @@ _BUCKET_LABELS = (("kill_candidate", "Kill"), ("scale_candidate", "Scale"), ("ho
                   ("too_early", "Too early"), ("no_target", "No target"))
 
 
+def against_target(r: dict) -> float:
+    """An ad's CPL against its client's target (no leads: worst of all), the order every bucket names its ads in."""
+    t, cpl = r.get("target_cpl"), r["now"].get("cpl")
+    if not r["now"].get("leads"):
+        return float("inf")
+    return (cpl / t) if (t and cpl is not None) else (cpl or 0)
+
+
 def _bucket_line(counts: dict, rows: list | None = None) -> str:
     """The answer format's bucket lines for ads, one line a group, with every ad that spent: act = kill,
     watch = hold or no target, fine = scale, and too early apart. With `rows`, each line names its worst one
@@ -703,11 +711,7 @@ def _bucket_line(counts: dict, rows: list | None = None) -> str:
         return (f"Act · {counts['kill_candidate']} (kill) / Watch · {watch} / "
                 f"Fine · {counts['scale_candidate']} (scale) / Too early · {counts['too_early']}")
 
-    def ratio(r):
-        t, cpl = r.get("target_cpl"), r["now"].get("cpl")
-        if not r["now"].get("leads"):
-            return float("inf")
-        return (cpl / t) if (t and cpl is not None) else (cpl or 0)
+    ratio = against_target
 
     def names(signals, best=False, n=BUCKET_NAMES_MAX, key=ratio):
         picked = sorted((r for r in rows if r["signal"] in signals), key=key, reverse=not best)[:n]
@@ -777,8 +781,10 @@ def _ad_table(rows: list, per_side: int = 3) -> list:
     """Up to three kill and three scale candidates, biggest spend first, as table rows. spend is the window's
     money and impressions its count (QA2 D8: the Spend column used to hold the spend % change, and
     impressions were not in the table, so rows cut from `ads` had none); the changes sit in *_change."""
-    picked = ([r for r in rows if r["signal"] == "kill_candidate"][:per_side]
-              + [r for r in rows if r["signal"] == "scale_candidate"][:per_side])
+    # The same ads, in the same order, as the bucket line names (QA5 A8: the Kill section named other ads than
+    # "Act · 15"): one source for both.
+    picked = (sorted((r for r in rows if r["signal"] == "kill_candidate"), key=against_target, reverse=True)[:per_side]
+              + sorted((r for r in rows if r["signal"] == "scale_candidate"), key=against_target)[:per_side])
     return [{"ad": f"{r['ad']} · {r['client']}", "call": "kill" if r["signal"] == "kill_candidate" else "scale",
              "spend": _money_text(r["now"]["spend"], r.get("currency")), "impressions": int(r["now"]["impressions"]),
              "leads": int(r["now"]["leads"]), "cpl": _money_text(r["now"]["cpl"], r.get("currency")),
@@ -1018,23 +1024,27 @@ def account_flags(acc: dict, cur) -> tuple[dict, list[dict]]:
     if cap:
         cap_used = round(100 * (spent or 0) / cap, 1)
         if cap_used >= 100:
-            flags.append({"severity": "critical", "issue": f"Spend cap reached ({spent:g} of {cap:g}): delivery stopped"})
+            flags.append({"severity": "critical", "issue": f"Spend cap reached ({_money_text(spent or 0, cur)} of "
+                                                           f"{_money_text(cap, cur)}): delivery stopped"})
         elif cap_used >= 85:
-            flags.append({"severity": "warning", "issue": f"Spend cap {cap_used:g}% used ({spent:g} of {cap:g})"})
+            flags.append({"severity": "warning", "issue": f"Spend cap {cap_used:.0f}% used ({_money_text(spent or 0, cur)} "
+                                                          f"of {_money_text(cap, cur)})"})
     funding = acc.get("funding_source_details") or {}
     ftype = mb.FUNDING_TYPE.get(funding.get("type"), funding.get("type")) if funding else None
     if not funding or ftype in ("UNSET", "FS_NULL"):
         flags.append({"severity": "warning", "issue": "No payment method readable on the account"})
     if status == "IN_GRACE_PERIOD":
+        # Money with its currency (QA5 A6: "balance due 57.88" had no £).
         flags.append({"severity": "critical", "issue": f"Payment failed: payment in grace period, balance due "
-                                                       f"{balance or 0:g}"})
+                                                       f"{_money_text(balance or 0, cur)}"})
     elif status == "DISABLED" and acc.get("disable_reason") == 3:
         flags.append({"severity": "critical", "issue": "Payment problem: account disabled for a payment risk"})
     elif status in ("UNSETTLED", "PENDING_SETTLEMENT") and not ordinary_balance:
-        flags.append({"severity": "critical", "issue": f"Payment problem: unsettled balance {balance or 0:g}, past the "
-                                                       f"{PAYMENT_BALANCE_THRESHOLD:g} threshold"})
+        flags.append({"severity": "critical", "issue": f"Payment problem: unsettled balance {_money_text(balance or 0, cur)}, "
+                                                       f"past the {_money_text(PAYMENT_BALANCE_THRESHOLD, cur)} threshold"})
     if ordinary_balance and status != "ACTIVE":
-        status_note = f"balance due {balance or 0:g}, billed at the account's threshold: not a payment problem"
+        status_note = (f"balance due {_money_text(balance or 0, cur)}, billed at the account's threshold: not a "
+                       "payment problem")
     else:
         status_note = None
     summary = {"status": status_words(status), "status_code": status, **({"status_note": status_note} if status_note else {}),
@@ -1143,6 +1153,30 @@ async def connection_health(db, user_id, group_ids=None) -> dict:
             "ok_clients": counts["ok"],
             "basis": ("Each client's own Meta sync: no_access = its last refresh failed on permissions or an "
                       "expired token, stale = no good refresh in the last day. Covers inactive clients too.")}
+
+
+META_ACCESS_WORDS = "Meta connection expired, reconnect in Settings"
+
+
+def access_line(connections: dict | None) -> str | None:
+    """Every client Birdy can no longer read Meta for, named, in one line (QA5 A12: health named one client while
+    other tools reported six): 'Meta connection expired, reconnect in Settings: Contoured Body Bedford; BBL
+    Lanarkshire (paused); …'. None when every connection works."""
+    rows = [r for r in (connections or {}).get("clients") or [] if r.get("state") == "no_access"]
+    if not rows:
+        return None
+    names = [((r.get("client") or {}).get("name") if isinstance(r.get("client"), dict) else r.get("name"))
+             for r in rows]
+    shown = [f"{n} (paused)" if r.get("active") is False else n for n, r in zip(names, rows) if n]
+    return f"{META_ACCESS_WORDS}: {'; '.join(shown)}."
+
+
+async def meta_access_line(db, user_id, group_ids=None) -> str | None:
+    """access_line from each client's own sync state: the one source every tool names these clients from."""
+    try:
+        return access_line(await connection_health(db, user_id, group_ids))
+    except Exception:
+        return None
 
 
 def health_lines(connections: dict, clients: list, errors: list, token_flags: list) -> dict:
@@ -1316,6 +1350,7 @@ async def get_account_health(db, user_id, mongo_client=None, group_ids=None, **_
                             + (f", {checked['unreadable']} unreadable (see errors)" if checked["unreadable"] else "")
                             + "."),
            "connections": connections,
+           **({"meta_access_line": line} if (line := access_line(connections)) else {}),
            "owner_login": {**tok, "flags": token_flags,
                            "note": ("The owner's own Meta login only. Whether Birdy can still read each client's "
                                     "ad account is in connections: never say every client is connected from "

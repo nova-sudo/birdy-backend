@@ -68,6 +68,93 @@ def _from_raw(result) -> dict | None:
     return found or None
 
 
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_DATE_TOKEN = re.compile(r"(?P<iso>\d{4}-\d{2}-\d{2})|(?P<year>\b20\d\d\b)|"
+                         r"(?P<month>\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b\.?)|"
+                         r"(?P<day>(?<![\d:.])\b\d{1,2}(?:st|nd|rd|th)?\b(?![:.]\d))", re.I)
+
+
+def days_in_text(text: str | None, year: int | None = None) -> list[date]:
+    """The dates a window line names, in order, whether ISO ('2026-11-23') or in words ('Mon 23 – Sun 29 Nov 2026',
+    '30 Oct–5 Nov', '23 Nov against 16 Nov'), QA5 A3. A day takes the next month (and year) written after it; a
+    missing year is `year` (the agency's by default)."""
+    out: list[list] = []          # [day, month or None, year or None]
+    for m in _DATE_TOKEN.finditer(text or ""):
+        if m.group("iso"):
+            d = _day(m.group("iso"))
+            if d:
+                out.append([d.day, d.month, d.year])
+        elif m.group("day"):
+            out.append([int(re.match(r"\d+", m.group("day")).group(0)), None, None])
+        elif m.group("month"):
+            mon = _MONTHS.index(m.group("month")[:3].title()) + 1
+            for item in out:
+                if item[1] is None:
+                    item[1] = mon
+        elif m.group("year"):
+            for item in out:
+                if item[2] is None and item[1] is not None:
+                    item[2] = int(m.group("year"))
+    if year is None:
+        from core.constants import agency_today
+        year = agency_today().year
+    days = []
+    for d, mon, y in out:
+        if mon is None:
+            continue
+        try:
+            days.append(date(y or year, mon, d))
+        except ValueError:
+            continue
+    return days
+
+
+def human_span(s: date, e: date, weekdays: bool = False) -> str:
+    """A window in words for the owner (QA5 A3: 'Mon 2026-11-23 to Sun 2026-11-29' leaked): 'Mon 23 – Sun 29 Nov
+    2026' with weekdays, '23–29 Nov 2026' without; one day 'Mon 23 Nov 2026'."""
+    def wd(d):
+        return f"{_WEEKDAYS[d.weekday()]} " if weekdays else ""
+    if s == e:
+        return f"{wd(s)}{s.day} {_MONTHS[s.month - 1]} {s.year}"
+    if not weekdays:
+        return long(s, e)
+    if (s.year, s.month) == (e.year, e.month):
+        return f"{wd(s)}{s.day} – {wd(e)}{e.day} {_MONTHS[e.month - 1]} {e.year}"
+    if s.year == e.year:
+        return f"{wd(s)}{s.day} {_MONTHS[s.month - 1]} – {wd(e)}{e.day} {_MONTHS[e.month - 1]} {e.year}"
+    return f"{wd(s)}{s.day} {_MONTHS[s.month - 1]} {s.year} – {wd(e)}{e.day} {_MONTHS[e.month - 1]} {e.year}"
+
+
+_WD = r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\.?,?\s+"
+_ISO_SPAN = re.compile(rf"(?<![\w/=?&\-])({_WD})?(\d{{4}}-\d{{2}}-\d{{2}})(?![\w\-])"
+                       rf"(?:\s*(?:to|–|—|-|through|until|till)\s*({_WD})?(\d{{4}}-\d{{2}}-\d{{2}})(?![\w\-]))?")
+_KEEP_RAW = re.compile(r":::ui.*?:::|\]\([^)]*\)|`[^`\n]*`", re.S)
+
+
+def humanize_dates(text: str | None) -> str:
+    """Raw ISO dates in owner-facing text in words ('Mon 2026-11-23 to Sun 2026-11-29' -> 'Mon 23 – Sun 29 Nov
+    2026'), QA5 A3. Forms, links and code are left alone."""
+    if not text or not _ISO.search(text):
+        return text
+
+    def one(m: re.Match) -> str:
+        s, e = _day(m.group(2)), _day(m.group(4)) if m.group(4) else None
+        if s is None or (m.group(4) and e is None):
+            return m.group(0)
+        e = e or s
+        if e < s:
+            return m.group(0)
+        return human_span(s, e, weekdays=bool(m.group(1) or m.group(3)))
+
+    out, last = [], 0
+    for k in _KEEP_RAW.finditer(text):
+        out.append(_ISO_SPAN.sub(one, text[last:k.start()]))
+        out.append(k.group(0))
+        last = k.end()
+    out.append(_ISO_SPAN.sub(one, text[last:]))
+    return "".join(out)
+
+
 def result_windows(result) -> list[tuple[date, date]]:
     """The windows a tool result says it covers, the later first: [(start, end)], [] when it says none."""
     parsed = _parse(result)
@@ -77,7 +164,7 @@ def result_windows(result) -> list[tuple[date, date]]:
         return []
     text = parsed.get("window_text")
     if isinstance(text, str):
-        days = [d for d in (_day(x) for x in _ISO.findall(text)) if d]
+        days = days_in_text(text)
         if len(days) >= 4:
             return [(days[0], days[1]), (days[2], days[3])]
         if len(days) == 2 and "against" in text:

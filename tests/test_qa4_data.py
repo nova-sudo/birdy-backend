@@ -369,7 +369,7 @@ async def test_call_drop_is_sorted_by_percent_with_each_clients_connect_rate(moc
     assert [c["client_group_name"] for c in out["clients"]] == ["Marika", "BBL"]
     assert out["clients_order"] == "biggest % drop first"
     table = out["table"].splitlines()
-    assert table[2].startswith("| Marika | 0 | 14 | -100% (no calls) | — | 50% |")
+    assert table[2].startswith("| Marika | 0 | 14 | stopped | — | 50% |")      # QA5 A6
     assert "| 24.7% | 29.7% |" in table[3]
 
 

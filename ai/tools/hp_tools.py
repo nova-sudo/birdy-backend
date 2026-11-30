@@ -180,6 +180,12 @@ def counted_line(out: dict, group_ids=None) -> str | None:
     if "total_calls" not in t:
         return None
     n = t.get("clients_counted", 0)
+    w = out.get("window") or {}
+    rows = out.get("call_center") or []
+    if group_ids and len(group_ids) == 1 and len(rows) == 1 and rows[0].get("client_group_name"):
+        # One client: "Aura: 1,014 calls (last 30 days, 31 Oct–29 Nov 2026)", never "across the 1 client asked for;
+        # no client with calls was left out" (QA5 A11), and always which window it is.
+        return f"{rows[0]['client_group_name']}: {t['total_calls']:,} calls ({_window_words(out)})."
     who = (f"the {n} client{'s' if n != 1 else ''} asked for" if group_ids else
            f"{n} active client{'s' if n != 1 else ''} with a call centre")
     line = f"{t['total_calls']:,} calls across {who}"
@@ -198,6 +204,22 @@ def counted_line(out: dict, group_ids=None) -> str | None:
         from ai.tools.window_check import short_span
         line += f" ({short_span(w['since'], w['until'])})"
     return line + "."
+
+
+_PRESET_WORDS = {"last_7d": "last 7 days", "last_14d": "last 14 days", "last_30d": "last 30 days", "today": "today so far",
+                 "yesterday": "yesterday", "this_week": "this week so far", "last_week": "last week", "mtd": "this month",
+                 "this_month": "this month", "last_month": "last month", "maximum": "all time"}
+
+
+def _window_words(out: dict) -> str:
+    """'last 7 days, 23–29 Nov 2026', '23–29 Nov 2026' for explicit dates, 'all time'."""
+    w = out.get("window") if isinstance(out.get("window"), dict) else {}
+    named = _PRESET_WORDS.get(str(out.get("preset") or ""))
+    if w.get("since") and w.get("until"):
+        from ai.team.windows import human_span
+        span = human_span(date.fromisoformat(str(w["since"])[:10]), date.fromisoformat(str(w["until"])[:10]))
+        return f"{named}, {span}" if named and named != "all time" else span
+    return named or "all time"
 
 
 async def _named_rows(db, user_id, ids, since, until, shown_ids) -> list[dict]:
@@ -468,9 +490,10 @@ def _trend_table(clients: list, spans) -> str:
         return "—" if v is None else f"{v:g}%"
     for c in clients:
         pct = c["calls_change_pct"]
-        change = (f"{pct:+g}%" if pct is not None else ("new" if c["calls"][0] else "—"))
+        # A whole percent, and "stopped" when calls went to none (QA5 A6: "+229.84%", "-100% (no calls)").
+        change = (f"{pct:+.0f}%" if pct is not None else ("new" if c["calls"][0] else "—"))
         if c["calls"][1] and not c["calls"][0]:
-            change = "-100% (no calls)"
+            change = "stopped"
         cr = c.get("connect_rate") or [None, None]
         lines.append(f"| {c['client_group_name']} | {c['calls'][0]:,} | {c['calls'][1]:,} | {change} | "
                      f"{rate(cr[0])} | {rate(cr[1])} |")
