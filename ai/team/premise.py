@@ -161,3 +161,65 @@ def neutral_ask(question: str, results: list[str] | None, client_group_id: str |
             "it was sent as a neutral \"what changed\" question. Don't tell the owner there was a "
             f"{word}.")
     return new, note
+
+
+# ── QA4 G5: figures in an ask come from this reply's tools ───────────────────
+# Birdy asked Sales Coach about "the 51% drop" before it had read any data: the figure was its own guess, and the
+# asked agent set out to explain it. A percent or money figure in an ask that no tool result this reply holds (and
+# the owner didn't write) is taken out before the ask is sent.
+
+_FIG = r"(?<![\w.])[+\-−]?(?:[£$€]\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s?%)"
+_FIG_RE = re.compile(_FIG)
+_NUM = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?")
+
+
+def _value(fig: str) -> float | None:
+    m = re.search(r"\d[\d,]*(?:\.\d+)?", fig)
+    try:
+        return float(m.group(0).replace(",", "")) if m else None
+    except ValueError:
+        return None
+
+
+def _pool(texts) -> list[float]:
+    out = []
+    for t in texts:
+        for m in _NUM.finditer(str(t or "")):
+            try:
+                out.append(abs(float(m.group(0).replace(",", ""))))
+            except ValueError:
+                pass
+    return out
+
+
+def _grounded(fig: str, pool: list[float]) -> bool:
+    v = _value(fig)
+    if v is None:
+        return True
+    pct = "%" in fig
+    # A rounded figure counts ("51%" for -50.9; "£120" for 120.52); a percent may also be written as a ratio.
+    return any(abs(v - p) <= (0.5 if pct or float(v).is_integer() else 0.01) or (pct and abs(v - 100 * p) <= 0.5)
+               for p in pool)
+
+
+def strip_ungrounded_figures(question: str, results: list[str] | None, owner_message: str | None
+                             ) -> tuple[str, str | None]:
+    """(the ask with its ungrounded % and money figures taken out, a note for the asker or None)."""
+    figs = [m.group(0) for m in _FIG_RE.finditer(question or "")]
+    if not figs:
+        return question, None
+    pool = _pool([*(results or []), owner_message or ""])
+    bad = [f for f in dict.fromkeys(figs) if not _grounded(f, pool)]
+    if not bad:
+        return question, None
+    text = question
+    for f in bad:
+        e = re.escape(f)
+        text = re.sub(rf"\s*\(\s*{e}\s*\)", "", text)
+        text = re.sub(rf"\s+(?:by|of|around|about|roughly|nearly|almost|over|under|~)\s+{e}(?![\d%])", "", text)
+        text = re.sub(rf"{e}(?![\d%])\s*", "", text)
+    text = re.sub(r"\b([Aa])n(\s+)(?=[^aeiouAEIOU\s])", r"\1\2", text)
+    text = re.sub(r"[ \t]{2,}", " ", re.sub(r"\s+([,.;:?!])", r"\1", text)).strip()
+    note = (f"Your ask quoted {', '.join(b.strip() for b in bad)}, which no tool result in this reply holds; it was "
+            "sent without it. Quote only figures your tools returned.")
+    return text, note

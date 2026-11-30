@@ -6,6 +6,7 @@ through the web chat's path (routers/chat.run_chat_reply), billed once and archi
 Everything runs on mongomock with scripted providers: no model calls, no live DB, no external calls.
 """
 
+from ai.team.windows import preset_label  # QA4 G1: the route shows dates
 import asyncio
 import json
 import types
@@ -81,7 +82,7 @@ async def test_media_buyer_answer_then_trail(mock_db, owner, use, registry):
     assert answer == "**Aura** is fine: CPL held at £12."
     lines = trail.split("\n")
     assert lines[0] == "Route:"
-    assert lines[1].startswith("1. Marketing Guru, asked by you · used Campaign figures (last_7d) · ")
+    assert lines[1].startswith(f"1. Marketing Guru, asked by you · used Campaign figures ({preset_label('last_7d')}) · ")
     assert lines[1].endswith(" credits") and " s · " in lines[1]
     assert lines[2].startswith("Total: ") and lines[2].endswith(" credits")
     sid = convo.split()[2]

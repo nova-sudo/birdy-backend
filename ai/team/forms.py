@@ -28,7 +28,7 @@ ABOUT_KEY = "ask_about"
 
 _TYPED_CHOICE = re.compile(
     r"[^.!?\n]*\b(let me know (?:your|which|how many|if)|reply with|tell me (?:which|how many)|"
-    r"type (?:the|a|how)|choose (?:to|whether)|you can choose)\b[^.!?\n]*[.!?]?", re.I)
+    r"type (?:the|a|how)|choose (?:to|whether)|you can choose|(?:please )?specify (?:how many|which|the number))\b[^.!?\n]*[.!?]?", re.I)
 
 FORM_NOTE = ("{who} put up a confirm form; it is shown to the owner under your answer, as a form. Say in one line "
              "that the owner can pick there. Never ask them to type or tell you a choice, and don't copy the form.")
@@ -61,8 +61,28 @@ def lift(answer: str, *, owner: str, client_group_id: str | None, about: str) ->
         forms.append(":::ui\n" + json.dumps(parsed, ensure_ascii=False) + "\n:::")
         return ""
 
-    text = UI_BLOCK.sub(take, answer or "")
+    text = without_forms(answer or "", take)
     return re.sub(r"\n{3,}", "\n\n", text).strip(), forms
+
+
+_LEAD_IN = re.compile(r"[ \t]*:[ \t]*\n*[ \t]*$")
+
+
+def without_forms(text: str, take=None) -> str:
+    """The text with its :::ui blocks out. A lead-in that ended on a colon before a form ("Here's the scope of
+    the recorded calls available for analysis:") now says where the form went: "... (form below)." (QA4 G9:
+    the route panel ended on a bare colon)."""
+    out, at = [], 0
+    for m in UI_BLOCK.finditer(text or ""):
+        before = text[at:m.start()]
+        if take is not None:
+            take(m)
+        if _LEAD_IN.search(before):
+            before = _LEAD_IN.sub(" (form below).\n", before)
+        out.append(before)
+        at = m.end()
+    out.append((text or "")[at:])
+    return "".join(out)
 
 
 def attach(reply: str, forms: list[str]) -> str:
@@ -115,7 +135,9 @@ def ensure_confirm_form(reply: str, agent: str, client_group_id: str | None = No
     """A reply offering a paid call analysis without its confirm form: the form goes in, the "let me know how
     many" sentence goes (QA3 G11). In another agent's reply (Marketing Guru passing Sales Coach's offer on) the
     form is tagged for Sales Coach, so pressing it runs Sales Coach's analysis."""
-    if ":::ui" in (reply or "") or not _PAID_OFFER.search(reply or ""):
+    # A checklist line ("☐ Wed · analyse call handling for X") is a task for the week, not an offer (QA4).
+    offer_text = "\n".join(ln for ln in (reply or "").split("\n") if not re.match(r"\s*(?:[-*•]\s*)?☐", ln))
+    if ":::ui" in (reply or "") or not _PAID_OFFER.search(offer_text):
         return reply
     if lifted:
         return reply      # an asked agent's own form is already going under the reply

@@ -146,6 +146,7 @@ TOOL_LABELS = {
     "edit_card": "Edited a card",
     "get_account_health": "Account health",
     "get_ad_changes": "Ad changes",
+    "get_top_ads": "Top ads",
     "get_ad_daily_series": "Ads day by day",
     "get_bookings_by_rep_and_ad": "Bookings by rep and ad",
     "get_breakdowns": "Audience breakdowns",
@@ -228,7 +229,7 @@ def tool_entry(name: str, detail: Optional[str], result=None) -> dict:
     """One `step.tools` entry: {name, label, detail}, plus kind "slack" for a Slack tool. With the call's
     result, a proposal tool's label says what it really did (outcome_label)."""
     entry = {"name": name, "label": (outcome_label(name, result) if result is not None else None) or tool_label(name),
-             "detail": detail}
+             "detail": detail if name.startswith("ask_") else dated_detail(detail, result)}
     if tool_kind(name):
         entry["kind"] = tool_kind(name)
     return entry
@@ -264,6 +265,35 @@ def outcome_label(name: str, result) -> Optional[str]:
             return f"Checked {noun}: already exists as {dup or m.group(1)}"
         return f"Checked {noun}: not proposed"
     return None
+
+
+_PRESET_BIT = re.compile(r"^(?:last_\w+|this_\w+|today|yesterday|maximum|lifetime|mtd)$", re.I)
+_DATE_BIT = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def dated_detail(detail: Optional[str], result=None) -> Optional[str]:
+    """A tool row's detail with its real dates in place of the raw preset (QA4 G1: the route said "last_7d"):
+    the result's own window when it states one ("22–28 Nov"), else the preset resolved to dates. Other bits
+    (a level, a search) stay."""
+    from ai.team import windows
+    dates = windows.label(result) if result is not None else None
+    bits = [b.strip() for b in (detail or "").split(", ") if b.strip()]
+    rest, presets, isos = [], [], []
+    for b in bits:
+        if _DATE_BIT.search(b):
+            isos.extend(_DATE_BIT.findall(b))
+            continue
+        (presets if _PRESET_BIT.match(b) else rest).append(b)
+    if not dates and isos:
+        days = sorted({windows._day(x) for x in isos} - {None})
+        dates = windows.short(days[0], days[-1]) if days else None
+    if not dates and presets:
+        dates = windows.preset_label(presets[0])
+        if not dates:
+            rest = presets[:1] + rest
+    if not dates:
+        return detail
+    return clip(", ".join([dates, *rest]), SUMMARY_MAX)
 
 
 def tool_label(name: str) -> str:
@@ -307,7 +337,16 @@ def split_summary(answer: str) -> tuple[str, Optional[str]]:
     if not m:
         return (answer or "").strip(), None
     cleaned = (answer[: m.start()] + answer[m.end():]).strip()
-    return cleaned, clip(m.group(1).strip(" .`"), SUMMARY_MAX)
+    said = clip(m.group(1).strip(" .`"), SUMMARY_MAX)
+    # "SUMMARY: Done" says nothing the step's status doesn't (QA4 G9: the route read ", Done Done").
+    return cleaned, (None if is_bare_status(said) else said)
+
+
+_BARE_STATUS = re.compile(r"^(?:done|answered|complete[d]?|finished|ok(?:ay)?|ready|success|n/?a|none)[.!]?$", re.I)
+
+
+def is_bare_status(text: Optional[str]) -> bool:
+    return bool(_BARE_STATUS.match((text or "").strip()))
 
 
 def summarize(text: str) -> str:
@@ -315,7 +354,7 @@ def summarize(text: str) -> str:
     plain = _MD.sub("", text or "")
     plain = " ".join(plain.split())
     first = re.split(r"(?<=[.!?])\s", plain, maxsplit=1)[0] if plain else ""
-    return clip(first, SUMMARY_MAX)
+    return "" if is_bare_status(first) else clip(first, SUMMARY_MAX)
 
 
 # ── Usage ─────────────────────────────────────────────────────────────────────

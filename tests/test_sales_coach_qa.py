@@ -632,9 +632,10 @@ async def test_an_ask_to_sales_coach_carries_the_definition(mock_db, monkeypatch
     from ai.team.setup import TEAM_AGENTS
     await mock_db[TEAM_AGENTS].insert_one({"_id": f"sales_coach:{U}", "user_id": U, "key": "sales_coach", "settings": {
         "outcomes": {"booked": {"kind": "tag", "value": "booked call", "label": "Booked Call"}}}})
-    out = await delegation._with_booked_note(mock_db, U, "How many bookings did Aura's ads drive?")
-    assert out.startswith("How many bookings") and 'tag "Booked Call"' in out
-    assert await delegation._with_booked_note(mock_db, "nobody", "q") == "q"
+    out = await delegation._booked_note_text(mock_db, U, "How many bookings did Aura's ads drive?")
+    # Model context after the question, never part of the question the route shows (QA4 G8).
+    assert out.startswith("\n\n") and 'tag "Booked Call"' in out
+    assert await delegation._booked_note_text(mock_db, "nobody", "q") == ""
 
 
 # ── prompt rules (S3, S6, S10, S11, S13) live in Sales Coach's own role text ──

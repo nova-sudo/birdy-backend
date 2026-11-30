@@ -643,6 +643,23 @@ RESEND_NOTE = ("[RUNTIME NOTE: The owner says your last answer was cut off. Send
                "Don't start a new analysis and don't add apologies.]")
 
 
+_RESEND_FILLER = {"yo", "you", "u", "ya", "got", "get", "it", "the", "a", "answer", "please", "pls", "plz", "again",
+                  "was", "were", "your", "ur", "last", "message", "reply", "response", "that", "this", "bro", "hey",
+                  "man", "mate", "can", "could", "would", "send", "resend", "finish", "off", "cut", "cutoff", "just",
+                  "oops", "hmm", "lol", "it's", "its", "is", "got", "me", "whole", "full", "rest", "of", "re", "up",
+                  "keep", "going", "go", "on", "continue", "and", "there", "seems", "looks", "like", "unfinished",
+                  "truncated", "short", "didn't", "didnt", "did", "not", "complete", "sorry", "i", "think"}
+
+
+def wants_verbatim_resend(message: str) -> bool:
+    """A resend ask that asks for nothing else ("yo cutoff", "you got cut off, resend"): the last answer goes again
+    word for word (QA4 G2). "continue with Aura's ads" asks for more, so it is answered as usual."""
+    if not asks_for_resend(message):
+        return False
+    words = [w for w in re.findall(r"[a-z']+", message.lower()) if w not in _RESEND_FILLER]
+    return len(words) <= 1
+
+
 def asks_for_resend(message: str) -> bool:
     """A short message saying the last answer was cut off ("yo cutoff", "you got cut off", "finish it")."""
     text = (message or "").strip()
@@ -1140,7 +1157,7 @@ async def run_chat(
         own = "; ".join(parts)
         own = team_route.clip(own[0].upper() + own[1:], team_route.SUMMARY_MAX) if own else ""
         # The route panel never shows a form as raw :::ui text (QA3 G11); the reply below it renders it.
-        step.update(status="done", answer=team_forms.UI_BLOCK.sub("", reply).strip(),
+        step.update(status="done", answer=team_forms.without_forms(reply).strip(),
                     summary=own or team_route.summarize(reply) or "Answered",
                     seconds=round(turn.elapsed(), 1), credits=turn.credits_for(frame.usage))
         turn.status = "done"
@@ -1254,7 +1271,9 @@ async def run_chat(
                               "session_id": session_id, "subs": subs, "locked": locked,
                               # this run's own tool results so far (the same list, filled as tools run): an ask's
                               # premise is checked against them (ai/team/premise.py, QA3 G5)
-                              "tool_results": tool_results}
+                              "tool_results": tool_results,
+                              # what this run was asked: an ask may quote a figure from it (QA4 G5)
+                              "message": message}
         offered = {s["function"]["name"] for s in tool_schemas}
         excluded = _SLACK_EXCLUDED_TOOLS if source == conversation_log.SOURCE_SLACK else frozenset()
         if excluded:
@@ -1278,6 +1297,23 @@ async def run_chat(
             reply = team_grounding.polish(reply, results=tool_results, agency_chat=not client_group_id)
             reply = team_forms.attach(reply, frame.turn.lifted_forms)
             return await _finish(materialize_ui(reply, ui_blocks))
+
+        if resend_note and frame is not None and previous_reply and wants_verbatim_resend(message):
+            # "yo cutoff": the last answer again, word for word, from the saved conversation, never a new draft
+            # (QA4 G2: a regenerated resend dropped the Act/Watch/Fine groups). Its buckets were checked then.
+            grounded_buckets[0] = True
+            frame.step["summary"] = "Sent the last answer again"
+            return await _finish(previous_reply)
+
+        # Notes the server adds to this turn's question for the model, from what the question is (QA4 G10, G11):
+        # gpt-4o skips such rules when they live in the prompt only; the checks after the reply enforce them.
+        turn_note = resend_note or ""
+        if frame is not None and not frame.helper:
+            if frame.agent == team_defs.SALES_COACH and not nested and delegation.is_complaint_question(message):
+                turn_note += delegation.COMPLAINT_TEXT
+            if team_grounding.TOP_ADS_TOOL in offered and team_grounding.asks_ranked_ads(message):
+                turn_note += team_grounding.RANKED_ADS_TEXT
+        turn_note = turn_note.strip()
 
         for iteration in range(max_iterations + 1):
             # An agent run also stops on time: with too little of the reply's budget
@@ -1337,9 +1373,9 @@ async def run_chat(
             if turn_parts:
                 call_messages = list(call_messages)
                 call_messages[turn_index] = {"role": "user", "content": turn_parts}
-            elif resend_note:
+            elif turn_note:
                 call_messages = list(call_messages)
-                call_messages[turn_index] = {"role": "user", "content": f"{message}\n\n{resend_note}"}
+                call_messages[turn_index] = {"role": "user", "content": f"{message}\n\n{turn_note}"}
 
             response = await provider.chat_completion(
                 messages=call_messages,
@@ -1365,7 +1401,8 @@ async def run_chat(
                     grounds = [*tool_results, *earlier, "" if nested else message]
                     problems = team_grounding.check(
                         reply, results=grounds, tools_used=tools_used, steps=frame.turn.steps,
-                        agent=frame.agent, has_targets_tool=team_grounding.TARGETS_TOOL in offered)
+                        agent=frame.agent, has_targets_tool=team_grounding.TARGETS_TOOL in offered,
+                        question=message, offered=offered)
                     if problems and redo_at is None and not is_final_iteration and not frame.turn.must_answer():
                         # One more pass with the problems named (QA A2 A14). The draft and the notice are taken
                         # out of the saved history again in _finish: the owner never sees them.
@@ -1377,7 +1414,8 @@ async def run_chat(
                     reply = team_grounding.fallback(reply, results=grounds, steps=frame.turn.steps,
                                                     agent=frame.agent)
                     reply = team_grounding.polish(reply, results=tool_results,
-                                                  agency_chat=not nested and not client_group_id)
+                                                  agency_chat=not nested and not client_group_id,
+                                                  question=None if nested else message)
                     reply = team_forms.ensure_confirm_form(reply, frame.agent, frame.client_group_id,
                                                          frame.turn.lifted_forms)
                     if not nested:

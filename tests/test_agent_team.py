@@ -7,6 +7,7 @@ usage record and the streaming endpoint. Everything runs on mongomock with
 scripted providers: no model calls, no live DB.
 """
 
+from ai.team.windows import preset_label  # QA4 G1: the route shows dates
 import asyncio
 import contextlib
 import json
@@ -261,7 +262,7 @@ async def test_birdy_asks_sales_coach(mock_db, registry):
     assert sc["kind"] == "main" and sc["asked_by"] == "birdy" and sc["question"] == "How did calls go last week?"
     assert sc["status"] == "done" and sc["summary"] == "212 calls checked"
     assert sc["answer"] == "212 calls, connect rate 41%."
-    assert sc["tools"] == [{"name": "get_call_center_stats", "label": "Call stats", "detail": "last_7d"}]
+    assert sc["tools"] == [{"name": "get_call_center_stats", "label": "Call stats", "detail": preset_label("last_7d")}]
     assert root["tools"][0]["name"] == "ask_sales_coach" and root["tools"][0]["label"] == "Asked Sales Coach"
     assert route["status"] == "done" and route["limit_hit"] is None
     # the child's answer reached Birdy as the tool result
@@ -945,7 +946,7 @@ async def test_helper_runs_with_only_its_chosen_tools(mock_db, registry):
     assert step["asked_by"] == "media_buyer" and step["question"].startswith("Check every Aura campaign")
     assert step["status"] == "done" and step["summary"] == "4 campaigns checked"
     assert step["answer"] == "Campaign B doubled its CPL."
-    assert step["tools"] == [{"name": "get_campaign_insights", "label": "Campaign figures", "detail": "last_7d"}]
+    assert step["tools"] == [{"name": "get_campaign_insights", "label": "Campaign figures", "detail": preset_label("last_7d")}]
     assert root["tools"][0] == {"name": "use_helper", "label": "Started a helper", "detail": "Ad check"}
     assert route["limit_hit"] is None
     # the answer reached Marketing Guru, and nothing was saved as a sub-agent

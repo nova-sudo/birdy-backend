@@ -373,6 +373,13 @@ async def handle(name: str, args: dict, frame: rt.Frame, ctx: dict) -> str:
     question = str(args.get("question") or "").strip()
     if not question:
         return _result(False, error="Pass the question you want answered.")
+    from ai.team import grounding as team_grounding
+    if team_grounding.only_off_topic(question):
+        # The weather, the news, sport: no agent can see it, so it is never asked (QA4 G3: Marketing Guru asked
+        # Birdy about the rain in Manchester and paid for "That's outside what I can see").
+        return _result(False, error="off_topic", note=(
+            "No agent in Birdy can see that (it is outside the owner's ad, lead and call data), so it was not "
+            "asked. Say in one line that that part's outside what you can see, and answer the rest."))
     question = question[:QUESTION_MAX_CHARS]
     window, why = ask_window(args, frame)
     if why:
@@ -388,6 +395,13 @@ async def handle(name: str, args: dict, frame: rt.Frame, ctx: dict) -> str:
     if premise_note:
         args["question"] = question      # the route shows the question as sent
         scope_note = f"{scope_note} {premise_note}".strip()
+    # QA4 G5: a figure no tool returned this reply (nor the owner wrote) never travels in an ask ("explain the 51%
+    # drop" before any data was read).
+    question, figures_note = team_premise.strip_ungrounded_figures(
+        question, ctx.get("tool_results"), ctx.get("message"))
+    if figures_note:
+        args["question"] = question
+        scope_note = f"{scope_note} {figures_note}".strip()
     extra = (window_text(window) + change_text(window, question) + await booked_text(db, user_id, key, question)
              + complaint_text(question, key))
     if sub and sub.client_group_ids and gid not in sub.client_group_ids:
@@ -420,21 +434,23 @@ async def handle(name: str, args: dict, frame: rt.Frame, ctx: dict) -> str:
     turn.asks += 1
     if key == defs.SALES_COACH and sub is None:
         # An ask to Sales Coach carries what booked and closed mean for this owner (QA S14); asks to the other
-        # agents get it through booked_text above.
-        question = await _with_booked_note(db, user_id, question)
+        # agents get it through booked_text above. It is model context only, never the question the route
+        # shows (QA4 G8: every ask read "... booked by ad: get_bookings_by_rep_and_ad").
+        extra = await _booked_note_text(db, user_id, question) + extra
     return await _run_nested(frame, ctx, key=key, display=display, question=question, gid=gid, gname=gname,
                              sub=sub, scope_note=scope_note, window=window, extra=extra)
 
 
-async def _with_booked_note(db, user_id: str, question: str) -> str:
+async def _booked_note_text(db, user_id: str, question: str) -> str:
+    """Sales Coach's booked / closed definitions, as a paragraph after the question (model context only)."""
     try:
         from ai.team import setup as team_setup
         from ai.team.sales_coach import booked_note
         note = booked_note(await team_setup.sales_coach_settings(db, user_id))
     except Exception:
         logger.warning("booked definition for an ask could not be read", exc_info=True)
-        return question
-    return f"{question}\n{note}" if note and note not in question else question
+        return ""
+    return f"\n\n{note}" if note and note not in question else ""
 
 
 async def _use_helper(args: dict, frame: rt.Frame, ctx: dict) -> str:

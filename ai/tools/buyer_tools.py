@@ -590,6 +590,9 @@ async def get_ad_daily_series(db, user_id, mongo_client=None, group_ids=None, st
 MIN_IMPRESSIONS_TO_JUDGE = 1000
 MIN_TARGET_MULTIPLE = 1.5     # spend of 1.5x the target CPL is enough to judge (the shared "too early" rule)
 MIN_DAYS_TO_JUDGE = 3         # and a window of at least 3 days (QA2 A7: one rule, all three must hold)
+BUCKET_NAMES_MAX = 3          # ads named on each bucket line (QA4 G6)
+MIN_LEADS_TO_SCALE = 5        # a scale call needs more than the minimum to judge (QA4 G6: £15.21 and 3 leads)
+MIN_SCALE_TARGET_MULTIPLE = 3  # ... and spend of 3x the target CPL
 BUCKET_LIST_MAX = 15          # names per bucket list; `more` counts the rest, so a list always matches its count
 KILL_CPL_MULTIPLE = 1.25      # CPL this far over target: a kill candidate
 SCALE_CPL_RISE_PCT = 20       # CPL at or under target and not rising faster than this: a scale candidate
@@ -618,7 +621,13 @@ def ad_signal(now: dict, target, change: dict | None, days: int | None = None) -
     if now["cpl"] > KILL_CPL_MULTIPLE * target:
         return "kill_candidate"
     rising = ((change or {}).get("cpl_pct") or 0) > SCALE_CPL_RISE_PCT
-    return "scale_candidate" if now["cpl"] <= target and not rising else "hold"
+    if now["cpl"] <= target and not rising:
+        # The minimum-data rule holds for scale too, and scaling spends more: it needs a few leads and spend of
+        # 3x target behind it, or it is too early to scale (QA4 G6).
+        if now["leads"] < MIN_LEADS_TO_SCALE or now["spend"] < MIN_SCALE_TARGET_MULTIPLE * target:
+            return "too_early"
+        return "scale_candidate"
+    return "hold"
 
 
 _BUCKET_LABELS = (("kill_candidate", "Kill"), ("scale_candidate", "Scale"), ("hold", "Hold"),
@@ -641,20 +650,25 @@ def _bucket_line(counts: dict, rows: list | None = None) -> str:
             return float("inf")
         return (cpl / t) if (t and cpl is not None) else (cpl or 0)
 
-    def names(signals, best=False, n=2):
-        picked = sorted((r for r in rows if r["signal"] in signals), key=ratio, reverse=not best)[:n]
-        return ", ".join(f"{r['ad']} · {r['client']}" for r in picked)
+    def names(signals, best=False, n=BUCKET_NAMES_MAX, key=ratio):
+        picked = sorted((r for r in rows if r["signal"] in signals), key=key, reverse=not best)[:n]
+        text = ", ".join(f"{r['ad']} · {r['client']}" for r in picked)
+        more = sum(1 for r in rows if r["signal"] in signals) - len(picked)
+        return text + (f" and {more} more" if text and more > 0 else "")
 
-    def line(label, count, signals, best=False):
-        named = names(signals, best) if count else ""
+    def line(label, count, signals, best=False, key=ratio):
+        named = names(signals, best, key=key) if count else ""
         return f"{label} · {count}" + (f" — {named}" if named else "")
+
+    # Too early names its ads too (QA4 G6: "Too early · 3" was counted, never named): the ones that spent most.
+    early = line("Too early", counts["too_early"], ("too_early",), key=lambda r: r["now"]["spend"])
 
     return "\n".join([
         line("Act", counts["kill_candidate"], ("kill_candidate",)) + (" (kill)" if counts["kill_candidate"] else ""),
         line("Watch", watch, ("hold", "no_target")),
         line("Fine", counts["scale_candidate"], ("scale_candidate",), best=True)
         + (" (scale)" if counts["scale_candidate"] else ""),
-        f"Too early · {counts['too_early']} (not enough data to judge yet)",
+        early + " (not enough data to judge yet)",
     ])
 
 
@@ -818,8 +832,9 @@ async def get_ad_changes(db, user_id, mongo_client=None, group_ids=None, start_d
         "basis": (f"Each ad's window against the same number of days just before (previous_window). change pcts "
                   "are null when the earlier figure was 0; new = no spend before. signal: too_early = under "
                   f"{MIN_IMPRESSIONS_TO_JUDGE:,} impressions, or spend under {MIN_TARGET_MULTIPLE:g}x the client's "
-                  f"target CPL, or a window under {MIN_DAYS_TO_JUDGE} days (no verdict yet: never a pause or kill "
-                  "candidate); kill_candidate = no leads, or CPL over {KILL_CPL_MULTIPLE:g}x "
+                  f"target CPL, or a window under {MIN_DAYS_TO_JUDGE} days, or (to scale) under "
+                  f"{MIN_LEADS_TO_SCALE} leads or {MIN_SCALE_TARGET_MULTIPLE}x target spend (no verdict yet: never a "
+                  f"pause, kill or scale candidate); kill_candidate = no leads, or CPL over {KILL_CPL_MULTIPLE:g}x "
                   "target; scale_candidate = CPL at or under target and not rising more than "
                   f"{SCALE_CPL_RISE_PCT}%; hold = in between; no_target = no CPL target or band to judge against. "
                   "target_cpl is the client's own target, else the top of its derived band (get_cpl_targets). "

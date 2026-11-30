@@ -93,7 +93,7 @@ def ensure_overview_shape(reply: str, bucket_line: str | None) -> str:
     when the model left it out, before the checklist) and the first line carries a bold answer."""
     if not bucket_line or not _several(bucket_line):
         return reply
-    if not _BUCKET_ANY.search(reply):
+    if not _BUCKET_ANY.search(reply) and bucket_line.strip() not in reply:
         lines = reply.rstrip().split("\n")
         at = next((i for i, ln in enumerate(lines) if ln.lstrip().startswith("☐")), len(lines))
         lines[at:at] = ([""] if at and lines[at - 1].strip() else []) + [bucket_line, ""]
@@ -117,6 +117,8 @@ def field_values(results: list[str], field: str) -> list[str]:
 
 
 _ID = r"(?:p_[0-9a-f]{12}|s_[0-9a-f]{10}|helper-[0-9a-f]{10})"
+# A sentence: a full stop ends it only before a space or the line's end ("4.3%" stays whole).
+_SENTENCE_ANY = re.compile(r"(?:[^.!?\n]|[.!?](?=\S))+[.!?]?[ \t]*")
 _ID_PATTERNS = (
     # a sentence that is only there to give the id: "Its proposal ID is p_…, waiting on you."
     re.compile(rf"(?:^|(?<=[.!?:]\s))[ \t]*(?:its|the|this|that)\s+(?:(?:proposal|card)\s+)?id\s+is\s+`?{_ID}`?"
@@ -131,12 +133,31 @@ _ID_PATTERNS = (
 _NAMED_BY_ID = re.compile(rf"\b(proposal|card)\s+`?{_ID}`?", re.I)   # "Proposal p_… is waiting" -> "The proposal …"
 
 
+# What a sentence looks like once its id is gone and it no longer reads (QA4 G4: "The proposal ID for the alert
+# was, and its status is now declined."): the word "id" left behind, or a verb or preposition with nothing after.
+_BROKEN = re.compile(r"\bids?\b|\b(?:was|is|are|were|be|reads|of|for|with|to|as|number|reference)\s*(?:[,.;:!?]|$)", re.I)
+_ID_ANY = re.compile(_ID)
+
+
+def _strip_id_sentence(m: re.Match) -> str:
+    sent = m.group(0)
+    if not _ID_ANY.search(sent) or re.search(rf"\]\([^)]*{_ID}", sent):
+        return sent
+    text = _NAMED_BY_ID.sub(lambda x: ("The " if x.group(1)[0].isupper() else "the ") + x.group(1).lower(), sent)
+    for pat in _ID_PATTERNS:
+        text = pat.sub("", text)
+    text = re.sub(r"[ \t]+([.,;:!?])", r"\1", re.sub(r"\(\s*\)|\[\s*\]", "", text))
+    return "" if _BROKEN.search(text) else sent
+
+
 def strip_internal_ids(reply: str) -> str:
     """Proposal, step and helper ids out of the reply (QA3 G3: "its ID is p_2e34a2500852"): the owner sees the
-    card, never its id. Ids inside links are left alone."""
+    card, never its id. Ids inside links are left alone. A sentence that no longer reads once its id is gone
+    goes whole (QA4 G4)."""
     if not re.search(_ID, reply or ""):
         return reply
-    text = _NAMED_BY_ID.sub(lambda m: ("The " if m.group(1)[0].isupper() else "the ") + m.group(1).lower(), reply)
+    text = _SENTENCE_ANY.sub(_strip_id_sentence, reply)
+    text = _NAMED_BY_ID.sub(lambda m: ("The " if m.group(1)[0].isupper() else "the ") + m.group(1).lower(), text)
     for pat in _ID_PATTERNS:
         text = pat.sub("", text)
     text = re.sub(r"\(\s*\)|\[\s*\]", "", text)
@@ -145,6 +166,22 @@ def strip_internal_ids(reply: str) -> str:
     text = re.sub(r"[ \t]+\n", "\n", re.sub(r"[ \t]{2,}", " ", text))
     # a bullet or a line left holding only punctuation
     return re.sub(r"(?m)^[ \t]*(?:[\-*•]+[ \t]*[.,;:]?|[.,;:])[ \t]*(?:\n|$)", "", text).strip() or reply
+
+
+ID_NOTE = "Birdy doesn't show proposal ids; it's the card above."
+
+
+def ensure_id_note(reply: str, question: str | None, had_id: bool) -> str:
+    """When the owner asked for an id: the reply says Birdy doesn't show them (QA4 G4)."""
+    if not question or not re.search(r"\bids?\b", question, re.I) or not (had_id or re.search(r"\bids?\b", reply or "", re.I)):
+        return reply
+    if ID_NOTE.lower() in (reply or "").lower():
+        return reply
+    # A sentence still about the id ("I can't share the proposal ID") is replaced by the note.
+    text = _SENTENCE_ANY.sub(lambda m: "" if re.search(r"\b(?:proposal|card)\s+ids?\b", m.group(0), re.I)
+                             else m.group(0), reply or "")
+    text = re.sub(r"\n{3,}", "\n\n", re.sub(r"(?m)^[ \t]+$", "", text)).strip()
+    return f"{text}\n\n{ID_NOTE}".strip() if text else ID_NOTE
 
 
 _HEADING = re.compile(r"^\s*(?:#{1,6}\s+\S.*|\*\*[^*\n]{1,40}\*\*:?|__[^_\n]{1,40}__:?)\s*$")
@@ -313,9 +350,13 @@ def _says_date(reply: str, iso: str) -> bool:
     y, m, d = iso.split("-")
     mon, day = _MONTHS[int(m) - 1], str(int(d))
     low = reply.lower()
+    sfx, to = r"(?:st|nd|rd|th)?", r"\s*(?:[–—\-]|to|and|until|through|till)\s*"
+    mo = mon.lower()
     return iso in reply or bool(re.search(
-        rf"\b{day}(?:st|nd|rd|th)?\s+{mon.lower()}|\b{mon.lower()}[a-z]*\.?\s+{day}(?:st|nd|rd|th)?\b|"
-        rf"\b{int(d):02d}/{int(m):02d}\b|\b{day}/{int(m)}\b", low))
+        rf"\b{day}{sfx}\s+{mo}|\b{mo}[a-z]*\.?\s+{day}{sfx}\b|"
+        rf"\b{int(d):02d}/{int(m):02d}\b|\b{day}/{int(m)}\b|"
+        # the start of a range: "22–28 Nov", "22nd to 28th November", "Nov 22–28" (its end is matched above)
+        rf"\b{day}{sfx}{to}\d{{1,2}}{sfx}\s+{mo}|\b{mo}[a-z]*\.?\s+\d{{1,2}}{sfx}{to}{day}{sfx}\b", low))
 
 
 def ensure_window_text(reply: str, window_text: str | None) -> str:
@@ -332,13 +373,184 @@ def ensure_window_text(reply: str, window_text: str | None) -> str:
     return "\n".join(lines)
 
 
-def polish(reply: str, *, results: list[str], agency_chat: bool) -> str:
+# ── QA4 G7: any tool's ready table / counted_line goes in, not just the funnel's ──
+
+def ready_table(results: list[str]) -> str | None:
+    """The last markdown `table` a tool returned this run (funnel, budget pacing, top ads, call totals, ...)."""
+    tables = [t for t in field_values(results, "table") if t.lstrip().startswith("|") and "\n" in t]
+    return tables[-1] if tables else None
+
+
+_LEFT_OUT_DENIAL = re.compile(r"[^.!?\n]*\b(?:no (?:clients?|one) (?:was|were) (?:left out|missed|excluded)|"
+                              r"(?:none|no clients?) (?:left out|missed|excluded)|(?:data|results?|list) "
+                              r"(?:was|were|is|got) (?:truncated|cut off)|truncated)\b[^.!?\n]*[.!?]?", re.I)
+
+
+def ensure_counted_line(reply: str, counted_line: str | None) -> str:
+    """The call totals' ready `counted_line` (what was counted and who wasn't, QA4 G7 / D9) is in the answer,
+    word for word, after its first paragraph; sentences denying anyone was left out, or blaming truncated data,
+    go when the line names clients not counted."""
+    if not counted_line:
+        return reply
+    text = reply
+    if re.search(r"not counted", counted_line, re.I):
+        text = _LEFT_OUT_DENIAL.sub("", text)
+        text = re.sub(r"[ \t]{2,}", " ", text)
+    if counted_line.strip() in text:
+        return re.sub(r"\n{3,}", "\n\n", text).strip()
+    lines = text.split("\n")
+    i = _first_content(lines) or 0
+    end_par = next((j for j in range(i, len(lines)) if not lines[j].strip()), len(lines))
+    lines[end_par:end_par] = ["", counted_line.strip()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+# ── QA4 G1: every answer that quotes windowed figures states its dates ───────
+
+_QUOTED_FIGURE = re.compile(r"[£$€]\s?\d|\d\s?%|\b\d[\d,]*\s+(?:leads?|calls?|clicks?|bookings?|booked|wins?|sales|"
+                            r"impressions|results|conversions|ads?|clients?)\b", re.I)
+
+
+def _window_lines(results: list[str]) -> list[tuple[str, list[str]]]:
+    """[(text for the Dates line, the ISO dates it covers)] for every distinct window this run's tools served."""
+    from ai.team import windows
+    out, seen = [], set()
+    for text in results:
+        wins = windows.result_windows(text)
+        if not wins:
+            day = windows.snapshot_day(text)
+            if day and ("live", day) not in seen:
+                seen.add(("live", day))
+                out.append((f"read live on {windows.long(day, day)}", [day.isoformat()]))
+            continue
+        isos = [d.isoformat() for w in wins for d in w]
+        key = tuple(isos)
+        if key in seen:
+            continue
+        seen.add(key)
+        given = field_values([text], "window_text")
+        shown = given[-1] if given else " against ".join(windows.long(*w) for w in wins)
+        out.append((shown, sorted(set(isos))))
+    return out
+
+
+def ensure_dates(reply: str, results: list[str]) -> str:
+    """A reply quoting figures from a tool that served a window, without saying that window's dates, gets a
+    "Dates: …" line under its first line (QA4 G1: a 2-client spend answer and a health check had no dates). One
+    line, for every window it leaves out, at most three."""
+    body = _UI_BLOCK.sub("", reply or "")
+    if not _QUOTED_FIGURE.search(body) or re.search(r"(?im)^\s*\**dates?\**\s*:", body):
+        return reply
+    missing = [shown for shown, isos in _window_lines(results) if not all(_says_date(body, d) for d in isos)]
+    if not missing:
+        return reply
+    lines = reply.split("\n")
+    i = _first_content(lines) or 0
+    at = i if _TABLE_ROW.match(lines[i]) else i + 1
+    lines.insert(at, f"Dates: {'; '.join(dict.fromkeys(missing[:3])).rstrip('.')}.")
+    return "\n".join(lines)
+
+
+# ── QA4 G3: an off-topic part of the question is answered, not skipped ───────
+
+OFF_TOPICS = (
+    ("weather", re.compile(r"\b(weather|forecast|raining|rainy|sunny|snowing|temperature (?:outside|today|tomorrow)|"
+                           r"(?:will it|is it|going to|gonna) (?:be )?(?:rain|snow)\w*)\b", re.I)),
+    ("news", re.compile(r"\b(?:the|today'?s|latest|world|political|breaking|in the)\s+news\b|\bheadlines\b", re.I)),
+    ("sport", re.compile(r"\b(football|soccer|premier league|champions league|world cup|nba|nfl|cricket|tennis|"
+                         r"formula (?:1|one)|f1 race|who won the (?:match|game|race|league|cup)|(?:match|game) score)\b",
+                         re.I)),
+    ("general knowledge", re.compile(r"\b(capital of|population of|who (?:is|was) the (?:president|prime minister|"
+                                     r"king|queen)|stock price|share price|bitcoin|exchange rate|tell me a joke|"
+                                     r"recipe for|how tall is|meaning of life)\b", re.I)),
+)
+_ADDRESSED = re.compile(r"outside what I can see|can'?t see|cannot see|don'?t have (?:access|data|a tool)|"
+                        r"can'?t (?:check|tell|help with|look up)|no (?:access|data|tool) (?:to|for|on)|"
+                        r"not something I can", re.I)
+OFF_TOPIC_NOTE = "On the {topic}: that part's outside what I can see."
+
+
+def off_topic_parts(message: str | None) -> list[tuple[str, re.Pattern]]:
+    text = (message or "").strip()
+    if not text or text.startswith("["):
+        return []
+    return [(topic, pat) for topic, pat in OFF_TOPICS if pat.search(text)]
+
+
+_ON_TOPIC = re.compile(r"\b(ads?|campaigns?|spend|spent|leads?|cpl|calls?|clients?|bookings?|booked|budget|"
+                       r"meta|facebook|crm|pipeline|funnel|revenue|sales coach|guru|alerts?|reports?)\b", re.I)
+
+
+def only_off_topic(question: str | None) -> bool:
+    """An ask that is only an off-topic question (no ads, leads, calls or clients in it)."""
+    q = question or ""
+    return bool(off_topic_parts(q)) and not _ON_TOPIC.search(q)
+
+
+def ensure_off_topic_note(reply: str, message: str | None) -> str:
+    """Each clearly off-topic part of the owner's question (weather, news, sport, general knowledge) the reply
+    doesn't touch gets one line saying it's outside what Birdy can see, before the checklist (QA4 G3)."""
+    notes = []
+    for topic, pat in off_topic_parts(message):
+        if pat.search(reply or "") or (_ADDRESSED.search(reply or "") and topic.split()[0] in (reply or "").lower()):
+            continue
+        notes.append(OFF_TOPIC_NOTE.format(topic=topic))
+    if not notes:
+        return reply
+    lines = (reply or "").rstrip().split("\n")
+    at = next((i for i, ln in enumerate(lines) if _TAIL.match(ln)), len(lines))
+    lines[at:at] = ([""] if at and lines[at - 1].strip() else []) + [" ".join(notes), ""]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+_SCALE_WORDS = re.compile(r"\b(scal(?:e|ing)|increase (?:the |its )?budget|raise (?:the |its )?budget|put more (?:money|spend))\b",
+                          re.I)
+
+
+def _bucket_ads(results: list[str], label: str) -> set[str]:
+    names = set()
+    for text in results:
+        if '"bucket_lists"' not in (text or ""):
+            continue
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        for ad in ((parsed.get("bucket_lists") or {}).get(label) or {}).get("ads") or []:
+            name = str(ad).split(" · ")[0].strip()
+            if len(name) >= 4:
+                names.add(name)
+    return names
+
+
+def strip_early_scale(reply: str, results: list[str]) -> str:
+    """A sentence telling the owner to scale an ad the tool put under Too early goes (QA4 G6: "scale" on an ad
+    with £15.21 and 3 leads). The bucket line still names it, under Too early."""
+    early = _bucket_ads(results, "Too early") - _bucket_ads(results, "Scale")
+    if not early:
+        return reply
+
+    def keep(m: re.Match) -> str:
+        sent = m.group(0)
+        if _GROUP_LINE.match(sent) or not _SCALE_WORDS.search(sent):
+            return sent
+        low = sent.lower()
+        return "" if any(n.lower() in low for n in early) else sent
+
+    text = _SENTENCE_ANY.sub(keep, reply)
+    text = re.sub(r"(?m)^[ \t]*(?:[-*•☐]|\d+\.)[ \t]*(?:\w+[ \t]*·)?[ \t]*$\n?", "", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip() or reply
+
+
+def polish(reply: str, *, results: list[str], agency_chat: bool, question: str | None = None) -> str:
     reply = strip_example_lines(reply)
+    had_id = bool(re.search(_ID, reply or ""))
     reply = strip_internal_ids(reply)
     if agency_chat:
         reply = strip_agency_chat_redirect(reply)
-    table, leak, funnel_answer = _funnel_parts(results)
-    if table and str(table).lstrip().startswith("|"):
+    _, leak, funnel_answer = _funnel_parts(results)
+    table = ready_table(results)
+    if table:
         reply = replace_table(reply, table)
     if leak:
         reply, dropped = strip_wrong_leaks(reply, leak)
@@ -347,13 +559,21 @@ def polish(reply: str, *, results: list[str], agency_chat: bool) -> str:
     answers = field_values(results, "answer_line")
     if answers:
         reply = ensure_answer_line(reply, answers[-1])
+    reply = strip_early_scale(reply, results)
     lines = real_bucket_lines(results)
     if lines:
         reply = ensure_groups(reply, lines[-1])
         reply = ensure_overview_shape(reply, lines[-1])
+    counted = field_values(results, "counted_line")
+    if counted:
+        reply = ensure_counted_line(reply, counted[-1])
     windows = field_values(results, "window_text")
     if windows:
         reply = ensure_window_text(reply, windows[-1])
+    reply = ensure_dates(reply, results)
+    if question is not None:
+        reply = ensure_off_topic_note(reply, question)
+    reply = ensure_id_note(reply, question, had_id)
     reply = strip_empty_headings(reply)
     return re.sub(r"\n{3,}", "\n\n", reply).strip() or reply
 
@@ -402,6 +622,11 @@ def strip_call_count_sentences(reply: str, counts: list[str]) -> str:
     # Only the ungrounded sentences go, silently (QA3 G10: "I couldn't check call counts in this reply; ask
     # again and I'll read them" confused the owner on a follow-up).
     return re.sub(r"\n{3,}", "\n\n", text).strip() or reply
+
+
+def _complaint(question: str) -> bool:
+    from ai.team.delegation import is_complaint_question
+    return is_complaint_question(question)
 
 
 # ── A2: "on track" ───────────────────────────────────────────────────────────
@@ -454,10 +679,53 @@ def missing_findings(reply: str, steps: list[dict], agent: str) -> list[dict]:
     return out
 
 
+# ── QA4 G11: "top N ads by X" is answered from the ranked-ads tool ───────────
+
+TOP_ADS_TOOL = "get_top_ads"
+_RANKED_ADS_Q = re.compile(
+    r"\b(?:top|best|worst|biggest|highest|lowest|bottom)\s+(?:\d+\s+|five\s+|ten\s+|three\s+)?(?:\w+\s+){0,2}?ads?\b"
+    r"|\bads?\s+(?:ranked|sorted|ordered)\b|\brank(?:ing)?\s+(?:the\s+|my\s+|all\s+)?ads\b"
+    r"|\b(?:which|what)\s+ads?\s+(?:spent|got|had|brought)\s+(?:the\s+)?(?:most|least|highest|lowest)\b", re.I)
+_RANKED_LIST = re.compile(r"(?m)^\s*(?:\d+[.)]|\|\s*\d+\s*\|)")
+RANKED_ADS_TEXT = ("\n\n[RUNTIME NOTE: This asks for ads ranked by a metric. Answer it from get_top_ads (every ad "
+                   "across the clients, sorted by that metric, with its window), never from get_ad_changes, whose "
+                   "lists hold only the kill / scale buckets.]")
+
+
+def asks_ranked_ads(message: str | None) -> bool:
+    return bool(_RANKED_ADS_Q.search(message or ""))
+
+
+def lists_ranked_ads(reply: str) -> bool:
+    """A reply that ranks ads: three or more numbered (or ranked table) rows, about ads and a metric."""
+    body = _UI_BLOCK.sub("", reply or "")
+    return (len(_RANKED_LIST.findall(body)) >= 3 and bool(re.search(r"\bads?\b", body, re.I))
+            and bool(re.search(r"\b(spend|spent|leads?|cpl|cost per lead|ctr|clicks)\b", body, re.I)))
+
+
+# ── QA4 G10: a complaint question asked straight to Sales Coach reads the calls first ──
+
+CALL_CONTENT_TOOLS = ("get_objection_patterns", "get_call_transcripts", "get_call_analyses")
+
+
 def check(reply: str, *, results: list[str], tools_used: list[str], steps: list[dict], agent: str,
-          has_targets_tool: bool) -> list[str]:
+          has_targets_tool: bool, question: str | None = None, offered=None) -> list[str]:
     """Problems with this reply, each as an instruction for one more pass; [] when it can stand."""
     problems = []
+    offered = set(offered or ())
+    if TOP_ADS_TOOL in offered and TOP_ADS_TOOL not in tools_used and (
+            asks_ranked_ads(question) or lists_ranked_ads(reply)):
+        problems.append(
+            "This ranks ads by a metric, but get_top_ads did not run in this reply. Call get_top_ads (the metric "
+            "asked, the window, every client) and answer from its result: get_ad_changes only lists the kill / "
+            "scale buckets, so its ads are not the top ads.")
+    if agent == "sales_coach" and question and _complaint(question) and (offered & set(CALL_CONTENT_TOOLS)) \
+            and not any(t in tools_used for t in CALL_CONTENT_TOOLS):
+        problems.append(
+            "This asks what people say or complain about on the calls. Before answering, read the free cached call "
+            "content: get_objection_patterns for this client and period, then get_call_transcripts or "
+            "get_call_analyses. Quote what they show and say what they can't; name a cause only when the calls show "
+            "it, and only then offer a paid analysis with its confirm form.")
     counts = ungrounded_call_counts(reply, results)
     if counts:
         problems.append(
@@ -526,6 +794,8 @@ def fallback(reply: str, *, results: list[str], steps: list[dict], agent: str) -
     for s in missing_findings(reply, steps, agent):
         if uses_findings(reply, s.get("answer") or ""):
             continue
+        if _ADDRESSED.search(s.get("answer") or "") and len(s.get("answer") or "") < 200:
+            continue    # "That's outside what I can see": nothing to pass on (QA4 G3)
         found = finding_text(s.get("answer") or "", s.get("summary") or "")
         if found:
             reply = f"{reply.rstrip()}\n\n**{s['name']} found:** {found}"
