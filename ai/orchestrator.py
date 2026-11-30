@@ -1276,6 +1276,9 @@ async def run_chat(
                               # what this run was asked: an ask may quote a figure from it (QA4 G5)
                               "message": message}
         offered = {s["function"]["name"] for s in tool_schemas}
+        # Each offered tool's parameters, for server-side argument fixes (QA5 A2: "this week" runs on this_week).
+        tool_props = {s["function"]["name"]: (s["function"].get("parameters") or {}).get("properties") or {}
+                      for s in tool_schemas}
         excluded = _SLACK_EXCLUDED_TOOLS if source == conversation_log.SOURCE_SLACK else frozenset()
         if excluded:
             tool_schemas = [s for s in tool_schemas if s["function"]["name"] not in excluded]
@@ -1314,6 +1317,10 @@ async def run_chat(
                 turn_note += delegation.COMPLAINT_TEXT
             if team_grounding.TOP_ADS_TOOL in offered and team_grounding.asks_ranked_ads(message):
                 turn_note += team_grounding.RANKED_ADS_TEXT
+            if team_grounding.FUNNEL_TOOL in offered and team_grounding.asks_funnel(message):
+                turn_note += team_grounding.FUNNEL_TEXT      # QA5 A7
+            if team_grounding.asks_this_week(message):
+                turn_note += team_grounding.THIS_WEEK_TEXT   # QA5 A2
         turn_note = turn_note.strip()
 
         for iteration in range(max_iterations + 1):
@@ -1416,7 +1423,9 @@ async def run_chat(
                                                     agent=frame.agent)
                     reply = team_grounding.polish(reply, results=tool_results,
                                                   agency_chat=not nested and not client_group_id,
-                                                  question=None if nested else message)
+                                                  question=None if nested else message,
+                                                  # "it's the card above" only with a card in this reply (QA5 A1)
+                                                  card_shown=bool(frame.turn.proposals))
                     reply = team_forms.ensure_confirm_form(reply, frame.agent, frame.client_group_id,
                                                          frame.turn.lifted_forms)
                     if not nested:
@@ -1470,6 +1479,9 @@ async def run_chat(
                             f"(model passed {args.get('group_id')!r})"
                         )
                     args["group_id"] = client_group_id
+                if frame is not None and team_grounding.pin_this_week(
+                        message, args, tool_props.get(tc.name)):
+                    logger.info(f"Pinning {tc.name} preset to this_week for a 'this week' question")
                 if client_group_id and tc.name in _CLIENT_PINNED_GROUP_IDS_TOOLS:
                     if args.get("group_ids") != [client_group_id]:
                         logger.info(

@@ -117,6 +117,46 @@ def field_values(results: list[str], field: str) -> list[str]:
 
 
 _ID = r"(?:p_[0-9a-f]{12}|s_[0-9a-f]{10}|helper-[0-9a-f]{10})"
+# The same proposal id with its underscore lost to markdown (QA5 A1: the route row read "pa64894da783f").
+_ID_BARE = re.compile(r"(?<![\w/=?&.\-])p(?=[0-9a-f]{0,11}\d)([0-9a-f]{12})(?![\w\-])")
+# An id inside bold, italics or code: "**p_a64894da783f**", "`p_…`", "_p_…_".
+_ID_WRAPPED = re.compile(rf"(\*{{1,3}}|_{{1,2}}|`)\s*({_ID})\s*\1")
+# "… proposal has the ID p_… and its status is dismissed" -> "… proposal is dismissed" (QA5 A1).
+_ID_HAS_STATUS = re.compile(rf"\s+(?:has|had|carries|with)\s+(?:the\s+|an?\s+)?(?:proposal\s+|card\s+)?id\s*"
+                            rf"(?:of\s+|:\s*)?({_ID})\s*,?\s*(?:and\s+)?(?:its|the)\s+status\s+(is|was)\s+", re.I)
+
+
+def normalize_ids(text: str) -> str:
+    """Ids in one plain form before they are taken out: unwrapped from markdown, the underscore put back."""
+    if not text:
+        return text
+    text = _ID_BARE.sub(lambda m: f"p_{m.group(1)}", text)
+    return _ID_WRAPPED.sub(lambda m: m.group(2), text)
+
+
+def proposal_names(results: list[str] | None) -> dict:
+    """{proposal id: its title} from this run's tool results (recent_changes, proposal lists)."""
+    names: dict = {}
+
+    def walk(o):
+        if isinstance(o, dict):
+            pid = o.get("id")
+            title = o.get("title") or o.get("name")
+            if isinstance(pid, str) and re.fullmatch(_ID, pid) and isinstance(title, str) and title.strip():
+                names.setdefault(pid, title.strip())
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    for text in results or []:
+        if "p_" not in (text or ""):
+            continue
+        try:
+            walk(json.loads(text))
+        except (TypeError, ValueError):
+            continue
+    return names
 # A sentence: a full stop ends it only before a space or the line's end ("4.3%" stays whole).
 _SENTENCE_ANY = re.compile(r"(?:[^.!?\n]|[.!?](?=\S))+[.!?]?[ \t]*")
 _ID_PATTERNS = (
@@ -150,12 +190,19 @@ def _strip_id_sentence(m: re.Match) -> str:
     return "" if _BROKEN.search(text) else sent
 
 
-def strip_internal_ids(reply: str) -> str:
+def strip_internal_ids(reply: str, names: dict | None = None) -> str:
     """Proposal, step and helper ids out of the reply (QA3 G3: "its ID is p_2e34a2500852"): the owner sees the
     card, never its id. Ids inside links are left alone. A sentence that no longer reads once its id is gone
-    goes whole (QA4 G4)."""
+    goes whole (QA4 G4). Ids in markdown or without their underscore go too, and "has the ID p_… and its status
+    is dismissed" keeps the status, naming the proposal by its title when a tool gave it (QA5 A1)."""
+    reply = normalize_ids(reply)
     if not re.search(_ID, reply or ""):
         return reply
+
+    def has_status(m: re.Match) -> str:
+        title = (names or {}).get(m.group(1))
+        return (f', "{title}", ' if title else " ") + f"{m.group(2)} "
+    reply = _ID_HAS_STATUS.sub(has_status, reply)
     text = _SENTENCE_ANY.sub(_strip_id_sentence, reply)
     text = _NAMED_BY_ID.sub(lambda m: ("The " if m.group(1)[0].isupper() else "the ") + m.group(1).lower(), text)
     for pat in _ID_PATTERNS:
@@ -169,19 +216,39 @@ def strip_internal_ids(reply: str) -> str:
 
 
 ID_NOTE = "Birdy doesn't show proposal ids; it's the card above."
+ID_NOTE_NO_CARD = "Birdy doesn't show proposal ids."
+_CARD_ABOVE = re.compile(r"\s*(?:[;,]\s*|—\s*|\.\s+)(?:it'?s|it is|that'?s|see)\s+(?:in\s+)?the\s+card\s+above\b\.?|"
+                         r"(?:^|(?<=[.!?]\s))(?:it'?s|it is|see)\s+(?:in\s+)?the\s+card\s+above\b\.?", re.I | re.M)
 
 
-def ensure_id_note(reply: str, question: str | None, had_id: bool) -> str:
-    """When the owner asked for an id: the reply says Birdy doesn't show them (QA4 G4)."""
+def scrub_ids(text: str | None) -> str | None:
+    """Ids out of a route text (question, summary, answer, tool detail), QA5 A1: never the text back with its
+    id when nothing else is left."""
+    if not text:
+        return text
+    norm = normalize_ids(text)
+    if not re.search(_ID, norm):
+        return norm if norm != text else text
+    out = strip_internal_ids(norm)
+    return "" if re.search(_ID, out) and out == norm else out
+
+
+def ensure_id_note(reply: str, question: str | None, had_id: bool, card_shown: bool = False) -> str:
+    """When the owner asked for an id: the reply says Birdy doesn't show them (QA4 G4). "It's the card above"
+    only when this reply really put a card up (QA5 A1: there was none)."""
+    if not card_shown and re.search(r"card above", reply or "", re.I):
+        reply = _CARD_ABOVE.sub(".", reply)
+        reply = re.sub(r"\.{2,}", ".", re.sub(r"(?m)^\s*\.\s*", "", reply)).strip()
     if not question or not re.search(r"\bids?\b", question, re.I) or not (had_id or re.search(r"\bids?\b", reply or "", re.I)):
         return reply
-    if ID_NOTE.lower() in (reply or "").lower():
+    note = ID_NOTE if card_shown else ID_NOTE_NO_CARD
+    if note.lower() in (reply or "").lower():
         return reply
     # A sentence still about the id ("I can't share the proposal ID") is replaced by the note.
     text = _SENTENCE_ANY.sub(lambda m: "" if re.search(r"\b(?:proposal|card)\s+ids?\b", m.group(0), re.I)
                              else m.group(0), reply or "")
     text = re.sub(r"\n{3,}", "\n\n", re.sub(r"(?m)^[ \t]+$", "", text)).strip()
-    return f"{text}\n\n{ID_NOTE}".strip() if text else ID_NOTE
+    return f"{text}\n\n{note}".strip() if text else note
 
 
 _HEADING = re.compile(r"^\s*(?:#{1,6}\s+\S.*|\*\*[^*\n]{1,40}\*\*:?|__[^_\n]{1,40}__:?)\s*$")
@@ -350,7 +417,9 @@ def _says_date(reply: str, iso: str) -> bool:
     y, m, d = iso.split("-")
     mon, day = _MONTHS[int(m) - 1], str(int(d))
     low = reply.lower()
-    sfx, to = r"(?:st|nd|rd|th)?", r"\s*(?:[–—\-]|to|and|until|through|till)\s*"
+    sfx = r"(?:st|nd|rd|th)?"
+    # "23 – Sun 29 Nov": a weekday may sit after the dash (QA5 A3's own format)
+    to = r"\s*(?:[–—\-]|to|and|until|through|till)\s*(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?\s+)?"
     mo = mon.lower()
     return iso in reply or bool(re.search(
         rf"\b{day}{sfx}\s+{mo}|\b{mo}[a-z]*\.?\s+{day}{sfx}\b|"
@@ -364,12 +433,38 @@ def ensure_window_text(reply: str, window_text: str | None) -> str:
     tool's window_text goes in under the first line (QA3 G8)."""
     if not window_text or not _PCT_CHANGE.search(_UI_BLOCK.sub("", reply or "")):
         return reply
-    dates = re.findall(r"\d{4}-\d{2}-\d{2}", window_text)
+    from ai.team import windows
+    dates = [d.isoformat() for d in windows.days_in_text(window_text)]
     if not dates or all(_says_date(reply, d) for d in dates):
         return reply
-    lines = reply.split("\n")
+    return insert_dates_line(reply, f"Dates: {window_text.rstrip('.')}.")
+
+
+def insert_dates_line(reply: str, line: str) -> str:
+    """The dates line on its own line (a paragraph of its own, QA5 A3: it was glued to "shows the following:"),
+    under the first line; never between a colon lead-in and what it leads into, and a lead-in left with nothing
+    after it loses its colon."""
+    lines = (reply or "").split("\n")
     i = _first_content(lines) or 0
-    lines.insert(i + 1, f"Dates: {window_text}.")
+    if not lines or not lines[i].strip():
+        return line
+    if _TABLE_ROW.match(lines[i]):
+        at = i
+    elif lines[i].rstrip().endswith(":"):
+        j = next((k for k in range(i + 1, len(lines)) if lines[k].strip()), None)
+        if j is None:
+            lines[i] = lines[i].rstrip()[:-1].rstrip() + "."
+            at = i + 1
+        else:
+            at = next((k for k in range(j, len(lines)) if not lines[k].strip()), len(lines))
+    else:
+        at = i + 1
+    block = [line]
+    if at > 0 and lines[at - 1].strip():
+        block = [""] + block
+    if at < len(lines) and lines[at].strip():
+        block = block + [""]
+    lines[at:at] = block
     return "\n".join(lines)
 
 
@@ -444,11 +539,7 @@ def ensure_dates(reply: str, results: list[str]) -> str:
     missing = [shown for shown, isos in _window_lines(results) if not all(_says_date(body, d) for d in isos)]
     if not missing:
         return reply
-    lines = reply.split("\n")
-    i = _first_content(lines) or 0
-    at = i if _TABLE_ROW.match(lines[i]) else i + 1
-    lines.insert(at, f"Dates: {'; '.join(dict.fromkeys(missing[:3])).rstrip('.')}.")
-    return "\n".join(lines)
+    return insert_dates_line(reply, f"Dates: {'; '.join(dict.fromkeys(missing[:3])).rstrip('.')}.")
 
 
 # ── QA4 G3: an off-topic part of the question is answered, not skipped ───────
@@ -468,6 +559,8 @@ _ADDRESSED = re.compile(r"outside what I can see|can'?t see|cannot see|don'?t ha
                         r"can'?t (?:check|tell|help with|look up)|no (?:access|data|tool) (?:to|for|on)|"
                         r"not something I can", re.I)
 OFF_TOPIC_NOTE = "On the {topic}: that part's outside what I can see."
+# A sentence that also ends at a full stop inside bold ("**Aura is fine.** I can't …" is two).
+_SENTENCE_MD = re.compile(r"(?:[^.!?\n]|[.!?](?!\**(?:\s|$)))+[.!?]?\**[ \t]*")
 
 
 def off_topic_parts(message: str | None) -> list[tuple[str, re.Pattern]]:
@@ -492,13 +585,37 @@ def ensure_off_topic_note(reply: str, message: str | None) -> str:
     doesn't touch gets one line saying it's outside what Birdy can see, before the checklist (QA4 G3)."""
     notes = []
     for topic, pat in off_topic_parts(message):
-        if pat.search(reply or "") or (_ADDRESSED.search(reply or "") and topic.split()[0] in (reply or "").lower()):
+        note = OFF_TOPIC_NOTE.format(topic=topic)
+        if note in (reply or ""):
             continue
-        notes.append(OFF_TOPIC_NOTE.format(topic=topic))
+        # The model's own wording ("I don't have access to real-time weather data") becomes the fixed line, in
+        # every agent (QA5 A10).
+        swapped = [False]
+
+        def swap(m: re.Match) -> str:
+            sent = m.group(0)
+            if not _ADDRESSED.search(sent) or not (pat.search(sent) or topic.split()[0] in sent.lower()):
+                return sent
+            if swapped[0]:
+                return ""
+            swapped[0] = True
+            return note + (" " if sent.endswith((" ", "\t")) else "")
+        reply = _SENTENCE_MD.sub(swap, reply or "")
+        if swapped[0] or pat.search(reply or ""):
+            continue
+        notes.append(note)
+    reply = re.sub(r"[ \t]{2,}", " ", reply or "").strip()
     if not notes:
         return reply
-    lines = (reply or "").rstrip().split("\n")
+    reply = strip_empty_headings(reply)
+    lines = reply.rstrip().split("\n")
     at = next((i for i, ln in enumerate(lines) if _TAIL.match(ln)), len(lines))
+    # Never under a heading of its own (QA5 A5: an empty "Summary" heading sat above it): before that heading.
+    back = at
+    while back > 0 and not lines[back - 1].strip():
+        back -= 1
+    if back > 0 and _is_heading(lines[back - 1]) and not _TAIL.match(lines[back - 1]):
+        at = back - 1
     lines[at:at] = ([""] if at and lines[at - 1].strip() else []) + [" ".join(notes), ""]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
@@ -542,16 +659,453 @@ def strip_early_scale(reply: str, results: list[str]) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip() or reply
 
 
-def polish(reply: str, *, results: list[str], agency_chat: bool, question: str | None = None) -> str:
+# ── QA5: duplicates, number formats, verdicts, moved windows, ready lines ──
+
+def _parsed(results: list[str]):
+    for text in results or []:
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, dict):
+            yield parsed
+
+
+def _after_first_paragraph(reply: str, line: str) -> str:
+    lines = (reply or "").split("\n")
+    i = _first_content(lines) or 0
+    end_par = next((j for j in range(i, len(lines)) if not lines[j].strip()), len(lines))
+    lines[end_par:end_par] = ["", line.strip(), ""]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def ensure_ready_line(reply: str, line: str | None, drop: re.Pattern | None = None) -> str:
+    """A tool's ready line is in the answer word for word, after its first paragraph; sentences `drop` matches
+    (the model's own, vaguer or muddled version of it) go first."""
+    if not line:
+        return reply
+    text = reply
+    if drop is not None:
+        text = _SENTENCE_ANY.sub(lambda m: "" if drop.search(m.group(0)) and line.strip() not in m.group(0)
+                                 else m.group(0), text)
+        text = re.sub(r"[ \t]{2,}", " ", re.sub(r"(?m)^[ \t]*(?:[-*•][ \t]*)?$\n?", "", text))
+    if line.strip() in text:
+        return re.sub(r"\n{3,}", "\n\n", text).strip()
+    return _after_first_paragraph(text.strip(), line)
+
+
+# A5: model lines that repeat a swapped-in table's rows
+_LIST_ITEM = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
+_CELL_FIGURE = re.compile(r"[£$€]\s?\d[\d,]*(?:\.\d+)?|\b\d[\d,]*(?:\.\d+)?%")
+
+
+def _table_rows(table: str) -> list[tuple[list[str], list[str]]]:
+    """[(name parts, money / percent figures)] for each data row of a markdown table."""
+    rows = []
+    for ln in (table or "").split("\n")[2:]:
+        if not _TABLE_ROW.match(ln):
+            continue
+        cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+        names = [c for c in cells if re.search(r"[A-Za-z]{2}", c) and not _CELL_FIGURE.fullmatch(c)
+                 and c.lower() not in ("stopped", "new", "n/a", "—")]
+        figs = [f for c in cells for f in _CELL_FIGURE.findall(c)]
+        if names:
+            rows.append((names[0].split(" · "), figs))
+    return rows
+
+
+def dedupe_table_rows(reply: str, table: str | None) -> str:
+    """After a ready table goes in, the model's own lines listing the same rows go (QA5 A5: the top 5 ads were
+    listed again as plain lines under the table). The first line, bucket lines and the checklist stay."""
+    if not table:
+        return reply
+    rows = _table_rows(table)
+    if not rows:
+        return reply
+    lines = reply.split("\n")
+    first = _first_content(lines)
+    out = []
+    for i, ln in enumerate(lines):
+        if (i == first or not ln.strip() or _TABLE_ROW.match(ln) or _GROUP_LINE.match(ln) or _TAIL.match(ln)
+                or ln.lstrip().startswith(("**", "#"))):
+            out.append(ln)
+            continue
+        low = ln.lower()
+        dup = False
+        for parts, figs in rows:
+            named = parts[0].lower() in low if len(parts[0]) >= 3 else all(p.lower() in low for p in parts)
+            hits = sum(1 for f in figs if f in ln)
+            if named and ((_LIST_ITEM.match(ln) and hits >= 1) or hits >= 2):
+                dup = True
+                break
+        if not dup:
+            out.append(ln)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+_BUCKET_PAIR = re.compile(r"([A-Za-z][A-Za-z ]*?)\s*·\s*(\d+)")
+
+
+def dedupe_bucket_line(reply: str, bucket_line: str | None) -> str:
+    """The bucket counts once (QA5 A5: budget pacing's line came twice, as chips and as text): model lines
+    restating two or more of the bucket line's counts go, except the bucket line itself and the first line."""
+    if not bucket_line:
+        return reply
+    pairs = [(lab.strip(), n) for lab, n in _BUCKET_PAIR.findall(bucket_line) if lab.strip()]
+    if len(pairs) < 2:
+        return reply
+    exact = {ln.strip() for ln in bucket_line.split("\n") if ln.strip()}
+    lines = reply.split("\n")
+    first = _first_content(lines)
+    out = []
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if i == first or not s or s in exact or _TABLE_ROW.match(ln) or _TAIL.match(ln):
+            out.append(ln)
+            continue
+        plain = re.sub(r"[*_`]", "", s)
+        hits = 0
+        for lab, n in pairs:
+            word = re.escape(lab.split()[0].lower() if lab.lower() != "no budget" else "no budget")
+            if re.search(rf"\b{word}\w*\W{{0,6}}{n}\b|\b{n}\b[^.\n]{{0,30}}\b{word}", plain, re.I):
+                hits += 1
+        if hits >= 2 and plain not in exact:
+            continue
+        out.append(ln)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+# A6: whole percents, money deltas as percents, "stopped"
+_SIGNED_DEC_PCT = re.compile(r"(?<![\w.])([+\-−])\s?(\d+)\.(\d+)\s?%")
+
+
+def _outside_ui(text: str, fn) -> str:
+    out, last = [], 0
+    for m in _UI_BLOCK.finditer(text or ""):
+        out.append(fn(text[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(fn((text or "")[last:]))
+    return "".join(out)
+
+
+def round_change_pcts(reply: str) -> str:
+    """A change is a whole percent (QA5 A6: a table showed "+229.84%"): '+229.84%' -> '+230%'."""
+    def one(m: re.Match) -> str:
+        v = int(float(f"{m.group(2)}.{m.group(3)}") + 0.5)
+        return "0%" if v == 0 else f"{'-' if m.group(1) in '-−' else '+'}{v}%"
+    return _outside_ui(reply, lambda t: _SIGNED_DEC_PCT.sub(one, t))
+
+
+_SIGNED_MONEY = re.compile(r"(?<![\w.])([+\-−])\s?([£$€])?\s?(\d[\d,]*\.\d{1,2})(?:\s?(GBP|USD|EUR|AUD|CAD|NZD)\b)?")
+
+
+def _delta_texts(results: list[str]) -> dict:
+    """{abs(delta) rounded to 2: its change as a percent text} from compare results' change entries."""
+    found: dict = {}
+
+    def walk(o):
+        if isinstance(o, dict):
+            d, t = o.get("delta"), o.get("text")
+            if isinstance(d, (int, float)) and isinstance(t, str) and re.fullmatch(r"[+\-]\d+%|stopped|new", t):
+                found.setdefault(round(abs(d), 2), t)
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    for parsed in _parsed(results):
+        walk(parsed)
+    return found
+
+
+def money_deltas_to_pct(reply: str, results: list[str]) -> str:
+    """A change quoted as a money delta ("spend change +341.88 GBP") becomes the tool's percent for it (QA5 A6)."""
+    deltas = _delta_texts(results)
+    if not deltas:
+        return reply
+
+    def one(m: re.Match) -> str:
+        if not (m.group(2) or m.group(4)):
+            return m.group(0)
+        v = round(float(m.group(3).replace(",", "")), 2)
+        return deltas.get(v, m.group(0))
+    return _outside_ui(reply, lambda t: _SIGNED_MONEY.sub(one, t))
+
+
+_MINUS_100 = re.compile(r"[\-−]100(?:\.0+)?\s?%(?:\s*\((?:no (?:calls?|spend|leads?))\))?")
+
+
+def stopped_for_minus_100(reply: str) -> str:
+    """'-100%' in a table cell, or '-100% (no calls)' anywhere, says "stopped" (QA5 A6, the A2 rule)."""
+    def line(ln: str) -> str:
+        if _TABLE_ROW.match(ln):
+            return re.sub(rf"(\|\s*){_MINUS_100.pattern}(\s*\|)", r"\1stopped\2", ln)
+        return re.sub(r"[\-−]100(?:\.0+)?\s?%\s*\(no (?:calls?|spend)\)", "stopped", ln)
+    return _outside_ui(reply, lambda t: "\n".join(line(x) for x in t.split("\n")))
+
+
+# A8: kill / scale sections from the tool's buckets; no praise against falling numbers
+def _bucket_pairs(results: list[str]) -> dict:
+    """{bucket label: [(ad, client)]} from the last get_ad_changes result this run."""
+    out: dict = {}
+    for parsed in _parsed(results):
+        lists = parsed.get("bucket_lists")
+        if isinstance(lists, dict):
+            out = {label: [tuple((str(a).split(" · ", 1) + [""])[:2]) for a in (v or {}).get("ads") or []]
+                   for label, v in lists.items()}
+    return out
+
+
+def _mentions_ad(text: str, ad: tuple) -> bool:
+    low = text.lower()
+    name, client = ad[0].strip().lower(), ad[1].strip().lower()
+    if not name or name not in low:
+        return False
+    return len(name) >= 8 or (bool(client) and client in low)
+
+
+_KILL_WORDS = re.compile(r"\b(kill|pause|turn(?:ing)? off|switch(?:ing)? off|cut)\b", re.I)
+_SECTION_HEAD = re.compile(r"^\s*(?:#{1,6}\s*|\*\*)?[^|☐]{0,40}?\b(kill|pause|scale)\w*\b[^|]{0,30}?(?:\*\*)?:?\s*$", re.I)
+
+
+def strip_wrong_bucket_ads(reply: str, results: list[str]) -> str:
+    """A kill (or scale) the reply names that the tool put in another bucket goes (QA5 A8: "Sculpt & Glow 4X4",
+    25 leads at a CPL under target, sat under Kill): a Kill or Scale section lists only that bucket's ads, and a
+    sentence telling the owner to kill or pause an ad only stands for an ad in Kill."""
+    buckets = _bucket_pairs(results)
+    if not buckets:
+        return reply
+    every = [a for ads in buckets.values() for a in ads]
+    kill, scale = buckets.get("Kill") or [], buckets.get("Scale") or []
+
+    def wrong(text: str, allowed: list) -> bool:
+        named = [a for a in every if _mentions_ad(text, a)]
+        return bool(named) and not any(a in allowed for a in named)
+
+    out, section = [], None
+    for ln in reply.split("\n"):
+        s = ln.strip()
+        if _GROUP_LINE.match(ln) or _TAIL.match(ln):
+            section = None
+            out.append(ln)
+            continue
+        head = _SECTION_HEAD.match(ln) if s and not _TABLE_ROW.match(ln) else None
+        if head:
+            section = kill if head.group(1).lower() in ("kill", "pause") else scale
+            out.append(ln)
+            continue
+        if not s:
+            out.append(ln)
+            continue
+        if section is not None and (_LIST_ITEM.match(ln) or _TABLE_ROW.match(ln)):
+            if not re.match(r"^\s*\|[\s\-:|]+\|\s*$", ln) and wrong(ln, section):
+                continue
+            out.append(ln)
+            continue
+        if not _TABLE_ROW.match(ln):
+            section = None
+        if _TABLE_ROW.match(ln):
+            if re.search(r"\|\s*kill\s*\|", ln, re.I) and wrong(ln, kill):
+                continue
+            out.append(ln)
+            continue
+        ln = _SENTENCE_ANY.sub(lambda m: "" if _KILL_WORDS.search(m.group(0)) and wrong(m.group(0), kill)
+                               else m.group(0), ln)
+        if ln.strip() and not re.fullmatch(r"\s*(?:[-*•]|\d+[.)])?\s*", ln):
+            out.append(ln)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip() or reply
+
+
+_PRAISE = re.compile(r"\b(efficient(?:ly)?|efficiency|strong(?:ly)?|healthy|solid)\b", re.I)
+BAD_CHANGE_PCT = 30
+
+
+def _change_pct(ch: dict, *keys) -> float | None:
+    for k in keys:
+        v = ch.get(k)
+        if isinstance(v, (int, float)):
+            return float(v)
+        if isinstance(v, dict) and isinstance(v.get("pct_change"), (int, float)):
+            return float(v["pct_change"])
+    return None
+
+
+def _row_name(o: dict) -> str | None:
+    for k in ("name", "client_group_name", "client"):
+        v = o.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+        if isinstance(v, dict) and isinstance(v.get("name"), str):
+            return v["name"].strip()
+    return None
+
+
+def falling_clients(results: list[str]) -> dict:
+    """{client: (leads %, cpl %)} for each client a tool's change shows with leads down or CPL up by more than
+    BAD_CHANGE_PCT."""
+    out: dict = {}
+
+    def walk(o):
+        if isinstance(o, dict):
+            ch = o.get("change") if isinstance(o.get("change"), dict) else o.get("changes")
+            name = _row_name(o)
+            if isinstance(ch, dict) and name:
+                leads = _change_pct(ch, "leads_pct", "total_leads", "results", "leads")
+                cpl = _change_pct(ch, "cpl_pct", "cpl", "cost_per_result")
+                if (leads is not None and leads < -BAD_CHANGE_PCT) or (cpl is not None and cpl > BAD_CHANGE_PCT):
+                    out.setdefault(name, (leads, cpl))
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    for parsed in _parsed(results):
+        walk(parsed)
+    return out
+
+
+def _named_rows(results: list[str]) -> set:
+    names = set()
+
+    def walk(o):
+        if isinstance(o, dict):
+            if isinstance(o.get("change") or o.get("changes"), dict) and _row_name(o):
+                names.add(_row_name(o))
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    for parsed in _parsed(results):
+        walk(parsed)
+    return names
+
+
+def neutral_verdicts(reply: str, results: list[str]) -> str:
+    """"Efficient", "strong" or "healthy" about a client whose leads fell or CPL rose by more than 30% (QA5 A8:
+    Aura's spend was "efficient" at leads -51.7%, CPL +81.8%) becomes the plain change: "Aura: leads -52%,
+    CPL +82%."."""
+    bad = falling_clients(results)
+    if not bad or not _PRAISE.search(reply or ""):
+        return reply
+    only = next(iter(bad)) if len(bad) == 1 else None
+    one_client = len(_named_rows(results)) == 1
+
+    def pct(v):
+        return "n/a" if v is None else f"{v:+.0f}%"
+
+    def one(m: re.Match) -> str:
+        sent = m.group(0)
+        if not _PRAISE.search(sent) or sent.lstrip().startswith("|") or _GROUP_LINE.match(sent):
+            return sent
+        who = next((n for n in bad if n.lower() in sent.lower()), None)
+        if who is None and only and (only.split()[0].lower() in sent.lower() or one_client):
+            who = only      # a one-client answer's "the spend was efficient" is about that client
+        if who is None:
+            return sent
+        leads, cpl = bad[who]
+        plain = f"{who}: leads {pct(leads)}, CPL {pct(cpl)}."
+        if plain in reply:
+            return ""
+        lead = re.match(r"^\s*(?:[-*•]\s+|\*\*)?", sent).group(0)
+        return (lead if lead.strip() in ("-", "*", "•") else "") + plain + (" " if sent.endswith(" ") else "")
+    return re.sub(r"[ \t]{2,}", " ", _SENTENCE_MD.sub(one, reply)).strip()
+
+
+# A4: moved windows are explained
+_LAST_N_PAIR = re.compile(r"(?:the\s+)?(?:last|past|previous)\s+(\d+)\s+days?\s+(?:compared\s+(?:to|with)|vs\.?|versus|"
+                          r"against)\s+(?:the\s+)?(?:last|past|previous)\s+(\d+)\s+days?", re.I)
+
+
+def ensure_moved_note(reply: str, results: list[str]) -> str:
+    """When the tool moved two overlapping windows apart (windows_moved), its note is in the answer and a lead-in
+    still comparing "the last 14 days to the last 7 days" names the dates really compared (QA5 A4)."""
+    moved = None
+    for parsed in _parsed(results):
+        if parsed.get("windows_moved") and parsed.get("note"):
+            moved = parsed
+    if not moved:
+        return reply
+    a, b = moved.get("label_a"), moved.get("label_b")
+    if a and b:
+        reply = _LAST_N_PAIR.sub(f"{b} compared with {a}", reply)
+    note = str(moved["note"]).split(". ")[0].rstrip(".") + "."
+    if note in reply:
+        return reply
+    return _after_first_paragraph(reply, note)
+
+
+# A2: today so far
+_PARTIAL_SAID = re.compile(r"so far|isn'?t (?:over|complete|finished)|not (?:over|complete|finished)|still filling|"
+                           r"partial day|until \d{1,2}:\d{2}", re.I)
+
+
+def ensure_partial_day(reply: str, results: list[str]) -> str:
+    """A reply quoting figures from a window that runs to today says today isn't over (QA5 A2)."""
+    notes = field_values(results, "partial_day")
+    if not notes or _PARTIAL_SAID.search(reply or "") or not _QUOTED_FIGURE.search(_UI_BLOCK.sub("", reply or "")):
+        return reply
+    note = notes[-1].strip().rstrip(".")
+    return insert_dates_line(reply, note[0].upper() + note[1:] + ".")
+
+
+# A9: speed to lead
+_SPEED_TOPIC = re.compile(r"speed[ -]to[ -]lead|first call|time to (?:call|first)|how (?:fast|quickly)|p90|"
+                          r"within (?:the )?target", re.I)
+
+
+def speed_table_for(results: list[str], question: str | None, reply: str) -> str | None:
+    tables = [t for t in field_values(results, "speed_table") if t.lstrip().startswith("|")]
+    if not tables or not (_SPEED_TOPIC.search(question or "") or _SPEED_TOPIC.search(reply or "")):
+        return None
+    return tables[-1]
+
+
+def swap_speed_table(reply: str, table: str) -> str:
+    """The speed-to-lead table (Client | Leads | Called | Not called | % within target | Median | p90) in place of
+    the model's speed table, or after the first paragraph (QA5 A9)."""
+    lines = reply.split("\n")
+    start = next((i for i, ln in enumerate(lines) if _TABLE_ROW.match(ln)
+                  and re.search(r"median|within|speed|p90|called", ln, re.I)), None)
+    if start is None:
+        return dedupe_table_rows(_after_first_paragraph(reply, table), table)
+    end = start
+    while end < len(lines) and _TABLE_ROW.match(lines[end]):
+        end += 1
+    lines[start:end] = table.strip().split("\n")
+    return dedupe_table_rows(re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip(), table)
+
+
+# A13 / A12: their muddled versions
+_OBJECTION_COUNT = re.compile(r"\b\d+\s+(?:out\s+)?of\s+(?:the\s+)?\d+\s+(?:recorded\s+|analy[sz]ed\s+)?calls\b|"
+                              r"\bobjections?\b[^.\n]*\(\d+\)", re.I)
+_VAGUE_META = re.compile(r"\b(?:some|a few|several|certain|multiple|\d+)\s+clients?\b[^.\n]{0,40}\b(?:meta\s+)?"
+                         r"(?:token|connection|access|permission)s?\b|\b(?:lost|no) permission\b|\btoken (?:issue|problem|error)s?\b",
+                         re.I)
+
+
+def _strip_dangling_colon(reply: str) -> str:
+    return re.sub(r"[ \t]*:[ \t]*$", ".", reply.rstrip()) if reply.rstrip().endswith(":") else reply
+
+
+def polish(reply: str, *, results: list[str], agency_chat: bool, question: str | None = None,
+           card_shown: bool = False) -> str:
     reply = strip_example_lines(reply)
+    reply = normalize_ids(reply)
     had_id = bool(re.search(_ID, reply or ""))
-    reply = strip_internal_ids(reply)
+    reply = strip_internal_ids(reply, proposal_names(results))
+    reply = windows_mod().humanize_dates(reply)
     if agency_chat:
         reply = strip_agency_chat_redirect(reply)
     _, leak, funnel_answer = _funnel_parts(results)
     table = ready_table(results)
     if table:
         reply = replace_table(reply, table)
+        reply = dedupe_table_rows(reply, table)
+    speed = speed_table_for(results, question, reply)
+    if speed:
+        reply = swap_speed_table(reply, speed)
     if leak:
         reply, dropped = strip_wrong_leaks(reply, leak)
         if dropped and funnel_answer and funnel_answer not in reply:
@@ -560,22 +1114,43 @@ def polish(reply: str, *, results: list[str], agency_chat: bool, question: str |
     if answers:
         reply = ensure_answer_line(reply, answers[-1])
     reply = strip_early_scale(reply, results)
+    reply = strip_wrong_bucket_ads(reply, results)
+    reply = neutral_verdicts(reply, results)
     lines = real_bucket_lines(results)
     if lines:
+        reply = dedupe_bucket_line(reply, lines[-1])
         reply = ensure_groups(reply, lines[-1])
         reply = ensure_overview_shape(reply, lines[-1])
     counted = field_values(results, "counted_line")
     if counted:
         reply = ensure_counted_line(reply, counted[-1])
+    objections = field_values(results, "objection_line")
+    if objections:
+        reply = ensure_ready_line(reply, objections[-1], _OBJECTION_COUNT)
+    access = field_values(results, "meta_access_line")
+    if access:
+        reply = ensure_ready_line(reply, access[-1], _VAGUE_META)
+    reply = ensure_moved_note(reply, results)
     windows = field_values(results, "window_text")
     if windows:
         reply = ensure_window_text(reply, windows[-1])
     reply = ensure_dates(reply, results)
+    reply = ensure_partial_day(reply, results)
+    reply = money_deltas_to_pct(reply, results)
+    reply = round_change_pcts(reply)
+    reply = stopped_for_minus_100(reply)
+    reply = strip_empty_headings(reply)
     if question is not None:
         reply = ensure_off_topic_note(reply, question)
-    reply = ensure_id_note(reply, question, had_id)
+    reply = ensure_id_note(reply, question, had_id, card_shown)
     reply = strip_empty_headings(reply)
+    reply = _strip_dangling_colon(reply)
     return re.sub(r"\n{3,}", "\n\n", reply).strip() or reply
+
+
+def windows_mod():
+    from ai.team import windows
+    return windows
 
 
 # ── A14: call counts ─────────────────────────────────────────────────────────
@@ -703,6 +1278,55 @@ def lists_ranked_ads(reply: str) -> bool:
             and bool(re.search(r"\b(spend|spent|leads?|cpl|cost per lead|ctr|clicks)\b", body, re.I)))
 
 
+# ── QA5 A2: "this week (including today)" is Monday to today, worked out by the server ──
+
+_THIS_WEEK = re.compile(r"\bthis\s+week\b|\bweek\s+to\s+date\b|\bso\s+far\s+this\s+week\b", re.I)
+_OTHER_WEEK = re.compile(r"\b(?:last|previous|past)\s+week\b|\bthis\s+week\s+(?:vs\.?|versus|against|compared)", re.I)
+# What the model passes for "this week" instead (QA5 A2: today's £22.52 was called this week's spend).
+_THIS_WEEK_WRONG = (None, "", "today", "yesterday", "last_7d", "this_week_mon_today", "week_to_date")
+THIS_WEEK_TEXT = ("\n\n[RUNTIME NOTE: \"This week\" is Monday to today so far: call the tools with "
+                  "preset='this_week' (the server works out the dates and says today isn't over), never 'today' or "
+                  "'last_7d'. State the dates and that today is still filling in.]")
+
+
+def asks_this_week(message: str | None) -> bool:
+    return bool(_THIS_WEEK.search(message or "")) and not _OTHER_WEEK.search(message or "")
+
+
+def pin_this_week(message: str | None, args: dict, props: dict | None) -> bool:
+    """For a "this week" question, a tool that takes a `preset` runs on this_week (Monday to today), whatever the
+    model passed (QA5 A2). True when the args were changed."""
+    if not asks_this_week(message) or not isinstance(args, dict) or "preset" not in (props or {}):
+        return False
+    enum = (props.get("preset") or {}).get("enum")
+    if enum and "this_week" not in enum:
+        return False
+    if args.get("preset") not in _THIS_WEEK_WRONG or args.get("start_date") or args.get("end_date"):
+        return False
+    args["preset"] = "this_week"
+    return True
+
+
+# ── QA5 A7: a funnel question is answered from the funnel tool ───────────────
+
+FUNNEL_TOOL = "funnel"
+_FUNNEL_Q = re.compile(r"\bfunnel\b|\bfrom\s+leads?\s+to\s+(?:booked|won|sales?|close)", re.I)
+_STAGE_LINE = re.compile(r"(?im)^[\s>*\-•|#\d.)]*\**\s*(?:total\s+|live\s+|new\s+)?(?:leads?|impressions|clicks|"
+                         r"engaged(?:\s*\([^)]*\))?|contacted|called|booked|showed|show[ -]ups?|won|closed|sales)\**\s*"
+                         r"[:|–\-]\s*\**\s*[£$€]?\d")
+FUNNEL_TEXT = ("\n\n[RUNTIME NOTE: This asks for a funnel. Answer it from the funnel tool (every stage from the same "
+               "leads and window, with its dates), never from get_tag_rollup_by_campaign, whose tag counts are not "
+               "funnel stages.]")
+
+
+def asks_funnel(message: str | None) -> bool:
+    return bool(_FUNNEL_Q.search(message or ""))
+
+
+def lists_funnel_stages(reply: str) -> bool:
+    return len(_STAGE_LINE.findall(_UI_BLOCK.sub("", reply or ""))) >= 3
+
+
 # ── QA4 G10: a complaint question asked straight to Sales Coach reads the calls first ──
 
 CALL_CONTENT_TOOLS = ("get_objection_patterns", "get_call_transcripts", "get_call_analyses")
@@ -719,6 +1343,13 @@ def check(reply: str, *, results: list[str], tools_used: list[str], steps: list[
             "This ranks ads by a metric, but get_top_ads did not run in this reply. Call get_top_ads (the metric "
             "asked, the window, every client) and answer from its result: get_ad_changes only lists the kill / "
             "scale buckets, so its ads are not the top ads.")
+    if FUNNEL_TOOL in offered and FUNNEL_TOOL not in tools_used and (
+            asks_funnel(question) or (lists_funnel_stages(reply) and "get_tag_rollup_by_campaign" in tools_used)):
+        problems.append(
+            "This is a funnel, but the funnel tool did not run in this reply. Call funnel (the client, the window "
+            "asked, e.g. preset mtd for 'this month') and answer from its stages, table and dates: tag counts from "
+            "get_tag_rollup_by_campaign are not funnel stages (Live Leads 1,841 above Total Leads 237 can't be a "
+            "funnel).")
     if agent == "sales_coach" and question and _complaint(question) and (offered & set(CALL_CONTENT_TOOLS)) \
             and not any(t in tools_used for t in CALL_CONTENT_TOOLS):
         problems.append(

@@ -350,9 +350,18 @@ def is_bare_status(text: Optional[str]) -> bool:
     return bool(_BARE_STATUS.match((text or "").strip()))
 
 
+def owner_text(text):
+    """A route text as the owner may see it (QA5 A1, A3): no proposal / step ids (in markdown or with the
+    underscore lost too), dates in words."""
+    if not text or not isinstance(text, str):
+        return text
+    from ai.team import grounding, windows
+    return windows.humanize_dates(grounding.scrub_ids(text))
+
+
 def summarize(text: str) -> str:
     """First sentence of an answer in plain words, at most 60 characters."""
-    plain = _MD.sub("", text or "")
+    plain = _MD.sub("", owner_text(text or "") or "")
     plain = " ".join(plain.split())
     first = re.split(r"(?<=[.!?])\s", plain, maxsplit=1)[0] if plain else ""
     return "" if is_bare_status(first) else clip(first, SUMMARY_MAX)
@@ -498,7 +507,11 @@ class Turn:
             "seconds": round(self.elapsed(), 1),
             "credits": total,
             "limit_hit": self.limit_hit,
-            "steps": [dict(s, tools=[dict(t) for t in s["tools"]]) for s in self.steps],
+            # Ids never reach the route row, the ask text or the panel (QA5 A1); dates are in words (A3).
+            "steps": [dict(s, **{k: owner_text(s.get(k)) for k in ("question", "summary", "answer", "doing")},
+                           tools=[{**t, **({"detail": owner_text(t["detail"])} if "detail" in t else {})}
+                                  for t in s["tools"]])
+                      for s in self.steps],
         }
 
     def changed(self) -> None:

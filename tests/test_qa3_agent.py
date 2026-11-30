@@ -147,12 +147,13 @@ def test_a_refused_duplicate_metric_is_not_proposed_on_the_route():
 # ── G8: compares state their dates ───────────────────────────────────────────
 
 def test_compare_window_text_and_the_reply_states_it():
+    # in words, never ISO (QA5 A3)
     assert compare_window_text("2026-11-23", "2026-11-23", "2026-11-16", "2026-11-16") == \
-        "Mon 2026-11-23 against Mon 2026-11-16"
-    res = [json.dumps({"window_text": "Mon 2026-11-23 against Mon 2026-11-16"})]
-    out = g.polish("**Calls fell -30.2%** on Monday.", results=res, agency_chat=True)
-    assert out.split("\n")[1] == "Dates: Mon 2026-11-23 against Mon 2026-11-16."
-    said = "**Calls fell -30.2%** on 23 Nov against 16 Nov."
+        "Mon 23 Nov 2026 against Mon 16 Nov 2026"
+    res = [json.dumps({"window_text": "Mon 23 Nov 2026 against Mon 16 Nov 2026"})]
+    out = g.polish("**Calls fell -30%** on Monday.", results=res, agency_chat=True)
+    assert out.split("\n")[2] == "Dates: Mon 23 Nov 2026 against Mon 16 Nov 2026."
+    said = "**Calls fell -30%** on 23 Nov against 16 Nov."
     assert g.polish(said, results=res, agency_chat=True) == said
 
 
@@ -160,9 +161,9 @@ def test_compare_tools_window_text_from_presets_and_windows():
     from ai.tools.compare_tools import window_text_for
     assert window_text_for({"window_a": {"start": "2026-11-09", "end": "2026-11-15"},
                             "window_b": {"start": "2026-11-16", "end": "2026-11-22"}}) == \
-        "Mon 2026-11-16 to Sun 2026-11-22 against Mon 2026-11-09 to Sun 2026-11-15"
+        "Mon 16 – Sun 22 Nov 2026 against Mon 9 – Sun 15 Nov 2026"
     assert window_text_for({}, start_a="2026-11-16", end_a="2026-11-16", start_b="2026-11-23", end_b="2026-11-23") == \
-        "Mon 2026-11-23 against Mon 2026-11-16"
+        "Mon 23 Nov 2026 against Mon 16 Nov 2026"
 
 
 # ── G9: delegated findings ───────────────────────────────────────────────────

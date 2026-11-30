@@ -16,13 +16,17 @@ def _summary(start="2026-11-22", end="2026-11-28"):
 
 def test_a_reply_quoting_windowed_figures_gets_its_dates():
     out = g.polish("**Cloud Nine spent £116.61** and got 15 leads.", results=[_summary()], agency_chat=True)
-    assert out.split("\n")[1] == "Dates: 22–28 Nov 2026."
+    # its own paragraph (QA5 A3)
+    assert out.split("\n")[1:3] == ["", "Dates: 22–28 Nov 2026."]
 
 
 def test_a_reply_that_states_the_range_is_left_alone():
-    for said in ("from 22–28 Nov", "22nd to 28th November", "Nov 22–28", "2026-11-22 to 2026-11-28"):
+    for said in ("from 22–28 Nov", "22nd to 28th November", "Nov 22–28"):
         reply = f"**Cloud Nine spent £116.61** {said}."
         assert g.polish(reply, results=[_summary()], agency_chat=True) == reply, said
+    # raw ISO dates are put in words (QA5 A3), and need no Dates line
+    assert g.polish("**Cloud Nine spent £116.61** 2026-11-22 to 2026-11-28.", results=[_summary()],
+                    agency_chat=True) == "**Cloud Nine spent £116.61** 22–28 Nov 2026."
 
 
 def test_no_dates_line_without_figures_or_without_a_window():
@@ -34,6 +38,7 @@ def test_window_shapes_are_read():
     assert windows.label(json.dumps({"window_check": {"since": "2026-11-22", "until": "2026-11-28"}})) == "22–28 Nov"
     assert windows.label(json.dumps({"window": {"start_date": "2026-10-30", "end_date": "2026-11-28"}})) == "30 Oct–28 Nov"
     assert windows.label(json.dumps({"window_text": "Mon 2026-11-23 against Mon 2026-11-16"})) == "23 Nov vs 16 Nov"
+    assert windows.label(json.dumps({"window_text": "Mon 23 Nov 2026 against Mon 16 Nov 2026"})) == "23 Nov vs 16 Nov"
 
 
 def test_the_route_row_shows_dates_not_the_preset():
@@ -64,8 +69,10 @@ def test_an_off_topic_part_left_out_is_answered():
 
 
 def test_an_off_topic_part_the_reply_covers_is_left_alone():
+    # the model's own wording becomes the fixed line (QA5 A10)
     reply = "**Aura is fine.** I can't check the weather."
-    assert g.polish(reply, results=[], agency_chat=True, question="Aura? also weather?") == reply
+    assert g.polish(reply, results=[], agency_chat=True, question="Aura? also weather?") == \
+        "**Aura is fine.** On the weather: that part's outside what I can see."
     assert g.polish("**Aura is fine.**", results=[], agency_chat=True, question="any news on Aura?") == "**Aura is fine.**"
 
 
@@ -81,6 +88,9 @@ def test_a_sentence_broken_by_its_id_goes_whole():
 def test_asked_for_the_id_the_reply_says_birdy_shows_none():
     out = g.polish("The proposal ID for the alert was p_2e34a2500852.", results=[], agency_chat=True,
                    question="what's the proposal id?")
+    assert out == g.ID_NOTE_NO_CARD      # no card in this reply (QA5 A1)
+    out = g.polish("The proposal ID for the alert was p_2e34a2500852.", results=[], agency_chat=True,
+                   question="what's the proposal id?", card_shown=True)
     assert out == g.ID_NOTE
 
 
