@@ -60,3 +60,13 @@ async def test_an_ad_id_copies_its_ad_set(mock_db, meta, monkeypatch):  # noqa: 
     meta.objects.pop("ad9")
     bad, _ = await _propose(mock_db, bp.DUPLICATE, adset_id="ad9")
     assert not bad["ok"] and "not an ad set id" in bad["error"] and "daily budget" not in bad["error"]
+
+
+def test_an_old_locked_card_reads_with_todays_wording():
+    old = {"kind": bp.KIND, "status": "pending",
+           "payload": {"change": {"type": "budget_change"}},
+           "blocked_reason": {"code": bp.BUDGETS_LOCKED,
+                              "message": "Budget changes are locked for Marketing Guru, so approving this won't change anything on Meta."}}
+    out = bp.with_lock(old, True)
+    assert out["blocked_reason"]["message"] == bp.LOCKED_CARD
+    assert "not by Meta" in out["blocked_reason"]["message"]

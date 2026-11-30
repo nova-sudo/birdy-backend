@@ -126,10 +126,11 @@ async def _stock_agent(db, user_id) -> dict | None:
 # still goes up (the exact change, for the owner to make in Ads Manager), but says honestly that approving it
 # changes nothing on Meta: the app shows `blocked_reason.message` in place of "Marketing Guru makes the change".
 BUDGETS_LOCKED = "budgets_locked"
-LOCKED_CARD = ("Budget changes are locked for Marketing Guru, so approving this won't change anything on Meta. "
-               "To make this change now, do it yourself in Ads Manager.")
-LOCKED_NOTE = ("Budget changes are locked for Marketing Guru (the Budgets permission is off and can't be switched on "
-               "in Birdy yet), so approving this card won't change Meta. Say that in this reply, first, and give "
+LOCKED_CARD = ("Budget changes are locked in Birdy, not by Meta: Birdy doesn't let Marketing Guru change budgets "
+               "yet, so approving this won't change anything on Meta. To make this change now, do it yourself in "
+               "Ads Manager.")
+LOCKED_NOTE = ("Budget changes are locked in Birdy, not by Meta (Marketing Guru's Budgets permission is off and "
+               "can't be switched on in Birdy yet), so approving this card won't change Meta. Say that in this reply, first, and give "
                "the exact change for the owner to make in Ads Manager.")
 
 
@@ -152,8 +153,10 @@ def with_lock(proposal: dict, locked: bool) -> dict:
     stored."""
     if not needs_budgets(proposal) or proposal.get("status") not in (None, "pending"):
         return proposal
-    current = (proposal.get("blocked_reason") or {}).get("code") == BUDGETS_LOCKED
-    if locked and not current:
+    reason = proposal.get("blocked_reason") or {}
+    current = reason.get("code") == BUDGETS_LOCKED
+    if locked and (not current or reason.get("message") != LOCKED_CARD):
+        # Cards stored with older wording read with today's (it says the lock is Birdy's, not Meta's).
         return {**proposal, "blocked_reason": {"code": BUDGETS_LOCKED, "message": LOCKED_CARD}}
     if not locked and current:
         return {k: v for k, v in proposal.items() if k != "blocked_reason"}
