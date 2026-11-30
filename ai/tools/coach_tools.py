@@ -185,41 +185,84 @@ def _int(v) -> int:
         return 0
 
 
-async def rep_reconcile(db, user_id, start: date | None, end: date | None, rep_calls: int, rep_hangups: int) -> dict:
-    """How the reps' call total lines up with the agency call total (QA3 W4: reps added up to 5,064 calls for 22-28
-    Nov against 3,702 for the agency). The agency total is the call log of active clients with a call centre linked
-    (get_call_center_stats); the reps' total is Hot Prospector's Members data, which counts every dial its reps made
-    on the account, hangups and calls never logged to a client included."""
+def _day_spans(days: list[str]) -> str:
+    """'26–29 Nov', or '23 Nov, 26–29 Nov' for days that are not one run."""
+    from ai.tools.window_check import short_span
+    runs: list[list[date]] = []
+    for d in sorted(date.fromisoformat(x) for x in days):
+        if runs and d - runs[-1][-1] == timedelta(days=1):
+            runs[-1].append(d)
+        else:
+            runs.append([d])
+    return ", ".join(short_span(r[0].isoformat(), r[-1].isoformat()) for r in runs)
+
+
+async def _calls_on_days(db, user_id, days: list[str]) -> int:
+    """Calls the per-day call rows hold on these days, over every client: the counted ones and the not-counted
+    ones together, so the reconcile line can take out exactly what the agency and not-counted terms put in."""
+    want = set(days)
+    total = 0
+    async for g in db["client_groups"].find({"user_id": user_id}, {"_id": 0, "hp_daily_calls": 1}):
+        rows = g.get("hp_daily_calls")
+        if isinstance(rows, list):
+            total += sum(r.get("calls") or 0 for r in rows if isinstance(r, dict) and r.get("date") in want)
+    return total
+
+
+REP_RECONCILE_NOTE = ("Hot Prospector's Members data counts every dial a rep makes (hangups and calls never logged "
+                      "to a client included); the call log keeps one row per logged call.")
+
+
+async def rep_reconcile(db, user_id, start: date | None, end: date | None, rep_calls: int, rep_hangups: int,
+                        covered_days: set | None = None) -> dict:
+    """How the reps' call total lines up with the agency call total, as a line that adds up exactly (QA5 B2: reps
+    5,058 against 3,685 for the agency for 23-29 Nov was explained only as "dials not counted in the call log").
+    The agency total is the call log of active clients with a call centre (get_call_center_stats); the reps' total
+    is Hot Prospector's Members data, which (a) has no rows on some days (the store held none for 26-28 Nov), so
+    the agency's calls on those days are not in the reps' total, and (b) counts every dial, so on the days it
+    covers it holds more than the call log (1,790 dials against 592 logged calls on 23 Nov):
+
+        reps = agency + not counted - calls on days with no Members data + extra dials
+
+    covered_days: the days the Members data came back for (get_member_dashboard_range's `covered`); None when
+    unknown, and then no day is taken out."""
     from ai.tools.hp_tools import _stats_for_window, not_counted
     s, e = (start.isoformat() if start else None), (end.isoformat() if end else None)
     _, totals = await _stats_for_window(db, user_id, s, e, None)
     left_out = await not_counted(db, user_id, s, e)
     agency, other = totals["total_calls"], sum(r["calls"] for r in left_out)
-    gap = rep_calls - agency - other
-    line = (f"Reps logged {rep_calls:,} calls; the agency total is {agency:,} (the call log of the "
-            f"{totals['clients_counted']} active clients with a call centre linked)")
+    missing: list[str] = []
+    if covered_days is not None and start and end:
+        missing = [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)
+                   if (start + timedelta(days=i)).isoformat() not in covered_days]
+    uncovered = await _calls_on_days(db, user_id, missing) if missing else 0
+    extra = rep_calls - (agency + other - uncovered)
+    line = f"Reps {rep_calls:,} calls = agency {agency:,}"
     if other:
         # Named, with their calls (QA4 D9), the same clients get_call_center_stats lists as not counted.
-        line += (f", plus {other:,} on clients not counted ("
-                 + ", ".join(f"{r['client']} {r['calls']:,}, {r['reason']}" for r in left_out) + ")")
-    if gap > 0:
-        line += (f". The other {gap:,} are dials in Hot Prospector's Members data that no client's call log holds"
-                 + (f" ({rep_hangups:,} of the reps' calls were hangups)" if rep_hangups else "")
-                 + ": the Members tab counts every dial, the call log one row per logged call.")
-    elif gap < 0:
-        line += f". The call log holds {-gap:,} more calls than the reps' Members data (calls not credited to a rep)."
-    else:
-        line += "."
-    return {"rep_calls": rep_calls, "agency_calls": agency, "not_counted_calls": other, "gap": gap, "line": line,
-            "not_counted": left_out}
+        line += (f" + not counted {other:,} ("
+                 + "; ".join(f"{r.get('name') or r['client']} {r['calls']:,}, {r['reason']}" for r in left_out) + ")")
+    if uncovered:
+        line += (f" \u2212 {uncovered:,} on {_day_spans(missing)} (Hot Prospector's Members data has no rows for "
+                 f"{'that day' if len(missing) == 1 else 'those days'})")
+    if extra > 0:
+        line += (f" + {extra:,} extra dials in the Members data that no client's call log holds"
+                 + (f" ({rep_hangups:,} of the reps' dials were hangups)" if rep_hangups else ""))
+    elif extra < 0:
+        line += f" \u2212 {-extra:,} logged calls no rep is credited with"
+    line += "."
+    return {"rep_calls": rep_calls, "agency_calls": agency, "not_counted_calls": other,
+            "gap": rep_calls - agency - other, "uncovered_calls": uncovered, "days_without_member_data": missing,
+            "extra_dials": extra, "line": line, "note": REP_RECONCILE_NOTE, "not_counted": left_out}
 
 
-async def _member_rows(db, user_id, start: date | None, end: date | None, mongo_client) -> tuple[list[dict], bool]:
+async def _member_rows(db, user_id, start: date | None, end: date | None, mongo_client,
+                       covered: set | None = None) -> tuple[list[dict], bool]:
     from services.hp_members import get_member_dashboard_range
     client = mongo_client if mongo_client is not None else _DbAsClient(db)
     integration, live = await _hp_integration(db, user_id, client)
     rows = await get_member_dashboard_range(user_id, start.isoformat() if start else None,
-                                            end.isoformat() if end else None, integration, client)
+                                            end.isoformat() if end else None, integration, client, covered=covered)
     return [_rep_row(r) for r in rows], live
 
 
@@ -278,7 +321,8 @@ async def get_rep_stats(db, user_id, preset="last_7d", start_date=None, end_date
                   "not defined in Sales Coach's setup, so none are given")
         live = True
     else:
-        rows, live = await _member_rows(db, user_id, start, end, mongo_client)
+        covered: set = set()
+        rows, live = await _member_rows(db, user_id, start, end, mongo_client, covered)
         source = ("Hot Prospector's Members data (the Members tab): answered and bookings (appointments) are "
                   "Hot Prospector's own counts, across every client")
     rows = [r for r in rows if r["calls"] or r.get("bookings")]
@@ -314,7 +358,9 @@ async def get_rep_stats(db, user_id, preset="last_7d", start_date=None, end_date
     }
     if not group_ids:
         out["reconcile"] = await rep_reconcile(db, user_id, start, end, total_calls,
-                                               sum(r.get("hangups") or 0 for r in rows))
+                                               sum(r.get("hangups") or 0 for r in rows), covered)
+        # The ready line the server puts in the answer word for word (grounding.ensure_counted_line, QA5 B2).
+        out["counted_line"] = out["reconcile"]["line"]
     if not live:
         out["note"] = "Hot Prospector could not be reached, so yesterday and today are missing from these figures."
     return out

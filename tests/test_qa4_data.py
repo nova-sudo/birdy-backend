@@ -335,7 +335,7 @@ async def test_rep_reconcile_names_the_not_counted_clients(monkeypatch):
     monkeypatch.setattr(hp_tools, "_stats_for_window", stats)
     monkeypatch.setattr(hp_tools, "not_counted", left)
     out = await coach_tools.rep_reconcile(None, U, date(2026, 11, 22), date(2026, 11, 28), 5064, 0)
-    assert "plus 11 on clients not counted (Lizzie Jayne's 9, no call centre linked, Beaulea 2" in out["line"]
+    assert "+ not counted 11 (Lizzie Jayne's 9, no call centre linked; Beaulea 2" in out["line"]
     assert out["gap"] == 5064 - 3691 - 11
 
 

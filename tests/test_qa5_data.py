@@ -84,3 +84,46 @@ async def test_client_groups_meta_counts_match_the_tool_for_the_same_window(mock
     for k in ("clients_with_call_centre", "clients_with_calls", "clients_no_call_centre"):
         assert meta[k] == tool[k], (preset, k)
     assert meta["not_counted"] == tool.get("not_counted", [])
+
+
+# ── B2: the reps' total reconciles exactly ───────────────────────────────────
+
+def _members(day: str, dials: int, hangups: int = 0):
+    return {"user_id": U, "date": day, "agentId": f"a-{day}", "agentName": "Tabby",
+            "metrics": {"outboundCall": dials, "inboundCall": 0, "hangups": hangups, "answered_calls": 1}}
+
+
+async def test_rep_reconcile_line_adds_up_exactly(mock_db):
+    import re
+    from ai.tools import coach_tools
+    await mock_db["client_groups"].insert_many(_clients())
+    # Members data for three of the seven days; the store has no rows for the others (26-28 Nov in production).
+    await mock_db["hotprospector_member_daily"].insert_many([
+        _members(_day(6), 100, 10), _members(_day(5), 50, 5), _members(_day(3), 200, 15)])
+    out = await coach_tools.get_rep_stats(mock_db, U, preset="last_7d", trend=False)
+    r = out["reconcile"]
+    # agency: aura 40 + 60, bbl 20; not counted: lizzie 9, old 4, beaulea 1
+    assert (r["rep_calls"], r["agency_calls"], r["not_counted_calls"]) == (350, 120, 14)
+    # no Members rows on day 4, 2, 1 and 0: aura 40 (day 0), bbl 20 (day 1), beaulea 1 + old 4 (day 2)
+    assert r["days_without_member_data"] == [_day(4), _day(2), _day(1), _day(0)]
+    assert r["uncovered_calls"] == 65
+    assert r["extra_dials"] == 350 - (120 + 14 - 65) == 281
+    line = r["line"]
+    assert line.startswith("Reps 350 calls = agency 120 + not counted 14 (Lizzie 9, no call centre linked; ")
+    assert "− 65 on " in line and "+ 281 extra dials" in line and "(30 of the reps' dials were hangups)" in line
+    m = re.match(r"Reps (\d+) calls = agency (\d+) \+ not counted (\d+) \(.*\) \u2212 (\d+) on .* \+ (\d+) extra dials",
+                 line)
+    reps, agency, left, uncovered, extra = map(int, m.groups())
+    assert reps == agency + left - uncovered + extra
+    # the server swaps it in through the ready field every call answer uses
+    assert out["counted_line"] == line
+
+
+async def test_rep_reconcile_without_day_coverage_still_adds_up(mock_db):
+    from ai.tools import coach_tools
+    await mock_db["client_groups"].insert_many(_clients())
+    y = constants.agency_yesterday()
+    r = await coach_tools.rep_reconcile(mock_db, U, y - timedelta(days=6), y, rep_calls=100, rep_hangups=0)
+    assert r["uncovered_calls"] == 0 and r["extra_dials"] == 100 - 120 - 14
+    assert r["line"] == ("Reps 100 calls = agency 120 + not counted 14 (Lizzie 9, no call centre linked; Old 4, "
+                         "no call centre linked; Beaulea 1, paused) − 34 logged calls no rep is credited with.")

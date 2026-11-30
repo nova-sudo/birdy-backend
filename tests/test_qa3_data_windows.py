@@ -265,7 +265,7 @@ async def test_rep_calls_reconcile_with_the_agency_total(mock_db):
     day = date.fromisoformat(await _call_clients(mock_db))
     r = await coach_tools.rep_reconcile(mock_db, U, day, day, rep_calls=150, rep_hangups=30)
     assert (r["agency_calls"], r["not_counted_calls"], r["gap"]) == (100, 10, 40)
-    assert "Reps logged 150 calls; the agency total is 100" in r["line"] and "The other 40" in r["line"]
+    assert r["line"].startswith("Reps 150 calls = agency 100 + not counted 10") and "+ 40 extra dials" in r["line"]
 
 
 def test_speed_summary_covers_every_active_client_with_a_call_centre():
