@@ -117,6 +117,9 @@ async def test_rep_reconcile_line_adds_up_exactly(mock_db):
     assert reps == agency + left - uncovered + extra
     # the server swaps it in through the ready field every call answer uses
     assert out["counted_line"] == line
+    # the agency connect rate beside the reps is the call log's (aura answered 10 a day on 2 days / 120 calls)
+    stats = await hp_tools.get_call_center_stats(mock_db, U, "last_7d")
+    assert out["totals"]["connect_rate"] == stats["totals"]["connect_rate"] == round(20 / 120 * 100, 1)
 
 
 async def test_rep_reconcile_without_day_coverage_still_adds_up(mock_db):
@@ -127,3 +130,45 @@ async def test_rep_reconcile_without_day_coverage_still_adds_up(mock_db):
     assert r["uncovered_calls"] == 0 and r["extra_dials"] == 100 - 120 - 14
     assert r["line"] == ("Reps 100 calls = agency 120 + not counted 14 (Lizzie 9, no call centre linked; Old 4, "
                          "no call centre linked; Beaulea 1, paused) − 34 logged calls no rep is credited with.")
+
+
+# ── B3: one connect rate ─────────────────────────────────────────────────────
+
+async def test_agency_call_totals_survive_the_result_cut(mock_db):
+    """The agency result for 20 clients was over the 8k budget and the cut took `totals`: the answer made up a
+    connect rate of 30.5% where the tool said 29.4%."""
+    import json
+    from ai.tools.result_shaping import serialize_with_truncation
+    y = constants.agency_yesterday()
+    await mock_db["client_groups"].insert_many([
+        {"user_id": U, "id": f"c{i:02d}", "name": f"A rather long client name number {i:02d} (Lymphatic Package)",
+         "client_status": "Active", "call_log_provider": "hotprospector", "hp_daily_calls_rule": "duration>=30s",
+         "hp_daily_calls": [{"date": (y - timedelta(days=n)).isoformat(), "calls": 30 + i, "answered": 9,
+                             "inbound": 2, "outbound": 28 + i, "transfers": 30 + i, "talk_time": 41.25}
+                            for n in range(7)]}
+        for i in range(25)])
+    out = await hp_tools.get_call_center_stats(mock_db, U, "last_7d")
+    text = serialize_with_truncation(out)
+    cut = json.loads(text)
+    assert cut.get("_truncated")                                  # the case the answer hit
+    calls = sum(7 * (30 + i) for i in range(25))
+    rate = round(25 * 7 * 9 / calls * 100, 1)
+    totals_at = cut["preview"].index('"totals"')
+    assert f'"connect_rate": {rate}' in cut["preview"][totals_at:] and f'"total_calls": {calls}' in cut["preview"]
+    assert totals_at < cut["preview"].index('"call_center"')      # ahead of the per-client rows
+    assert out["totals"]["connect_rate_rule"].startswith("answered calls (at least 30s) / calls")
+
+
+def test_connect_rate_metric_is_answered_over_calls():
+    """hp_connect_rate (custom metrics, reports, alerts) was leads called / leads, a reach rate under the connect
+    rate's name; every tool's connect rate is answered (30s or more) / calls."""
+    from services.metric_orchestrator import METRIC_REGISTRY
+    assert METRIC_REGISTRY["hp_connect_rate"]["components"] == ("hp_answered_calls", "hp_total_calls")
+
+
+def test_connect_rate_alert_value_is_answered_over_calls():
+    from services import alert_service
+    import inspect
+    src = inspect.getsource(alert_service)
+    i = src.index('metric == "hp_connect_rate"')
+    assert 'cc["answered_calls"] / cc["total_calls"]' in src[i:i + 400]

@@ -253,7 +253,8 @@ async def rep_reconcile(db, user_id, start: date | None, end: date | None, rep_c
     line += "."
     return {"rep_calls": rep_calls, "agency_calls": agency, "not_counted_calls": other,
             "gap": rep_calls - agency - other, "uncovered_calls": uncovered, "days_without_member_data": missing,
-            "extra_dials": extra, "line": line, "note": REP_RECONCILE_NOTE, "not_counted": left_out}
+            "extra_dials": extra, "line": line, "note": REP_RECONCILE_NOTE, "not_counted": left_out,
+            "agency_connect_rate": totals.get("connect_rate")}
 
 
 async def _member_rows(db, user_id, start: date | None, end: date | None, mongo_client,
@@ -361,6 +362,11 @@ async def get_rep_stats(db, user_id, preset="last_7d", start_date=None, end_date
                                                sum(r.get("hangups") or 0 for r in rows), covered)
         # The ready line the server puts in the answer word for word (grounding.ensure_counted_line, QA5 B2).
         out["counted_line"] = out["reconcile"]["line"]
+        # The agency's connect rate is the call log's, as every call tool gives it (QA5 B3: 30.5% against 29.4%);
+        # answer_rate above is Hot Prospector's own Members count and is not a connect rate.
+        from ai.tools.hp_tools import CONNECT_RATE_RULE
+        out["totals"]["connect_rate"] = out["reconcile"]["agency_connect_rate"]
+        out["totals"]["connect_rate_rule"] = CONNECT_RATE_RULE
     if not live:
         out["note"] = "Hot Prospector could not be reached, so yesterday and today are missing from these figures."
     return out

@@ -238,7 +238,7 @@ def test_catalog_every_metric_with_a_daily_source_has_over_true_and_reach_has_ov
     for key in DAILY_SOURCES:
         assert cat[key]["over"] is True, key
     # unique / distinct counts cannot be summed per day
-    for key in ("reach", "meta_reach", "frequency", "hp_leads_with_calls", "hp_connect_rate"):
+    for key in ("reach", "meta_reach", "frequency", "hp_leads_with_calls"):
         assert cat[key]["over"] is False and cat[key]["additive"] is False, key
     assert "hp_leads_with_calls" not in DAILY_SOURCES
     # general GHL metrics that are not windowed, and lifetime HP leads (no created date)
@@ -256,9 +256,9 @@ def test_catalog_ratios_have_over_only_when_both_components_do():
         assert cat[key]["over"] is expected, key
         assert cat[key]["additive"] is False, key
     for key in ("ctr", "cpc", "cpm", "cpl", "cost_per_result", "cost_per_lead", "ghl_conversion",
-                "conversion_rate", "engagement_rate", "hp_answer_rate"):
+                "conversion_rate", "engagement_rate", "hp_answer_rate", "hp_connect_rate"):
         assert cat[key]["over"] is True, key
-    for key in ("frequency", "hp_connect_rate"):  # reach / hp_leads / hp_leads_with_calls lack daily sums
+    for key in ("frequency",):  # reach lacks daily sums
         assert cat[key]["over"] is False, key
 
 

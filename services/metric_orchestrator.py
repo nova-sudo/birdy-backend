@@ -160,7 +160,8 @@ METRIC_REGISTRY: dict[str, dict] = {
     "hp_leads_with_calls": {"source": "hp_call", "path": "leads_with_calls", "aggregation": "sum", "format": "integer"},
     "hp_answered_calls":   {"source": "hp_call", "path": "answered_calls",   "aggregation": "sum", "format": "integer"},
     "hp_talk_time":        {"source": "hp_call", "path": "total_talk_min",   "aggregation": "sum", "format": "decimal"},
-    "hp_connect_rate":     {"aggregation": "recompute", "components": ("hp_leads_with_calls", "hp_leads"),       "scale": 100, "format": "percentage"},
+    # One connect rate everywhere (QA5 B3): answered calls (30s or more) / calls, as every call tool gives it.
+    "hp_connect_rate":     {"aggregation": "recompute", "components": ("hp_answered_calls", "hp_total_calls"),   "scale": 100, "format": "percentage"},
     "hp_answer_rate":      {"aggregation": "recompute", "components": ("hp_answered_calls", "hp_total_calls"),   "scale": 100, "format": "percentage"},
 
     # ── Hybrid/derived (Client Groups dashboard) ──

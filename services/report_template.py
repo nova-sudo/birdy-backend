@@ -118,7 +118,7 @@ CATALOG: dict[str, dict] = {
     "hp_transfers":    {"label": "Transfers", "source": "hp_call", "lower_is_better": False},
     "hp_talk_time":    {"label": "Talk time (min)", "source": "hp_call", "lower_is_better": False},
     "hp_answer_rate":  {"label": "Answer rate", "source": "hp_call", "lower_is_better": False},
-    "hp_connect_rate": {"label": "Lead connect rate", "source": "hp_call", "lower_is_better": False},
+    "hp_connect_rate": {"label": "Connect rate", "source": "hp_call", "lower_is_better": False},
     "cost_per_win":    {"label": "Cost per deal won", "source": "combined", "lower_is_better": True, "per_unit": True,
                         "format": "currency", "target": ("cpa", "ratio"), "formula": ("meta_spend", "ghl_won_opps"),
                         "sources": ("meta", "ghl_opp")},

@@ -301,7 +301,20 @@ async def get_call_center_stats(db, user_id, preset="last_7d", group_ids=None, s
     if w.get("since"):
         from ai.tools.window_check import window_text
         out["window_text"] = window_text(w["since"], w["until"])   # with the partial-day note for today (D5)
-    return out
+    if isinstance(out.get("totals"), dict) and "connect_rate" in out["totals"]:
+        out["totals"]["connect_rate_rule"] = CONNECT_RATE_RULE
+    return _totals_first(out)
+
+
+CONNECT_RATE_RULE = f"answered calls (at least {ANSWERED_MIN_SECONDS}s) / calls, over the same clients and days"
+_FIRST = ("counted_line", "window_text", "totals", "window", "preset", "partial_day", "clients_with_call_centre",
+          "clients_with_calls", "clients_no_call_centre", "not_counted", "compared_clients")
+
+
+def _totals_first(out: dict) -> dict:
+    """The totals and ready lines ahead of the per-client rows (QA5 B3: the agency result was 9.3k characters, cut
+    at 8k, and the cut took `totals` with it, so the answer gave a connect rate of 30.5% where totals said 29.4%)."""
+    return {**{k: out[k] for k in _FIRST if k in out}, **{k: v for k, v in out.items() if k not in _FIRST}}
 
 
 async def _call_center_stats(db, user_id, preset="last_7d", group_ids=None, start_date=None, end_date=None):
