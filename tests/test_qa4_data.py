@@ -47,8 +47,8 @@ def test_client_groups_meta_names_the_clients_the_call_totals_leave_out():
               {"id": "b", "name": "Beaulea", "client_status": "Inactive", "hp_daily_calls": [{"date": s, "calls": 1}]},
               {"id": "old", "name": "Old", "call_log_provider": "none", "hp_daily_calls": [{"date": "2020-01-01", "calls": 4}]}]
     assert _not_counted_meta(groups, "last_7d") == [
-        {"client": "Lizzie Jayne's", "client_group_id": "lj", "calls": 9, "reason": "no call centre linked"},
-        {"client": "Beaulea", "client_group_id": "b", "calls": 1, "reason": "paused"}]
+        {"name": "Lizzie Jayne's", "client": "Lizzie Jayne's", "client_group_id": "lj", "calls": 9, "reason": "no call centre linked"},
+        {"name": "Beaulea", "client": "Beaulea", "client_group_id": "b", "calls": 1, "reason": "paused"}]
 
 
 # ── D1: month to date ────────────────────────────────────────────────────────

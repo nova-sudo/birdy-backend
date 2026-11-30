@@ -254,8 +254,8 @@ async def test_call_totals_count_active_clients_with_a_call_centre_and_list_the_
     assert out["totals"]["total_calls"] == 100
     assert out["totals"]["clients_counted"] == 2 and out["totals"]["clients_with_calls"] == 1
     assert out["not_counted"] == [
-        {"client": "lizzie", "client_group_id": "lizzie", "calls": 9, "reason": "no call centre linked"},
-        {"client": "paused", "client_group_id": "paused", "calls": 1, "reason": "paused"}]
+        {"name": "lizzie", "client": "lizzie", "client_group_id": "lizzie", "calls": 9, "reason": "no call centre linked"},
+        {"name": "paused", "client": "paused", "client_group_id": "paused", "calls": 1, "reason": "paused"}]
     assert out["client_counts"] == {"clients": 4, "active": 3, "active_with_call_centre": 2,
                                     "active_no_call_centre": 1, "paused": 1}
 

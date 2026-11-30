@@ -193,6 +193,17 @@ async def get_client_groups_daily(current_user: str = Depends(get_current_user))
 # GET /api/client-groups
 # ---------------------------------------------------------------------------
 
+def _call_centre_meta(groups: list, preset) -> dict:
+    """clients_with_call_centre, clients_with_calls, clients_no_call_centre and not_counted for the preset's
+    window, from hp_tools.call_centre_counts: the function get_call_center_stats returns them from (QA5 B1)."""
+    from ai.tools.hp_tools import call_centre_counts, call_window
+    try:
+        return call_centre_counts(groups, *call_window(preset))
+    except Exception:
+        logger.warning("call-centre counts failed", exc_info=True)
+        return {"not_counted": []}
+
+
 def _not_counted_meta(groups: list, preset) -> list:
     """hp_tools.not_counted for the preset's window, from the docs this request read."""
     from ai.tools.hp_tools import not_counted_rows
@@ -403,6 +414,7 @@ async def get_client_groups(
                         "total_meta_ad_accounts": 0,
                         "total_hotprospector_enabled": 0,
                         **_account_days(),
+                        "clients_with_call_centre": 0, "clients_with_calls": 0, "clients_no_call_centre": 0,
                         "not_counted": [],
                     },
                     "message": "No client groups found",
@@ -638,8 +650,9 @@ async def get_client_groups(
                     "client_counts": _client_counts(client_groups),
                     # The backend's day, so the frontend's preset windows match the tools' (QA4 F1).
                     **_account_days(),
-                    # Clients the agency call totals leave out, with their calls and why (QA4 F2/F3).
-                    "not_counted": _not_counted_meta(client_groups, resolved_preset),
+                    # The call-centre client counts and the clients the agency call totals leave out, with
+                    # their calls and why, from the function get_call_center_stats uses (QA4 F2/F3, QA5 B1).
+                    **_call_centre_meta(client_groups, resolved_preset),
                 },
                 "message": f"Successfully fetched {len(result)} client groups from cache",
             }
