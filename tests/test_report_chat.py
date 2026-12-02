@@ -210,7 +210,7 @@ async def test_the_preview_endpoint_takes_the_owner_and_fills_sales_metrics_and_
     assert res.status_code == 200
     out = res.json()
     assert out["sample"] is False
-    assert out["blocks"][0]["text"]["text"] == "Booked 4 · closed 1 · speed 2.0 min · 66.7%"
+    assert out["blocks"][0]["text"]["text"] == "Booked 4 · closed 1 · speed 2m · 66.7%"
     chart = out["blocks"][1]["chart"]
     assert chart["series"][0]["data"] == [{"label": "Aura", "value": 3.0}, {"label": "Bloom", "value": 1.0}]
     # compare: nothing was sent before, so the card says when the earlier figures appear

@@ -117,7 +117,7 @@ async def test_placeholders_count_with_the_owners_definitions(mock_db):
     fields = [f["text"] for f in blocks[0]["fields"]]
     # booked: the tag (any case) on both clients; closed: Aura's contact added yesterday in the stage;
     # speed: the median of 2, 10 and 1 minutes to the first call = 2 min; Aura within 5 min: 1 of its 2 new leads
-    assert fields == ["*Booked*\n4", "*Closed*\n1", "*Speed to lead*\n2.0 min", "*Within target*\n50.0%"]
+    assert fields == ["*Booked*\n4", "*Closed*\n1", "*Speed to lead*\n2m", "*Within target*\n50.0%"]
 
 
 async def test_a_table_by_client_and_its_total_row(mock_db):
@@ -125,10 +125,10 @@ async def test_a_table_by_client_and_its_total_row(mock_db):
     (blocks, _), _ = await rendered(mock_db, {"type": "data_table", "caption": "Sales team", "birdy_data": {
         "metrics": ["booked", "closed", "speed_to_lead"], "sort": "booked", "total_row": True}})
     rows = [[c["text"] for c in r] for r in blocks[0]["rows"]]
-    assert rows == [["Client", "Booked", "Closed", "Speed to lead (min)"],
-                    ["Aura", "3", "1", "6.0 min"],
-                    ["Bloom", "1", "0", "1.0 min"],      # a contact cached, none in the stage
-                    ["Total", "4", "1", "2.0 min"]]
+    assert rows == [["Client", "Booked", "Closed", "First call after"],
+                    ["Aura", "3", "1", "6m"],
+                    ["Bloom", "1", "0", "1m"],      # a contact cached, none in the stage
+                    ["Total", "4", "1", "2m"]]
 
 
 async def test_change_compares_with_the_day_before_as_every_metric_does(mock_db):

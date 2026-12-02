@@ -97,6 +97,9 @@ def default_template(frequency: str = "daily", time: str = "9:00 AM", day: str |
     return {
         "version": VERSION, "frequency": frequency, "time": time,
         "day": (day or "Monday") if frequency == "weekly" else None,
+        # Written to the report rules (services/slack_brief_messages.py): answer first, detail in the thread.
+        # The blocks below are what a preview falls back to and what tells the engine which figures to load.
+        "preset": "media_brief",
         "blocks": [
             {"type": "header", "text": {"type": "plain_text", "text": "Birdy brief · {{period}}"}},
             {"type": "section", "fields": [
@@ -118,6 +121,7 @@ def normalize(brief: dict | None) -> dict | None:
         return None
     if brief.get("version") == VERSION:
         out = {k: brief.get(k) for k in ("version", "frequency", "time", "day", "blocks")}
+        out.update({k: brief[k] for k in ("preset", "thread") if brief.get(k)})
         if brief.get("updated_at"):
             out["updated_at"] = brief["updated_at"]
         out["blocks"] = brief.get("blocks") or []
@@ -793,6 +797,19 @@ def _metrics_hint(metrics) -> str:
             f"in birdy_data \"metrics\"; by='day' charts take only {', '.join(DAILY_METRICS)}.")
 
 
+def _validate_thread(thread, clients, allowed_tokens, metrics) -> list:
+    """The thread replies' blocks, checked like the post's own. Charts and full tables belong here."""
+    if isinstance(thread, str):
+        try:
+            thread = json.loads(thread)
+        except ValueError:
+            raise TemplateError(["thread must be a JSON array of Block Kit blocks"])
+    if not isinstance(thread, list):
+        raise TemplateError(["thread must be a list of Block Kit blocks"])
+    clean = validate({"frequency": "daily", "time": "9:00 AM", "blocks": thread}, clients, allowed_tokens, metrics)
+    return clean["blocks"]
+
+
 def validate(raw: dict, clients: dict[str, str] | None = None, allowed_tokens: frozenset | set = frozenset(),
              metrics: list[str] | None = None) -> dict:
     """
@@ -861,8 +878,17 @@ def validate(raw: dict, clients: dict[str, str] | None = None, allowed_tokens: f
         if any(w in e for e in errors for w in ("metric", "placeholder")):
             errors.append(_metrics_hint(metrics))
         raise TemplateError(errors)
-    return {"version": VERSION, "frequency": frequency, "time": core._clean_time(raw.get("time")),
-            "day": day, "blocks": blocks}
+    out = {"version": VERSION, "frequency": frequency, "time": core._clean_time(raw.get("time")),
+           "day": day, "blocks": blocks}
+    from services import slack_brief_messages as briefs
+    preset = raw.get("preset")
+    if preset:
+        if preset not in briefs.PRESETS:
+            raise TemplateError([f"preset must be one of {', '.join(briefs.PRESETS)}"])
+        out["preset"] = preset
+    if raw.get("thread"):
+        out["thread"] = _validate_thread(raw["thread"], clients, allowed_tokens, metrics)
+    return out
 
 
 async def metric_names(db, user_id: str, groups: list[dict] | None = None) -> list[str]:
@@ -916,7 +942,8 @@ def uses_alert_matches(template: dict) -> bool:
 
 async def build_context(db, user_id: str, template: dict, now_utc: datetime, previous: dict | None = None,
                         allow_sample: bool = False, preview: bool = False) -> core.Context:
-    blocks = template.get("blocks") or []
+    from services import slack_brief_messages as briefs
+    blocks = (template.get("blocks") or []) + (template.get("thread") or []) + briefs.loader_blocks(template.get("preset"))
     tokens = all_tokens(blocks)
     ctx = await core.load_context(
         db, user_id, template["frequency"], now_utc, tokens=tokens, extra_presets=_presets_of(blocks),
