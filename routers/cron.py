@@ -73,7 +73,29 @@ META_BUDGET_PER_JOB_SECONDS = 250
 # fall due once a night just after midnight in the account's timezone, so the
 # morning starts with yesterday complete (services/daily_refresh_slot.py).
 # Only the static Meta presets still run on a rolling cutoff.
-META_STATIC_CUTOFF_HOURS = 24 * 28  # ~monthly; static presets only change at period boundaries
+# Static presets (Last Month / Quarter / Year) change only when a month turns over, so a group is due once
+# its last static refresh predates the latest boundary. A rolling 28 days missed the turn: groups refreshed
+# on 21 Nov were 10 days old on 1 Dec and kept October as "Last Month" until 19 Dec.
+# The boundary is noon UTC on the 1st, when the new month has begun in every ad account's timezone (UTC-12
+# to UTC+14); a refresh before that would have Meta resolve last_month as the month before for accounts
+# behind UTC.
+STATIC_BOUNDARY_HOUR_UTC = 12
+
+
+def static_month_boundary(now: datetime | None = None) -> datetime:
+    """The latest 1st-of-month at STATIC_BOUNDARY_HOUR_UTC that is not after `now` (naive UTC)."""
+    now = now or datetime.utcnow()
+    b = now.replace(day=1, hour=STATIC_BOUNDARY_HOUR_UTC, minute=0, second=0, microsecond=0)
+    if b > now:
+        prev = b - timedelta(days=1)
+        b = prev.replace(day=1)
+    return b
+
+
+def static_cutoff_hours(now: datetime | None = None) -> float:
+    """schedule_stale_groups' cutoff for the static tier: due when last refreshed before the boundary."""
+    now = now or datetime.utcnow()
+    return (now - static_month_boundary(now)).total_seconds() / 3600
 # How often a group gets a FULL LOAD instead of the hourly incremental pass.
 # The incremental pass asks GHL only for contacts updated since the last run,
 # which catches new and edited contacts but not deleted ones — only a full
@@ -192,7 +214,7 @@ async def meta_tick(authorization: str | None = Header(default=None)):
             # limit keeps a tick from filling with static work.
             scheduled += await schedule_stale_groups(
                 mongo_client,
-                cutoff_hours=META_STATIC_CUTOFF_HOURS,
+                cutoff_hours=static_cutoff_hours(),
                 presets=META_STATIC_PRESETS,
                 limit=3,
                 stale_field="last_meta_static_refresh",
@@ -241,7 +263,7 @@ async def meta_tick(authorization: str | None = Header(default=None)):
 async def meta_static_tick(authorization: str | None = Header(default=None)):
     """
     Refreshes the static Meta presets (Last Month, Last Quarter, Last Year).
-    Fires once a month on the 1st at 01:00 UTC — those windows only change
+    Fires once a month on the 1st at 12:05 UTC (see static_month_boundary) — those windows only change
     at period boundaries, so a monthly sweep is sufficient.
 
     Uses the same state machine as meta-tick. Because this only fires once a
@@ -270,7 +292,7 @@ async def meta_static_tick(authorization: str | None = Header(default=None)):
         # Higher limit because this only runs once a month.
         scheduled = await schedule_stale_groups(
             mongo_client,
-            cutoff_hours=META_STATIC_CUTOFF_HOURS,
+            cutoff_hours=static_cutoff_hours(),
             presets=META_STATIC_PRESETS,
             limit=1000,
             stale_field="last_meta_static_refresh",

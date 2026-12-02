@@ -72,3 +72,28 @@ async def test_endpoint_serves_a_stale_client_empty(mock_mongo_client, mock_db, 
     stale = by_id["beaulea"]
     assert stale["campaigns"] == [] and stale["metrics"] == {}
     assert stale["stale"]["reason"] == "meta_token_expired"
+
+
+def test_a_failed_refresh_does_not_date_the_bucket():
+    """Beaulea Clinic: Meta access lost 7 Oct, every refresh failed after, yet last_meta_refresh read 21 Nov.
+    The unstamped bucket is dated from the last run that reached Meta (the daily-spend stamp), 30 Sep - 6 Oct."""
+    from core.constants import bucket_window
+    from routers.client_groups import _stale_meta_window
+    g = _group("beaulea", 0, token_error=True)
+    g["facebook_cache"]["presets"]["last_7d"].pop("window")
+    g.update(meta_refresh_status="error", meta_daily_spend_updated_at="2026-10-07T04:24:04.747316",
+             ad_account_timezone="Europe/London")
+    w = bucket_window(g, "last_7d")
+    assert (w["start"], w["end"]) == ("2026-09-30", "2026-10-06")
+    out = _stale_meta_window(g, "last_7d", constants.ghl_date_bounds("last_7d"))
+    assert out["covers"] == {"start": "2026-09-30", "end": "2026-10-06"}
+    assert str(out["last_synced"]).startswith("2026-10-07")
+
+
+def test_last_meta_success_wins_over_a_failed_refresh_stamp():
+    from core.constants import meta_written_at
+    g = {"last_meta_success": datetime(2026, 10, 7, 4), "last_meta_refresh": datetime(2026, 11, 21, 7),
+         "meta_refresh_status": "error"}
+    assert meta_written_at(g) == datetime(2026, 10, 7, 4)
+    assert meta_written_at({"last_meta_refresh": datetime(2026, 11, 21, 7), "meta_refresh_status": "complete"}) \
+        == datetime(2026, 11, 21, 7)

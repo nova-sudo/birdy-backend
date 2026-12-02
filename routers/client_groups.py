@@ -204,7 +204,7 @@ def _stale_meta_window(group: dict, preset_key: str, want: tuple) -> dict | None
 
     The dashboard served whatever the bucket last held under the window's heading: a client whose Meta
     connection expired on 21 Nov showed 14-20 Nov as "last 7 days" on 2 Dec. All-time windows are never stale."""
-    from core.constants import bucket_window
+    from core.constants import bucket_window, meta_written_at
     if not want or not want[0] or not want[1]:
         return None
     w = bucket_window(group, preset_key)
@@ -216,7 +216,7 @@ def _stale_meta_window(group: dict, preset_key: str, want: tuple) -> dict | None
         return None
     if lag <= STALE_META_GRACE_DAYS:
         return None
-    synced = group.get("last_meta_refresh")
+    synced = meta_written_at(group)
     return {
         "covers": {"start": w.get("start"), "end": w["end"]},
         "last_synced": synced.isoformat() if isinstance(synced, datetime) else synced,
@@ -439,6 +439,8 @@ async def get_client_groups(
                     # served only when the caller asked for the daily series.
                     "hp_daily_calls": 1,
                     "last_ghl_refresh": 1, "last_meta_refresh": 1, "last_hp_refresh": 1,
+                    # With meta_daily_spend_updated_at, when the Meta buckets were really written (meta_written_at).
+                    "last_meta_success": 1, "meta_refresh_status": 1,
                     "status": 1,
                     "meta_token_error": 1,
                     "client_status": 1,
@@ -674,7 +676,8 @@ async def get_client_groups(
 
                 group_data.pop("meta_daily_spend", None)
                 # Read for the agency totals only (QA5 B5); the response stays as it was.
-                for k in ("meta_daily_spend_updated_at", "ad_account_timezone", "last_meta_static_refresh"):
+                for k in ("meta_daily_spend_updated_at", "ad_account_timezone", "last_meta_static_refresh",
+                          "last_meta_success", "meta_refresh_status"):
                     group_data.pop(k, None)
                 group_data.pop("ghl_daily_leads", None)
                 group_data.pop("hp_daily_calls", None)

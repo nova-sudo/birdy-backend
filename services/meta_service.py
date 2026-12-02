@@ -1671,6 +1671,10 @@ async def fetch_meta_all_presets_for_group(
         "facebook_cache.total_leads": total_leads_count,
         "facebook_cache.lead_source": lead_source,
         "last_meta_refresh": datetime.utcnow(),
+        # When Meta's figures last actually landed. _finalize_job rewrites last_meta_refresh on failed jobs too
+        # (it paces the scheduler), so it can't date the cached buckets: Beaulea Clinic lost Meta access on
+        # 7 Oct, failed daily, and its 30 Sep - 6 Oct bucket was served as "last 7 days" into December.
+        "last_meta_success": datetime.utcnow(),
         "last_meta_refresh_mode": "full_presets" if len(preset_data) >= 10 else "frequent_only",
     }
 
