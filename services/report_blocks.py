@@ -48,6 +48,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from services import alert_matches
+from services.slack_report_format import REPORT_RULES
 from services import report_entities as ents
 from services import report_template as core
 from services.report_template import (  # re-exported: the report's public API lives here
@@ -1398,7 +1399,7 @@ BLOCKS_GUIDE = """The report is a Slack Block Kit message: a JSON array of block
 header {text plain ≤150} · section {text mrkdwn ≤3000 | fields: 1-10 mrkdwn ≤2000 (two-column grid), accessory: image or link button}
 divider · image {image_url https, alt_text, title?} · context {elements: 1-10 mrkdwn text or images — small grey print}
 actions {elements: link buttons {type:"button", text, url, style?: primary|danger}} · rich_text (Slack's rich text elements)
-markdown {text: standard Markdown incl. tables, ≤12,000 chars total} · card {title, subtitle, body ≤200, hero_image, icon, actions ≤3 link buttons}
+markdown {text: standard Markdown, ≤12,000 chars total; never a pipe table} · card {title, subtitle, body ≤200, hero_image, icon, actions ≤3 link buttons}
 carousel {elements: 1-10 cards} · table {rows} · data_table {caption, rows, page_size — sortable, paginated}
 data_visualization {title ≤50, chart} — native Slack charts: line, bar, area, pie. At most 2 per message.
 NOT allowed: alert and input (modals only). Buttons must be links (url); Birdy doesn't handle button clicks.
@@ -1442,4 +1443,13 @@ A report for an alert checked per campaign (trigger alert_fired):
   {"type": "data_table", "caption": "What tripped", "birdy_data": {"source": "alert_matches"}}
 Never put metrics inside "chart" — live charts take birdy_data and no "chart" key.
 Never write a Markdown pipe table (| a | b |): Slack shows the pipes. One with typed figures is refused; use data_table.
-"""
+
+
+Report rules (follow them in every report you write):
+{rules}
+
+Two things make the rules easy. "preset": "media_brief" or "sales_brief" on the template (next to blocks) posts a ready-made brief that
+already follows them: a bold answer line, "Label: value" lines, a top-5 table of what needs action and a To do list, with the full
+client table and a trend chart in the thread. "thread": [blocks] on any template posts those blocks as replies under the main post:
+put the full table (data_table or table with birdy_data) and charts there, and keep the post itself short."""
+BLOCKS_GUIDE = BLOCKS_GUIDE.replace("{rules}", REPORT_RULES)

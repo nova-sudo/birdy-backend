@@ -48,6 +48,10 @@ _TEMPLATE_HELP = (
     "Numbers come ONLY from {{placeholders}} and birdy_data, filled with live figures at every send: never type a figure "
     "into the template, not even one you just read with a tool (it would be posted unchanged every day). Tables are a "
     "data_table block with birdy_data, never a Markdown pipe table; charts are a data_visualization block with birdy_data. "
+    "Follow the Slack report rules: one short post whose first line is the bold answer, plain 'Label: value' lines, a table only for 3+ "
+    "rows (max 5, worst first), full tables and charts in the thread, human units (42h 26m, £4.07, 4.4%), a short To do list. "
+    "Add \"preset\": \"media_brief\" or \"sales_brief\" for a ready-made brief that follows them, and \"thread\": [blocks] to post the "
+    "full table or a chart as replies under the post. "
     "Call list_report_metrics for this account's metric names and the block shapes. Examples: "
     '{"type": "section", "fields": [{"type": "mrkdwn", "text": "*Leads*\\n{{leads}} {{leads show=change}}"}]}; '
     '{"type": "data_table", "caption": "Clients", "birdy_data": {"metrics": ["spend", "leads", "cpl"], "sort": "spend", "total_row": true}}; '

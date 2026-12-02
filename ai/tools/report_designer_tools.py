@@ -14,6 +14,7 @@ from ai.tools.registry import registry
 from services import report_blocks as rt
 from services import report_entities as ents
 from services import report_sales
+from services.slack_report_format import REPORT_RULES
 from services.report_drafts import load_draft, save_draft, saved_brief
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,7 @@ async def list_report_metrics(db, user_id, **_):
         "alert_matches": ("Reports sent when an alert fires: {{alert_matches}} lists what tripped it (campaign, client, "
                           "figure vs threshold); a table or data_table with \"birdy_data\": {\"source\": "
                           "\"alert_matches\"} shows it as a table."),
+        "rules": REPORT_RULES,
         "note": ("Use a metric's id as its placeholder name, e.g. {{cpl}}. Metrics with available=false "
                  "have no connected data source yet; avoid them unless the user asks. "
                  "show=target / show=vs_target only work where has_target=true. "
@@ -121,7 +123,10 @@ def register_report_designer_tools():
             "buttons, rich_text, markdown, card, carousel, table, data_table and native charts "
             "(data_visualization: line/bar/area/pie). Live numbers go in {{placeholders}} or a birdy_data "
             "binding on charts/tables/carousels. The UI shows it at once as a live preview with real numbers. "
-            "Always send the complete blocks array. Returns errors to fix if Slack's rules are broken."
+            "Always send the complete blocks array. Follow the Slack report rules (list_report_metrics → blocks): one short post "
+            "led by a bold answer line, plain 'Label: value' lines, a table only for 3+ rows (max 5, worst first), full tables "
+            "and charts in 'thread', human units. Use preset 'media_brief' or 'sales_brief' for a ready-made brief that follows "
+            "them. Returns errors to fix if Slack's rules are broken."
         ),
         parameters={
             "type": "object",
@@ -134,6 +139,10 @@ def register_report_designer_tools():
                         "time": {"type": "string", "description": "a whole hour like '9:00 AM'"},
                         "blocks": {"type": "array", "items": {"type": "object"},
                                    "description": "Slack Block Kit blocks (see list_report_metrics → blocks)."},
+                        "preset": {"type": "string", "enum": ["media_brief", "sales_brief"],
+                                   "description": "Optional ready-made brief that follows the report rules."},
+                        "thread": {"type": "array", "items": {"type": "object"},
+                                   "description": "Optional blocks posted as thread replies: the full table, charts."},
                     },
                     "required": ["frequency", "time", "blocks"],
                 },
