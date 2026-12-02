@@ -200,8 +200,8 @@ async def _post_action_error(db, birdy_user_id: str, payload: dict, res: dict) -
     """Reply in-thread when a Slack-triggered action couldn't be completed."""
     bot_token = await get_decrypted_bot_token_for_user(db, birdy_user_id)
     channel = (payload.get("channel") or {}).get("id")
-    ts = (payload.get("message") or {}).get("ts")
-    if not bot_token or not channel:
+    slack_user = (payload.get("user") or {}).get("id")
+    if not bot_token or not channel or not slack_user:
         return
     msg = {
         "not_found": "That suggestion is no longer available.",
@@ -215,8 +215,9 @@ async def _post_action_error(db, birdy_user_id: str, payload: dict, res: dict) -
     }.get(res.get("outcome"), "Couldn't complete that action.")
     from slack_sdk.web.async_client import AsyncWebClient
     try:
-        await AsyncWebClient(token=bot_token).chat_postMessage(
-            channel=channel, thread_ts=ts, text=f":warning: {msg}"
+        # Only the person who clicked sees it: a click never adds a message to the thread.
+        await AsyncWebClient(token=bot_token).chat_postEphemeral(
+            channel=channel, user=slack_user, text=f":warning: {msg}"
         )
     except Exception as e:
         logger.warning(f"suggestion action: error notice failed: {e}")
@@ -228,6 +229,28 @@ async def _is_scale(db, user_id: str, suggestion_id: str) -> bool:
 
     doc = await sug_store.get_suggestion(db, user_id, suggestion_id)
     return ((doc or {}).get("action") or {}).get("type") == ACTION_SCALE_CREATIVE
+
+
+async def _handle_batch_apply(payload: dict, action: dict, db, mongo_client) -> dict:
+    """"Pause all" / "Pause the other N" on a parent post: apply each still-open pausable suggestion.
+    Each apply re-renders its own reply and the parent line, so nothing new is posted."""
+    from ai.suggestions import store as sug_store
+    from services.slack_suggestion_notifier import is_pausable
+
+    team_id = (payload.get("team") or {}).get("id")
+    birdy_user_id = await get_user_id_by_team_id(db, team_id) if team_id else None
+    if not birdy_user_id:
+        return {}
+    slack_user = (payload.get("user") or {}).get("id")
+    docs = await sug_store.batch_suggestions(db, birdy_user_id, action.get("value"))
+    for doc in docs:
+        if not is_pausable(doc):
+            continue
+        res = await actions.apply_suggestion(
+            db, mongo_client, birdy_user_id, doc["id"], source="slack", by=slack_user)
+        if not res.get("ok") and res.get("outcome") not in ("already", "closed"):
+            await _post_action_error(db, birdy_user_id, payload, res)
+    return {}
 
 
 async def _handle_suggestion_action(payload: dict, action: dict, db, mongo_client) -> dict:
@@ -288,6 +311,10 @@ async def slack_interactions(request: Request, background_tasks: BackgroundTasks
 
         if ptype == "block_actions":
             action0 = (payload.get("actions") or [{}])[0]
+            if action0.get("action_id") == "suggestion_batch_apply":
+                return await _handle_batch_apply(payload, action0, db, mongo_client)
+            if action0.get("action_id") == "suggestion_open_birdy":
+                return {}  # a link button: Slack still sends the click
             if action0.get("action_id") in ("suggestion_apply", "suggestion_ignore", "suggestion_undo"):
                 return await _handle_suggestion_action(payload, action0, db, mongo_client)
             if stock_slack.is_agent_action(action0.get("action_id")):

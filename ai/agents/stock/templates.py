@@ -81,9 +81,9 @@ DEFAULT_TEMPLATES: dict[str, dict] = {
     ]},
     "summary": {"blocks": [
         {"type": "header", "text": {"type": "plain_text", "text": "Birdy Media Buying · {{date}}", "emoji": True}},
-        {"type": "context", "elements": [{"type": "mrkdwn", "text": "{{batch}} · {{zone_counts}}"}]},
-        _section("*Waiting for you:* {{cards_waiting}} {{tag}}"),
-        _section("*Alerts*\n{{alerts}}"),
+        _section("*Waiting for you: {{cards_waiting}}.* {{tag}}"),
+        _section("*Zones:* {{zone_counts}}\n*Alerts:* {{alerts}}"),
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": "{{batch}}"}]},
         {"type": "table", "birdy_data": dict(BINDING)},
     ]},
     "weekly": {"blocks": [

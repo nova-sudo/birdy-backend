@@ -370,12 +370,32 @@ async def mark_dismissed(db, user_id: str, suggestion_id: str) -> bool:
     return res.modified_count > 0
 
 
-async def set_slack_message(db, user_id: str, suggestion_id: str, channel: str, ts: str) -> None:
-    """Remember where a suggestion was posted in Slack (for later cross-surface sync)."""
-    await db[SUGGESTIONS].update_one(
-        {"_id": suggestion_id, "user_id": user_id},
-        {"$set": {"slack_channel": channel, "slack_ts": ts, "updated_at": _now()}},
-    )
+SLACK_BATCHES = "slack_suggestion_batches"
+
+
+async def set_slack_message(db, user_id: str, suggestion_id: str, channel: str, ts: str,
+                            batch_id: str | None = None) -> None:
+    """Remember where a suggestion's Slack message is (its thread reply, when it
+    belongs to a batch) so later state changes edit it in place."""
+    fields = {"slack_channel": channel, "slack_ts": ts, "updated_at": _now()}
+    if batch_id:
+        fields["slack_batch_id"] = batch_id
+    await db[SUGGESTIONS].update_one({"_id": suggestion_id, "user_id": user_id}, {"$set": fields})
+
+
+async def create_slack_batch(db, user_id: str, *, batch_id: str, channel: str, ts: str, agent_key: str) -> None:
+    """The parent post of one agent's run: its ts is what every click edits."""
+    await db[SLACK_BATCHES].insert_one({"_id": batch_id, "user_id": user_id, "channel": channel, "ts": ts,
+                                        "agent_key": agent_key, "created_at": _now()})
+
+
+async def get_slack_batch(db, user_id: str, batch_id: str) -> dict | None:
+    return await db[SLACK_BATCHES].find_one({"_id": batch_id, "user_id": user_id})
+
+
+async def batch_suggestions(db, user_id: str, batch_id: str) -> list[dict]:
+    """Every suggestion posted under one parent, in posting order."""
+    return await db[SUGGESTIONS].find({"user_id": user_id, "slack_batch_id": batch_id}).sort("created_at", 1).to_list(length=None)
 
 
 async def close_stale_open(db, user_id: str, agent: str, origin_window: str,

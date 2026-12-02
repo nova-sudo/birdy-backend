@@ -48,6 +48,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from services import alert_matches
+from services.slack_report_format import REPORT_RULES
 from services import report_entities as ents
 from services import report_template as core
 from services.report_template import (  # re-exported: the report's public API lives here
@@ -97,6 +98,9 @@ def default_template(frequency: str = "daily", time: str = "9:00 AM", day: str |
     return {
         "version": VERSION, "frequency": frequency, "time": time,
         "day": (day or "Monday") if frequency == "weekly" else None,
+        # Written to the report rules (services/slack_brief_messages.py): answer first, detail in the thread.
+        # The blocks below are what a preview falls back to and what tells the engine which figures to load.
+        "preset": "media_brief",
         "blocks": [
             {"type": "header", "text": {"type": "plain_text", "text": "Birdy brief · {{period}}"}},
             {"type": "section", "fields": [
@@ -118,6 +122,7 @@ def normalize(brief: dict | None) -> dict | None:
         return None
     if brief.get("version") == VERSION:
         out = {k: brief.get(k) for k in ("version", "frequency", "time", "day", "blocks")}
+        out.update({k: brief[k] for k in ("preset", "thread") if brief.get(k)})
         if brief.get("updated_at"):
             out["updated_at"] = brief["updated_at"]
         out["blocks"] = brief.get("blocks") or []
@@ -793,6 +798,19 @@ def _metrics_hint(metrics) -> str:
             f"in birdy_data \"metrics\"; by='day' charts take only {', '.join(DAILY_METRICS)}.")
 
 
+def _validate_thread(thread, clients, allowed_tokens, metrics) -> list:
+    """The thread replies' blocks, checked like the post's own. Charts and full tables belong here."""
+    if isinstance(thread, str):
+        try:
+            thread = json.loads(thread)
+        except ValueError:
+            raise TemplateError(["thread must be a JSON array of Block Kit blocks"])
+    if not isinstance(thread, list):
+        raise TemplateError(["thread must be a list of Block Kit blocks"])
+    clean = validate({"frequency": "daily", "time": "9:00 AM", "blocks": thread}, clients, allowed_tokens, metrics)
+    return clean["blocks"]
+
+
 def validate(raw: dict, clients: dict[str, str] | None = None, allowed_tokens: frozenset | set = frozenset(),
              metrics: list[str] | None = None) -> dict:
     """
@@ -861,8 +879,17 @@ def validate(raw: dict, clients: dict[str, str] | None = None, allowed_tokens: f
         if any(w in e for e in errors for w in ("metric", "placeholder")):
             errors.append(_metrics_hint(metrics))
         raise TemplateError(errors)
-    return {"version": VERSION, "frequency": frequency, "time": core._clean_time(raw.get("time")),
-            "day": day, "blocks": blocks}
+    out = {"version": VERSION, "frequency": frequency, "time": core._clean_time(raw.get("time")),
+           "day": day, "blocks": blocks}
+    from services import slack_brief_messages as briefs
+    preset = raw.get("preset")
+    if preset:
+        if preset not in briefs.PRESETS:
+            raise TemplateError([f"preset must be one of {', '.join(briefs.PRESETS)}"])
+        out["preset"] = preset
+    if raw.get("thread"):
+        out["thread"] = _validate_thread(raw["thread"], clients, allowed_tokens, metrics)
+    return out
 
 
 async def metric_names(db, user_id: str, groups: list[dict] | None = None) -> list[str]:
@@ -916,7 +943,8 @@ def uses_alert_matches(template: dict) -> bool:
 
 async def build_context(db, user_id: str, template: dict, now_utc: datetime, previous: dict | None = None,
                         allow_sample: bool = False, preview: bool = False) -> core.Context:
-    blocks = template.get("blocks") or []
+    from services import slack_brief_messages as briefs
+    blocks = (template.get("blocks") or []) + (template.get("thread") or []) + briefs.loader_blocks(template.get("preset"))
     tokens = all_tokens(blocks)
     ctx = await core.load_context(
         db, user_id, template["frequency"], now_utc, tokens=tokens, extra_presets=_presets_of(blocks),
@@ -1371,7 +1399,7 @@ BLOCKS_GUIDE = """The report is a Slack Block Kit message: a JSON array of block
 header {text plain ≤150} · section {text mrkdwn ≤3000 | fields: 1-10 mrkdwn ≤2000 (two-column grid), accessory: image or link button}
 divider · image {image_url https, alt_text, title?} · context {elements: 1-10 mrkdwn text or images — small grey print}
 actions {elements: link buttons {type:"button", text, url, style?: primary|danger}} · rich_text (Slack's rich text elements)
-markdown {text: standard Markdown incl. tables, ≤12,000 chars total} · card {title, subtitle, body ≤200, hero_image, icon, actions ≤3 link buttons}
+markdown {text: standard Markdown, ≤12,000 chars total; never a pipe table} · card {title, subtitle, body ≤200, hero_image, icon, actions ≤3 link buttons}
 carousel {elements: 1-10 cards} · table {rows} · data_table {caption, rows, page_size — sortable, paginated}
 data_visualization {title ≤50, chart} — native Slack charts: line, bar, area, pie. At most 2 per message.
 NOT allowed: alert and input (modals only). Buttons must be links (url); Birdy doesn't handle button clicks.
@@ -1415,4 +1443,13 @@ A report for an alert checked per campaign (trigger alert_fired):
   {"type": "data_table", "caption": "What tripped", "birdy_data": {"source": "alert_matches"}}
 Never put metrics inside "chart" — live charts take birdy_data and no "chart" key.
 Never write a Markdown pipe table (| a | b |): Slack shows the pipes. One with typed figures is refused; use data_table.
-"""
+
+
+Report rules (follow them in every report you write):
+{rules}
+
+Two things make the rules easy. "preset": "media_brief" or "sales_brief" on the template (next to blocks) posts a ready-made brief that
+already follows them: a bold answer line, "Label: value" lines, a top-5 table of what needs action and a To do list, with the full
+client table and a trend chart in the thread. "thread": [blocks] on any template posts those blocks as replies under the main post:
+put the full table (data_table or table with birdy_data) and charts there, and keep the post itself short."""
+BLOCKS_GUIDE = BLOCKS_GUIDE.replace("{rules}", REPORT_RULES)

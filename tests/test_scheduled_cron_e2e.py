@@ -89,7 +89,7 @@ async def test_weekly_posts_to_slack_once(env):
     assert res["users"] == 1 and res["analyzed"] == 1 and res["created"] >= 1, r
     sugs = await db["ai_suggestions"].find({"user_id": "agency@x.com"}).to_list(None)
     assert len(sugs) == res["created"]
-    assert len(posts) == res["created"]
+    assert len([p for p in posts if p.get('thread_ts')]) == res["created"] and len(posts) == res["created"] + 1
     assert all(p["channel"] == "C123" and p["token"] == "xoxb-test" and p["blocks"] for p in posts)
     assert all(s.get("slack_ts") and s.get("slack_channel") == "C123" for s in sugs), sugs
     kinds = {a["kind"] for a in await db["ai_activity"].find({}).to_list(None)}
@@ -98,7 +98,7 @@ async def test_weekly_posts_to_slack_once(env):
     # second run in the same week must not re-post
     r2 = tc.get("/api/cron/suggestions-weekly", headers=AUTH).json()["result"]
     assert r2["created"] == 0, r2
-    assert len(posts) == res["created"], "duplicate Slack post on re-run"
+    assert len([p for p in posts if p.get('thread_ts')]) == res["created"] and len(posts) == res["created"] + 1, "duplicate Slack post on re-run"
 
 
 async def test_monthly_uses_30d_window(env):
@@ -106,7 +106,7 @@ async def test_monthly_uses_30d_window(env):
     await _seed(db, last7=None, last30=BAD)
     res = tc.get("/api/cron/suggestions-monthly", headers=AUTH).json()["result"]
     assert res["analyzed"] == 1 and res["created"] >= 1, res
-    assert len(posts) == res["created"]
+    assert len([p for p in posts if p.get('thread_ts')]) == res["created"] and len(posts) == res["created"] + 1
     # weekly has no 7d data → nothing analyzed
     res_w = tc.get("/api/cron/suggestions-weekly", headers=AUTH).json()["result"]
     assert res_w["analyzed"] == 0, res_w
@@ -196,10 +196,10 @@ async def test_llm_composer_paths_in_scheduled_pass(env, monkeypatch, content, e
     await _seed(db)
     res = tc.get("/api/cron/suggestions-weekly", headers=AUTH).json()["result"]
     sugs = await db["ai_suggestions"].find({}).to_list(None)
-    assert res["created"] >= 1 and len(posts) == res["created"]
+    assert res["created"] >= 1 and len([p for p in posts if p.get('thread_ts')]) == res["created"] and len(posts) == res["created"] + 1
     assert {s.get("composer") for s in sugs} == {expect}, [s.get("composer") for s in sugs]
     if expect == "llm":
-        assert posts[0]["text"].startswith("Birdy suggestion: Pause Zero Lead Ad"), posts[0]["text"]
+        assert any(p["text"].startswith("Birdy suggestion: Pause Zero Lead Ad") for p in posts if p.get("thread_ts")), posts
     # billing: tokens billed whenever the model actually answered
     if exc is None:
         assert billed and billed[0]["source"] == "cron" and billed[0]["feature"] == "suggestions", billed

@@ -116,7 +116,7 @@ CATALOG: dict[str, dict] = {
     "hp_outbound":     {"label": "Outbound calls", "source": "hp_call", "lower_is_better": False},
     "hp_answered_calls": {"label": "Calls answered", "source": "hp_call", "lower_is_better": False},
     "hp_transfers":    {"label": "Transfers", "source": "hp_call", "lower_is_better": False},
-    "hp_talk_time":    {"label": "Talk time (min)", "source": "hp_call", "lower_is_better": False},
+    "hp_talk_time":    {"label": "Talk time", "source": "hp_call", "lower_is_better": False, "format": "minutes"},
     "hp_answer_rate":  {"label": "Answer rate", "source": "hp_call", "lower_is_better": False},
     "hp_connect_rate": {"label": "Connect rate", "source": "hp_call", "lower_is_better": False},
     "cost_per_win":    {"label": "Cost per deal won", "source": "combined", "lower_is_better": True, "per_unit": True,
@@ -130,7 +130,7 @@ CATALOG: dict[str, dict] = {
     # (services/report_sales.py). Listed only for an account that has what each needs.
     "booked":          {"label": "Booked", "source": "sales_coach", "lower_is_better": False, "sources": ("sales_booked",)},
     "closed":          {"label": "Closed", "source": "sales_coach", "lower_is_better": False, "sources": ("sales_closed",)},
-    "speed_to_lead":   {"label": "Speed to lead (min)", "source": "sales_coach", "lower_is_better": True,
+    "speed_to_lead":   {"label": "First call after", "source": "sales_coach", "lower_is_better": True,
                         "format": "minutes", "sources": ("sales_speed",)},
     "speed_within_target": {"label": "Called within target", "source": "sales_coach", "lower_is_better": False,
                             "format": "percentage", "sources": ("sales_speed_target",)},
@@ -616,7 +616,8 @@ def fmt(metric: str, value: float, currency: str) -> str:
     if kind == "decimal":
         return f"{value:,.2f}"
     if kind == "minutes":
-        return f"{value:,.1f} min"
+        from services.slack_report_format import duration
+        return duration(value)
     return f"{value:,.0f}"
 
 

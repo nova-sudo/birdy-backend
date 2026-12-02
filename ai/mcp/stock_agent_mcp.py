@@ -631,7 +631,7 @@ async def set_agent_slack_template(kind: str, template: dict, agent: str | None 
 
     Args:
         kind: Which message ("card", "summary" or "weekly").
-        template: The template as {"blocks": [...]} (Slack-style blocks with {placeholders}).
+        template: The template as {"blocks": [...]} (Slack-style blocks with {placeholders}). Follow the Slack report rules: the first line is the bold answer, numbers are plain "Label: value" lines, a table only for 3+ rows (max 5, worst first, a real table block never Markdown pipes), human units (42h 26m, £4.07, 4.4%), detail in the thread.
         agent: Optional agent id or name. Defaults to the owner's Birdy Media Buying Agent.
     """
     db, user_id, found = await _stock(agent)

@@ -98,7 +98,9 @@ def brief_time_label(t: dtime) -> str:
 
 def template_of(brief: dict) -> dict:
     """The content half of a v4 brief: the blocks and the data window."""
-    return {"version": rt.VERSION, "frequency": brief["frequency"], "blocks": brief.get("blocks") or []}
+    out = {"version": rt.VERSION, "frequency": brief["frequency"], "blocks": brief.get("blocks") or []}
+    out.update({k: brief[k] for k in ("preset", "thread") if brief.get(k)})
+    return out
 
 
 def trigger_of(brief: dict) -> dict:
@@ -303,18 +305,28 @@ async def render_report(db, report: dict, now_utc: datetime, key: str | None = N
     if not ctx.groups:
         return {"skipped": "no active clients"}
 
-    if include_take:
-        take = await rt.write_take(db, report["user_id"], template, rt.render(template, ctx)[1])
+    thread: list[dict] = []
+    if template.get("preset"):
+        from services import slack_brief_messages as briefs
+        msg = briefs.render_preset(template["preset"], ctx)
+        blocks, fallback, thread = msg["blocks"], msg["text"], msg["thread"]
     else:
-        take = TAKE_PREVIEW if rt.has_take(template) else None
-    blocks, fallback = rt.render(template, ctx, take=take)
+        if include_take:
+            take = await rt.write_take(db, report["user_id"], template, rt.render(template, ctx)[1])
+        else:
+            take = TAKE_PREVIEW if rt.has_take(template) else None
+        blocks, fallback = rt.render(template, ctx, take=take)
+        if template.get("thread"):
+            thread = [{"blocks": b, "text": fallback} for b in
+                      [rt.render({"blocks": template["thread"]}, ctx, take=take)[0]]]
     if event and event.get("sample"):
         from services.alert_matches import SAMPLE_NOTE
         blocks = [SAMPLE_NOTE, *blocks][:50]
     if event and event.get("alert_id") and len(blocks) < 50:
         from services.ask_claude import alert_ask_claude_block
         blocks = [*blocks, alert_ask_claude_block({"id": event["alert_id"], "name": event.get("alert_name", "")})]
-    return {"token": token, "channel": channel, "blocks": blocks, "fallback": fallback, "ctx": ctx, "key": key}
+    return {"token": token, "channel": channel, "blocks": blocks, "fallback": fallback, "thread": thread,
+            "ctx": ctx, "key": key}
 
 
 async def send_report(db, report: dict, now_utc: datetime, key: str | None = None,
@@ -331,8 +343,11 @@ async def send_report(db, report: dict, now_utc: datetime, key: str | None = Non
 
     from slack_sdk.web.async_client import AsyncWebClient
     try:
-        await AsyncWebClient(token=built["token"]).chat_postMessage(
-            channel=built["channel"], text=built["fallback"], blocks=built["blocks"])
+        client = AsyncWebClient(token=built["token"])
+        resp = await client.chat_postMessage(channel=built["channel"], text=built["fallback"], blocks=built["blocks"])
+        for reply in built.get("thread") or []:  # the detail: full table, chart
+            await client.chat_postMessage(channel=built["channel"], thread_ts=resp["ts"], text=reply["text"],
+                                          blocks=reply["blocks"])
     except Exception as e:
         logger.warning("slack report %s: post failed: %s", report["id"], e)
         return FAILED, _slack_error(e)

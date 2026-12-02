@@ -177,9 +177,9 @@ def test_slack_pause_cards_unchanged():
     blocks, fallback = build_state_blocks(_doc({"type": "pause_ads"}, status="applied",
                                                applied_action_type="pause_ads",
                                                applied_targets=[{"object_id": "a"}]))
-    assert ":white_check_mark: Paused 1 ad · Client 1" in blocks[0]["text"]["text"]
+    assert "✅ ~Client 1 · T~" in blocks[0]["text"]["text"] and "Paused" in blocks[0]["text"]["text"]
     assert blocks[1]["elements"][0]["action_id"] == "suggestion_undo"
-    assert fallback == "Paused 1 ad(s) — Client 1"
+    assert fallback == "Paused — Client 1"
     blocks, _ = build_suggestion_blocks(_doc({"type": "enable_ads", "targets": []}))
     assert _buttons(blocks)[0]["confirm"]["text"]["text"] == "Birdy will update the ad(s) for *Client 1*."
 
