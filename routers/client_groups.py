@@ -193,6 +193,37 @@ async def get_client_groups_daily(current_user: str = Depends(get_current_user))
 # GET /api/client-groups
 # ---------------------------------------------------------------------------
 
+# A bucket may trail the window by a day (an account in a timezone behind the agency's, between midnight and the next
+# refresh) without being blanked; further behind is a client whose Meta refresh stopped.
+STALE_META_GRACE_DAYS = 1
+
+
+def _stale_meta_window(group: dict, preset_key: str, want: tuple) -> dict | None:
+    """{covers: {start, end}, last_synced, reason} when the client's cached `preset_key` bucket covers dates
+    that end more than STALE_META_GRACE_DAYS before the window asked for, else None.
+
+    The dashboard served whatever the bucket last held under the window's heading: a client whose Meta
+    connection expired on 21 Nov showed 14-20 Nov as "last 7 days" on 2 Dec. All-time windows are never stale."""
+    from core.constants import bucket_window
+    if not want or not want[0] or not want[1]:
+        return None
+    w = bucket_window(group, preset_key)
+    if not w or not w.get("end"):
+        return None
+    try:
+        lag = (_date.fromisoformat(str(want[1])[:10]) - _date.fromisoformat(str(w["end"])[:10])).days
+    except ValueError:
+        return None
+    if lag <= STALE_META_GRACE_DAYS:
+        return None
+    synced = group.get("last_meta_refresh")
+    return {
+        "covers": {"start": w.get("start"), "end": w["end"]},
+        "last_synced": synced.isoformat() if isinstance(synced, datetime) else synced,
+        "reason": "meta_token_expired" if group.get("meta_token_error") else "not_refreshed",
+    }
+
+
 def _call_centre_meta(groups: list, preset) -> dict:
     """clients_with_call_centre, clients_with_calls, clients_no_call_centre and not_counted for the preset's
     window, from hp_tools.call_centre_counts: the function get_call_center_stats returns them from (QA5 B1)."""
@@ -454,6 +485,10 @@ async def get_client_groups(
             _default_check = _cpl.default_check(agency_default_cpl, [_cpl.band_for_group(g) for g in client_groups
                                                                      if g.get("client_status") != "Inactive"])
 
+            # The dates this window covers, as the agency totals read them, for the stale-bucket check.
+            from ai.tools.summary_tools import _window_for
+            want_window = _window_for(resolved_preset)
+
             result = []
             for group in client_groups:
                 group_data = mongo_to_dict(group)
@@ -580,6 +615,11 @@ async def get_client_groups(
                 # is identical either way — this is a storage change, and the
                 # response must not move.
                 preset_doc = read_preset(facebook_cache, resolved_preset)
+                # A bucket from before the client's Meta refresh stopped is not this window's data: serve
+                # the empty shape with what it does cover, never its rows under this heading.
+                meta_stale = _stale_meta_window(group, resolved_preset, want_window)
+                if meta_stale:
+                    preset_doc = None
 
                 # Measured per-day spend for the whole retained window. The
                 # caller slices it to the selected range — it is a few hundred
@@ -628,6 +668,8 @@ async def get_client_groups(
                         "metrics": {},
                         "date_preset": resolved_preset,
                         "daily_spend": daily_spend,
+                        # Set when the cached rows were dropped for covering older dates.
+                        "stale": meta_stale,
                     }
 
                 group_data.pop("meta_daily_spend", None)
