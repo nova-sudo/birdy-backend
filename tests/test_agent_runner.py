@@ -551,13 +551,13 @@ async def test_runner_falls_back_to_notify_target(mock_db, mock_mongo_client, me
     async def token(db, user_id):
         return "tok"
 
-    async def fake_post_one(db, user_id, doc, *, bot_token=None, channel_id=None):
+    async def fake_post_batch(db, user_id, docs, *, bot_token, channel_id):
         posted.append((bot_token, channel_id))
         return "ts"
 
     monkeypatch.setattr(n, "get_notify_target", target)
     monkeypatch.setattr(n, "get_decrypted_bot_token_for_user", token)
-    monkeypatch.setattr(n, "post_suggestion", fake_post_one)
+    monkeypatch.setattr(n, "post_batch", fake_post_batch)
     await _seed_client(mock_db, "cg1")
     agent = await _agent(mock_db, ["cg1"])
     await runner.run_agent(mock_db, mock_mongo_client, agent, as_of=AS_OF)
