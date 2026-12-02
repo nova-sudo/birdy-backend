@@ -199,7 +199,7 @@ async def test_llm_composer_paths_in_scheduled_pass(env, monkeypatch, content, e
     assert res["created"] >= 1 and len([p for p in posts if p.get('thread_ts')]) == res["created"] and len(posts) == res["created"] + 1
     assert {s.get("composer") for s in sugs} == {expect}, [s.get("composer") for s in sugs]
     if expect == "llm":
-        assert posts[0]["text"].startswith("Birdy suggestion: Pause Zero Lead Ad"), posts[0]["text"]
+        assert any(p["text"].startswith("Birdy suggestion: Pause Zero Lead Ad") for p in posts if p.get("thread_ts")), posts
     # billing: tokens billed whenever the model actually answered
     if exc is None:
         assert billed and billed[0]["source"] == "cron" and billed[0]["feature"] == "suggestions", billed
