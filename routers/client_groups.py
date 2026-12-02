@@ -60,6 +60,7 @@ from integrations.hotprospector import (
 # repeated so the writer here and the reader in call_logs.py cannot drift —
 # a second spelling would silently re-enable everything this value turns off.
 from routers.call_logs import NO_CALL_CENTRE
+from services import ad_thumbs
 from services.call_centre import has_call_centre
 
 # Service imports
@@ -644,7 +645,7 @@ async def get_client_groups(
                         "lead_source": facebook_cache.get("lead_source", "none"),
                         "campaigns": preset_doc.get("campaigns", []),
                         "adsets": preset_doc.get("adsets", []),
-                        "ads": preset_doc.get("ads", []),
+                        "ads": ad_thumbs.with_proxy(group["id"], preset_doc.get("ads", [])),
                         "metrics": preset_doc.get("metrics", {}),
                         "date_preset": resolved_preset,
                         "daily_spend": daily_spend,
