@@ -41,6 +41,7 @@ from services.meta_status_service import set_object_status, MetaStatusError
 from sandbox import is_sandbox_user
 from sandbox.connect import code_error, sandbox_auth_url, token_error
 # Called through the module so tests can swap the live Graph listing.
+from services import ad_thumbs
 from services import meta_campaign_scope as meta_scope_svc
 
 logger = logging.getLogger(__name__)
@@ -427,6 +428,38 @@ async def get_facebook_ad_preview(ad_id: str, current_user: str = Depends(get_cu
                 status_code=500,
                 detail=f"Failed to load ad preview: {str(e)}",
             )
+
+
+# ---------------------------------------------------------------------------
+# GET /api/facebook/ad-thumb/{group_id}/{ad_id} — a cached ad thumbnail
+# ---------------------------------------------------------------------------
+
+@router.get("/api/facebook/ad-thumb/{group_id}/{ad_id}")
+async def get_ad_thumb(group_id: str, ad_id: str, sig: str = Query(default="")):
+    """The Ads gallery's thumbnail for an ad whose picture is a slow facebook.com/ads/image link.
+
+    Authorised by the signature the client-groups payload put on the URL (an <img>
+    tag cannot send a bearer token). Served from our own cache; if the picture
+    cannot be fetched or kept, the browser is sent to the original link.
+    """
+    if not ad_thumbs.verify(group_id, ad_id, sig):
+        raise HTTPException(status_code=403, detail="Invalid thumbnail link")
+    async with get_mongo_client() as mongo_client:
+        db = mongo_client[DB_NAME]
+        result = await ad_thumbs.serve(db, group_id, ad_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="No thumbnail for this ad")
+        if isinstance(result, str):
+            return Response(status_code=302, headers={"Location": result})
+        try:
+            await ad_thumbs.ensure_index(db)
+        except Exception:
+            logger.warning("could not ensure the ad_thumbnails index", exc_info=True)
+        return Response(
+            content=result.data,
+            media_type=result.content_type,
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
 
 
 # ---------------------------------------------------------------------------

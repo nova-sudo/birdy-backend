@@ -87,8 +87,9 @@ async def fetch_image(url: str):
         return res.content, res.headers.get("content-type", "").split(";")[0].strip().lower()
 
 
-async def serve(db, group_id: str, ad_id: str, fetch=fetch_image):
+async def serve(db, group_id: str, ad_id: str, fetch=None):
     """The cached picture for an ad: a `Thumb`, a URL to redirect to, or None when the ad is unknown."""
+    fetch = fetch or fetch_image  # looked up now, so a patched fetch_image is honoured
     group = await db.client_groups.find_one(
         {"id": group_id}, {"_id": 0, "facebook_cache.entities.ads": 1}
     )
