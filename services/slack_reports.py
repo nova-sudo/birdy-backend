@@ -98,7 +98,9 @@ def brief_time_label(t: dtime) -> str:
 
 def template_of(brief: dict) -> dict:
     """The content half of a v4 brief: the blocks and the data window."""
-    return {"version": rt.VERSION, "frequency": brief["frequency"], "blocks": brief.get("blocks") or []}
+    out = {"version": rt.VERSION, "frequency": brief["frequency"], "blocks": brief.get("blocks") or []}
+    out.update({k: brief[k] for k in ("preset", "thread") if brief.get(k)})
+    return out
 
 
 def trigger_of(brief: dict) -> dict:

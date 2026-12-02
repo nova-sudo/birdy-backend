@@ -109,3 +109,11 @@ def test_dump_render_check():
     json.dump({"parent": pb, "replies": [n.build_state_blocks(d)[0] for d in docs]}, open(f"{out}/1-suggestions.json", "w"), indent=2, ensure_ascii=False)
     json.dump(bm.media_message(MEDIA), open(f"{out}/2-media-brief.json", "w"), indent=2, ensure_ascii=False)
     json.dump(bm.sales_message(SALES), open(f"{out}/3-sales-brief.json", "w"), indent=2, ensure_ascii=False)
+
+
+def test_template_of_keeps_preset_and_thread():
+    from services import slack_reports as sr
+    t = sr.template_of({"frequency": "daily", "blocks": [], "preset": "sales_brief",
+                        "thread": [{"type": "divider"}]})
+    assert t["preset"] == "sales_brief" and t["thread"] == [{"type": "divider"}]
+    assert "preset" not in sr.template_of({"frequency": "daily", "blocks": []})
