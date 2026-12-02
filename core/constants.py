@@ -453,7 +453,22 @@ def stamped_window(preset_key: str, tz_name=None, now=None) -> dict:
 
 
 # The client_groups fields bucket_window reads, for a projection.
-BUCKET_WINDOW_FIELDS = ("ad_account_timezone", "last_meta_refresh", "last_meta_static_refresh")
+BUCKET_WINDOW_FIELDS = ("ad_account_timezone", "last_meta_refresh", "last_meta_static_refresh", "last_meta_success",
+                        "meta_refresh_status", "meta_daily_spend_updated_at")
+
+
+def meta_written_at(group: dict):
+    """When the client's ongoing Meta buckets were last actually written (a datetime or ISO string), or None.
+
+    last_meta_refresh is rewritten when a refresh job fails too, so on its own it dates a bucket from a failed
+    attempt: Beaulea Clinic lost Meta access on 7 Oct, failed every day after, and its 30 Sep - 6 Oct bucket
+    read as current. last_meta_success is written only with the data; groups refreshed before it existed fall
+    back to the daily-spend stamp (written only by a run that reached Meta) once their latest refresh failed."""
+    if group.get("last_meta_success"):
+        return group["last_meta_success"]
+    if group.get("meta_refresh_status") in ("error", "failed"):
+        return group.get("meta_daily_spend_updated_at")
+    return group.get("last_meta_refresh")
 
 
 def bucket_window(group: dict, preset_key: str) -> dict | None:
@@ -473,7 +488,7 @@ def bucket_window(group: dict, preset_key: str) -> dict | None:
     if isinstance(stamp, dict) and stamp.get("end"):
         return {"start": stamp.get("start"), "end": stamp.get("end"), "stamped": True}
     at = group.get("last_meta_static_refresh") if preset_key in META_STATIC_PRESETS else None
-    at = at or group.get("last_meta_refresh")
+    at = at or meta_written_at(group)
     if isinstance(at, str):
         try:
             at = _datetime.fromisoformat(at)
