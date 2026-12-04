@@ -63,6 +63,16 @@ async def _user(mock_db, user):
     return await mock_db["users"].find_one({"user_id": user}) or {}
 
 
+def _assert_no_token_leaves(r, integration, *secrets):
+    """The callback names the integration and nothing else: no token in the redirect, its body or a cookie."""
+    location = r.headers["location"]
+    assert parse_qs(urlsplit(location).query) == {
+        "tab": ["integrations"], "status": ["success"], "integration": [integration]}
+    assert "set-cookie" not in r.headers
+    for secret in secrets:
+        assert secret not in location and secret not in r.text
+
+
 # ---------------------------------------------------------------------------
 # Meta
 # ---------------------------------------------------------------------------
@@ -77,6 +87,7 @@ async def test_meta_connect_for_a_sandbox_account(mock_db, outgoing):
     assert r.status_code == 302 and "status=success" in r.headers["location"]
     token = (await _user(mock_db, SBX))["integrations"]["facebook"]["access_token"]
     assert parse_credential(token).user_id == SBX and parse_credential(token).kind == "meta"
+    _assert_no_token_leaves(r, "facebook", token)
     assert outgoing == []
 
 
@@ -122,6 +133,7 @@ async def test_ghl_connect_for_a_sandbox_account(mock_db, outgoing):
     agency = (await _user(mock_db, SBX))["integrations"]["gohighlevel"]["agency"]
     assert parse_credential(agency["access_token"]).kind == "ghl"
     assert parse_credential(agency["refresh_token"]).kind == "ghl_refresh"
+    _assert_no_token_leaves(r, "gohighlevel", agency["access_token"], agency["refresh_token"])
     from sandbox.world import world_for
     assert agency["company_id"] == world_for(SBX).agency.ghl_company_id
     assert agency["userType"] == "Company"
