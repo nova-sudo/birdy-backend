@@ -31,7 +31,9 @@ is_sandbox_user("alice@example.com")           # False
 
 `sbx_<base64url("kind~nonce~user_id")>.<12-char HMAC>`: URL-safe, about 90-130 characters, signed
 (key: `SANDBOX_CREDENTIAL_SECRET`, else `JWT_SECRET`), so one sandbox account cannot edit a
-credential into another's. A credential that encodes a non-sandbox account never parses.
+credential into another's. A credential that encodes a non-sandbox account never parses. With
+neither secret set there is no key: making a credential raises `SandboxSecretMissing` and no
+credential parses.
 
 ```python
 from sandbox import make_credential, parse_credential, credential_error
