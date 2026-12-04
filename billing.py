@@ -264,19 +264,27 @@ async def uncancel_membership(membership_id: str):
         raise _whop_http_error(e, f"reactivate membership {membership_id}") from e
 
 
-def _membership_ids(sub: dict) -> list[str]:
+def _membership_ids(sub: dict, *, include_strays: bool = True) -> list[str]:
     """Every Whop membership backing one Birdy account, base plan first.
 
     The extra-client-slot add-on is its own membership. Anything that ends a
     subscription has to end both, or the add-on keeps billing against a plan
     that no longer exists.
+
+    Strays are duplicate base memberships (a plan paid for twice) that Birdy
+    tried to cancel and Whop refused; they still bill, so cancel and account
+    deletion end them too. Reactivate passes include_strays=False: undoing a
+    cancellation must never revive a duplicate.
     """
-    return [
-        mid for mid in (
-            (sub or {}).get("whop_membership_id"),
-            (sub or {}).get("whop_extra_membership_id"),
-        ) if mid
-    ]
+    sub = sub or {}
+    ids = [sub.get("whop_membership_id"), sub.get("whop_extra_membership_id")]
+    if include_strays:
+        ids += list(sub.get("whop_stray_membership_ids") or [])
+    out: list[str] = []
+    for mid in ids:
+        if mid and mid not in out:
+            out.append(mid)
+    return out
 
 
 def _secret_fingerprint() -> str:
@@ -624,7 +632,7 @@ async def reactivate_subscription(current_user: str = Depends(get_current_user))
                 status_code=400, detail="You don't have a scheduled cancellation to undo."
             )
 
-        membership_ids = _membership_ids(sub)
+        membership_ids = _membership_ids(sub, include_strays=False)
         if not membership_ids:
             raise HTTPException(
                 status_code=409,
@@ -819,6 +827,41 @@ async def _handle_membership(data: dict, mongo_client):
         return
 
     existing = await _get_sub(user_id, mongo_client) or {}
+
+    if membership_id in (existing.get("whop_replaced_membership_ids") or []):
+        # A late event for a duplicate Birdy already cancelled. Applying it would
+        # point the account back at a membership that no longer bills or grants access.
+        logger.info(f"Whop webhook: ignoring {status} event for replaced membership {membership_id} ({user_id})")
+        return
+
+    replaced = existing.get("whop_membership_id")
+    replaced_ending = bool(existing.get("cancel_at_period_end"))
+
+    if membership_id in (existing.get("whop_stray_membership_ids") or []) and replaced:
+        # A duplicate Whop refused to cancel before: try again, never take it over.
+        await _cancel_duplicate(user_id, membership_id, replaced, mongo_client)
+        return
+    if (
+        replaced
+        and replaced != membership_id
+        and existing.get("status") in ACTIVE_STATUSES
+    ):
+        # Two live base memberships for one account: a plan paid for twice, or a
+        # new plan bought while the old one still runs. Only one can be on file, and
+        # the other keeps billing where Birdy's cancel button and account deletion
+        # can't reach it. Keep the newer; cancel the other.
+        incoming_created = _created_ts(data.get("created_at"))
+        stored_created = _created_ts(existing.get("whop_created_at"))
+        if incoming_created is not None and stored_created is not None and incoming_created < stored_created:
+            # Events arrived out of order: the stored membership is the newer one.
+            incoming_ending = status == "canceling" or bool(data.get("cancel_at_period_end"))
+            if not incoming_ending:
+                await _cancel_duplicate(user_id, membership_id, replaced, mongo_client)
+            return
+        if not replaced_ending:
+            await _cancel_duplicate(user_id, replaced, membership_id, mongo_client)
+            existing = await _get_sub(user_id, mongo_client) or existing
+
     extra_paid = existing.get("extra_clients_paid", 0) if meta["id"] in EXTRA_CLIENTS_ALLOWED_PLANS else 0
 
     sub_doc = {
@@ -833,14 +876,78 @@ async def _handle_membership(data: dict, mongo_client):
         "current_period_end":   _iso(data.get("renewal_period_end")),
         "cancel_at_period_end": bool(data.get("cancel_at_period_end", False)),
         "manage_url":           data.get("manage_url"),
+        "whop_created_at":      _iso(_created_ts(data.get("created_at"))),
         "updated_at":           datetime.now(timezone.utc),
     }
     # Preserve the extra-slot add-on membership link across base-plan rewrites.
     if meta["id"] in EXTRA_CLIENTS_ALLOWED_PLANS and existing.get("whop_extra_membership_id"):
         sub_doc["whop_extra_membership_id"] = existing["whop_extra_membership_id"]
+    # Duplicates survive the rewrite: replaced ones so their late events stay
+    # ignored, strays so cancel and account deletion still end them.
+    for key in ("whop_replaced_membership_ids", "whop_stray_membership_ids"):
+        kept = [mid for mid in (existing.get(key) or []) if mid != membership_id]
+        if kept:
+            sub_doc[key] = kept
 
     await _save_sub(user_id, sub_doc, mongo_client)
     logger.info(f"✅ Whop membership {membership_id} → {user_id} ({meta['name']}, {status}, extra={extra_paid})")
+
+
+# How many cancelled duplicates to remember, so their late webhooks are ignored.
+REPLACED_MEMBERSHIPS_KEPT = 10
+
+
+def _created_ts(value) -> Optional[float]:
+    """A Whop created_at (unix seconds or ms, datetime, or ISO string) as unix seconds."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value.timestamp()
+    if isinstance(value, (int, float)):
+        return value / 1000 if value > 10**12 else float(value)
+    text = str(value).strip()
+    try:
+        return _created_ts(float(text))
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+async def _cancel_duplicate(user_id: str, duplicate_id: str, kept_id: str, mongo_client):
+    """End a duplicate base membership at once and remember it.
+
+    Immediate, not at period end: the account keeps its access through the
+    membership on file, and an ended duplicate sends no more "active" events.
+    The charge already taken is not refunded here; that is done in Whop.
+    If Whop refuses, the id is kept as a stray so the Settings cancel button
+    and account deletion still end it."""
+    users = _db(mongo_client)["users"]
+    logger.warning(f"Whop: {user_id} has two live base memberships; keeping {kept_id}, cancelling {duplicate_id}")
+    try:
+        await cancel_membership(duplicate_id, immediate=True)
+    except Exception as e:
+        logger.error(f"Could not cancel duplicate membership {duplicate_id} for {user_id}: "
+                     f"{getattr(e, 'detail', e)}")
+        await users.update_one(
+            {"user_id": user_id},
+            {"$addToSet": {"subscription.whop_stray_membership_ids": duplicate_id}},
+        )
+        return
+    await users.update_one(
+        {"user_id": user_id},
+        {
+            "$push": {"subscription.whop_replaced_membership_ids": {
+                "$each": [duplicate_id], "$slice": -REPLACED_MEMBERSHIPS_KEPT,
+            }},
+            "$pull": {"subscription.whop_stray_membership_ids": duplicate_id},
+        },
+    )
 
 
 async def _handle_extra_slots(user_id: str, membership_id: str, data: dict, status: str, mongo_client):
@@ -876,7 +983,14 @@ async def _handle_extra_slots(user_id: str, membership_id: str, data: dict, stat
 async def _deactivate(user_id: str, membership_id: str, status: str, mongo_client):
     """Mark the stored subscription inactive — but only if it is the membership
     that actually ended (a stale event for an old membership must not wipe a
-    newer, active one)."""
+    newer, active one).
+
+    A duplicate that ended on its own no longer needs cancelling, so it leaves
+    the strays."""
+    await _db(mongo_client)["users"].update_one(
+        {"user_id": user_id, "subscription.whop_stray_membership_ids": membership_id},
+        {"$pull": {"subscription.whop_stray_membership_ids": membership_id}},
+    )
     result = await _db(mongo_client)["users"].update_one(
         {"user_id": user_id, "subscription.whop_membership_id": membership_id},
         {"$set": {
