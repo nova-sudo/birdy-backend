@@ -605,6 +605,10 @@ async def cancel_subscription(current_user: str = Depends(get_current_user)):
             await cancel_membership(membership_id, immediate=False)
 
         sub["cancel_at_period_end"] = True
+        # The add-on is ending too: recorded, so the webhook that follows (base set to
+        # cancel) does not ask Whop again, and reactivate knows to bring it back.
+        if sub.get("whop_extra_membership_id") in membership_ids:
+            sub["extra_cancel_requested"] = sub["whop_extra_membership_id"]
         await _save_sub(current_user, sub, mc)
 
     logger.info(f"{current_user} cancelled memberships {membership_ids} at period end")
@@ -627,7 +631,10 @@ async def reactivate_subscription(current_user: str = Depends(get_current_user))
                 status_code=400, detail="You don't have a scheduled cancellation to undo."
             )
 
-        membership_ids = _membership_ids(sub, include_ending_extra=False)
+        # On Scale the add-on comes back with the plan; off Scale its slots are unusable,
+        # so an add-on already set to end stays ending.
+        on_scale = sub.get("plan_id") in EXTRA_CLIENTS_ALLOWED_PLANS
+        membership_ids = _membership_ids(sub, include_ending_extra=on_scale)
         if not membership_ids:
             raise HTTPException(
                 status_code=409,
@@ -641,6 +648,8 @@ async def reactivate_subscription(current_user: str = Depends(get_current_user))
             await uncancel_membership(membership_id)
 
         sub["cancel_at_period_end"] = False
+        if on_scale:
+            sub.pop("extra_cancel_requested", None)
         await _save_sub(current_user, sub, mc)
 
     logger.info(f"{current_user} reactivated memberships {membership_ids}")
@@ -853,31 +862,63 @@ async def _handle_membership(data: dict, mongo_client):
     await _save_sub(user_id, sub_doc, mongo_client)
     logger.info(f"✅ Whop membership {membership_id} → {user_id} ({meta['name']}, {status}, extra={extra_paid})")
 
-    if (extra_membership_id and meta["id"] not in EXTRA_CLIENTS_ALLOWED_PLANS
-            and sub_doc.get("extra_cancel_requested") != extra_membership_id):
-        await _end_extra_slots_off_scale(user_id, extra_membership_id, mongo_client)
+    if not extra_membership_id:
+        return
+    on_scale = meta["id"] in EXTRA_CLIENTS_ALLOWED_PLANS
+    base_ending = sub_doc["cancel_at_period_end"]
+    requested = sub_doc.get("extra_cancel_requested") == extra_membership_id
+    if not on_scale and not requested:
+        await _end_extra_slots(user_id, extra_membership_id, mongo_client, "base plan left Scale")
+    elif on_scale and base_ending and not requested:
+        # Cancelled in Whop's own portal, which only touches the base membership.
+        # Ending the add-on now, at its period end, keeps it from renewing once more
+        # while the base runs out.
+        await _end_extra_slots(user_id, extra_membership_id, mongo_client, "Scale base plan set to cancel")
+    elif on_scale and not base_ending and requested:
+        # Back on a running Scale plan: the base cancel was undone, or a new Scale
+        # membership arrived after the old one's end (Whop sends them in either order).
+        await _resume_extra_slots(user_id, extra_membership_id, mongo_client)
 
 
-async def _end_extra_slots_off_scale(user_id: str, extra_membership_id: str, mongo_client):
-    """Stop the extra-slot add-on once the base plan is no longer Scale: only Scale can
-    use the slots, so it would bill for nothing.
+async def _end_extra_slots(user_id: str, extra_membership_id: str, mongo_client, reason: str):
+    """Stop the extra-slot add-on when the base plan can no longer use it: it left
+    Scale, or the Scale base is ending.
 
-    At period end, like a customer's own cancel: the current period is already paid.
-    Asked once per add-on (extra_cancel_requested), so Whop's redeliveries don't repeat
-    the call. A refusal (say, a key without membership:cancel) is logged and the link
-    kept, so the Settings cancel button or account deletion can still end it, and the
-    next membership event tries again."""
+    At period end, like a customer's own cancel: the current period is already paid,
+    and _resume_extra_slots can still undo it. Asked once per add-on
+    (extra_cancel_requested), so Whop's redeliveries don't repeat the call. A refusal
+    (say, a key without membership:cancel) is logged and the link kept, so the Settings
+    cancel button or account deletion can still end it, and the next membership event
+    tries again."""
     try:
         await cancel_membership(extra_membership_id, immediate=False)
     except Exception as e:
         logger.error(f"Could not cancel extra-slot membership {extra_membership_id} for {user_id} "
-                     f"after leaving Scale: {getattr(e, 'detail', e)}")
+                     f"({reason}): {getattr(e, 'detail', e)}")
         return
     await _db(mongo_client)["users"].update_one(
         {"user_id": user_id, "subscription.whop_extra_membership_id": extra_membership_id},
         {"$set": {"subscription.extra_cancel_requested": extra_membership_id}},
     )
-    logger.info(f"Extra-slot membership {extra_membership_id} for {user_id} set to end: base plan left Scale")
+    logger.info(f"Extra-slot membership {extra_membership_id} for {user_id} set to end: {reason}")
+
+
+async def _resume_extra_slots(user_id: str, extra_membership_id: str, mongo_client):
+    """Undo an add-on cancel Birdy made, once a Scale base is running again. Only a
+    cancel recorded in extra_cancel_requested is undone, never one the customer made
+    on the add-on itself. A refusal (the add-on already ran out, say) is logged and the
+    flag kept, so the slots are not counted as paid on Birdy's word alone."""
+    try:
+        await uncancel_membership(extra_membership_id)
+    except Exception as e:
+        logger.error(f"Could not resume extra-slot membership {extra_membership_id} for {user_id}: "
+                     f"{getattr(e, 'detail', e)}")
+        return
+    await _db(mongo_client)["users"].update_one(
+        {"user_id": user_id, "subscription.extra_cancel_requested": extra_membership_id},
+        {"$unset": {"subscription.extra_cancel_requested": ""}},
+    )
+    logger.info(f"Extra-slot membership {extra_membership_id} for {user_id} resumed: Scale base is running again")
 
 
 async def _handle_extra_slots(user_id: str, membership_id: str, data: dict, status: str, mongo_client):
@@ -913,7 +954,13 @@ async def _handle_extra_slots(user_id: str, membership_id: str, data: dict, stat
 async def _deactivate(user_id: str, membership_id: str, status: str, mongo_client):
     """Mark the stored subscription inactive — but only if it is the membership
     that actually ended (a stale event for an old membership must not wipe a
-    newer, active one)."""
+    newer, active one).
+
+    When it is, the extra-slot add-on is ended with it: it is a separate Whop
+    membership, and a base plan that ends any other way than Birdy's own cancel
+    (Whop's portal, a failed payment) leaves it billing. If a new Scale membership
+    follows, _handle_membership resumes the add-on."""
+    existing = await _get_sub(user_id, mongo_client) or {}
     result = await _db(mongo_client)["users"].update_one(
         {"user_id": user_id, "subscription.whop_membership_id": membership_id},
         {"$set": {
@@ -922,5 +969,9 @@ async def _deactivate(user_id: str, membership_id: str, status: str, mongo_clien
             "subscription.updated_at":           datetime.now(timezone.utc),
         }},
     )
-    if result.matched_count:
-        logger.info(f"❌ Whop membership {membership_id} → {user_id} is now {status or 'canceled'}")
+    if not result.matched_count:
+        return
+    logger.info(f"❌ Whop membership {membership_id} → {user_id} is now {status or 'canceled'}")
+    extra = existing.get("whop_extra_membership_id")
+    if extra and existing.get("extra_cancel_requested") != extra:
+        await _end_extra_slots(user_id, extra, mongo_client, "base plan ended")
