@@ -73,7 +73,7 @@ except ImportError:  # pragma: no cover
     StandardWebhook = None
 
 from dependencies import get_mongo_client, get_current_user
-from billing_middleware import needs_plan, override_limit
+from billing_middleware import ACTIVE_STATUSES, needs_plan, override_limit
 from sandbox import is_sandbox_user
 
 logger = logging.getLogger(__name__)
@@ -112,9 +112,8 @@ PLAN_METADATA.pop("", None)
 # Only the Scale plan supports extra client slots
 EXTRA_CLIENTS_ALLOWED_PLANS = {"scale"}
 
-# Whop membership statuses that grant access. "canceling" = set to cancel at
-# period end but still valid until then.
-ACTIVE_STATUSES = {"active", "trialing", "past_due", "canceling"}
+# Whop membership statuses that grant access: ACTIVE_STATUSES, imported above from
+# billing_middleware so every check (status page, gates, credits, admin) agrees.
 
 # ── SDK client ─────────────────────────────────────────────────────────────────
 
