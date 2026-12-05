@@ -63,8 +63,16 @@ class Credential:
         return self.kind.split(":", 1)[1] if ":" in self.kind else None
 
 
+class SandboxSecretMissing(RuntimeError):
+    """Neither SANDBOX_CREDENTIAL_SECRET nor JWT_SECRET is set, so credentials cannot be signed."""
+
+
 def _key() -> bytes:
-    secret = os.getenv("SANDBOX_CREDENTIAL_SECRET") or os.getenv("JWT_SECRET") or "birdy-sandbox"
+    # No built-in fallback: a key everyone can read in the source would let anyone sign a
+    # credential for any sandbox account.
+    secret = os.getenv("SANDBOX_CREDENTIAL_SECRET") or os.getenv("JWT_SECRET")
+    if not secret:
+        raise SandboxSecretMissing("set SANDBOX_CREDENTIAL_SECRET or JWT_SECRET to use sandbox accounts")
     return ("sandbox-credential:" + secret).encode()
 
 
@@ -109,7 +117,13 @@ def parse_credential(value) -> Optional[Credential]:
     if not value.startswith(PREFIX) or "." not in value:
         return None
     payload, _, sig = value[len(PREFIX):].rpartition(".")
-    if not payload or not hmac.compare_digest(sig, _sign(payload)):
+    if not payload:
+        return None
+    try:
+        expected = _sign(payload)
+    except SandboxSecretMissing:
+        return None  # without a key nothing can be verified, so nothing is a valid credential
+    if not hmac.compare_digest(sig, expected):
         return None
     try:
         kind, nonce, user_id = _unb64(payload).decode().split(_SEP, 2)
