@@ -703,12 +703,66 @@ async def whop_webhook(request: Request):
     return {"success": True}
 
 
+def checkout_signature(user_id: str) -> str:
+    """The `birdy_sig` that proves a checkout's metadata.user_id came from Birdy.
+
+    Whop's embedded checkout is opened by the browser, so its metadata is whatever
+    the page sends: anyone can write another account's email there. Birdy hands the
+    signed pair to the signed-in user (GET /api/billing/checkout-metadata), and the
+    webhook trusts metadata.user_id outright only when the signature matches.
+    Keyed off JWT_SECRET under its own label, so no new secret is needed and it
+    can't be confused with a session token."""
+    from core.config import JWT_SECRET
+    return hmac.new(JWT_SECRET.encode(), f"whop-checkout-metadata:{user_id}".encode(), hashlib.sha256).hexdigest()
+
+
+def _signed_metadata_user(metadata: dict) -> Optional[str]:
+    user_id, sig = metadata.get("user_id"), metadata.get("birdy_sig")
+    if isinstance(user_id, str) and user_id and isinstance(sig, str):
+        if hmac.compare_digest(sig, checkout_signature(user_id)):
+            return user_id
+    return None
+
+
+@router.get("/api/billing/checkout-metadata")
+async def checkout_metadata(current_user: str = Depends(get_current_user)):
+    """The metadata to pass to Whop's checkout, so its webhook is matched to this account."""
+    return {"metadata": {"user_id": current_user, "birdy_sig": checkout_signature(current_user)}}
+
+
+async def _unsigned_metadata_is_safe(user_id: str, data: dict, mongo_client) -> bool:
+    """Whether an unsigned metadata.user_id may still be used (checkouts opened
+    before the frontend sent birdy_sig). Only where it cannot take over someone's
+    paid plan: it names the buyer's own Whop email, the account has no active
+    subscription, or the event is for the membership already on that account."""
+    buyer = ((data.get("user") or {}).get("email") or "").strip().lower()
+    if buyer and buyer == user_id.strip().lower():
+        return True
+    sub = await _get_sub(user_id, mongo_client)
+    if not sub or sub.get("status") not in ACTIVE_STATUSES:
+        return True
+    return data.get("id") in (sub.get("whop_membership_id"), sub.get("whop_extra_membership_id"))
+
+
 async def _resolve_user_id(data: dict, mongo_client) -> Optional[str]:
-    """Resolve the birdy account (user_id == email) that a Whop membership belongs to."""
+    """Resolve the birdy account (user_id == email) that a Whop membership belongs to.
+
+    metadata.user_id is set by the browser, so on its own it is a claim, not a
+    fact: trusted when signed by Birdy (checkout_signature); unsigned, only where
+    it cannot move a paid plan (_unsigned_metadata_is_safe). Otherwise it is
+    ignored and the buyer's Whop email decides, as for checkouts without metadata."""
     metadata = data.get("metadata") or {}
+    signed = _signed_metadata_user(metadata)
+    if signed:
+        return signed
     user_id = metadata.get("user_id")
-    if user_id:
-        return user_id
+    if isinstance(user_id, str) and user_id:
+        if await _unsigned_metadata_is_safe(user_id, data, mongo_client):
+            return user_id
+        logger.warning(
+            f"Whop event {data.get('id')}: unsigned metadata.user_id names {user_id}, who has a "
+            f"different active subscription; ignoring it and matching by the buyer's email"
+        )
 
     email = (data.get("user") or {}).get("email")
     if email:
