@@ -417,6 +417,70 @@ def _iso(value) -> Optional[str]:
     return str(value)
 
 
+# ── POST /api/billing/checkout-config ─────────────────────────────────────────
+
+class CheckoutConfigRequest(BaseModel):
+    plan_id: str
+
+
+def _is_bad_affiliate(e: Exception) -> bool:
+    """Whop refused the affiliate code itself (not a Whop user, say)."""
+    return getattr(e, "status_code", None) == 400 and "affiliate" in _whop_reason(e).lower()
+
+
+async def create_checkout_config(plan_id: str, user_id: str, affiliate_code: Optional[str] = None):
+    """A Whop checkout configuration for one plan, with the buyer's account id
+    and, when they came through an affiliate's link, the affiliate on it.
+
+    The affiliate has to ride on the configuration: Whop credits the
+    commission for a checkout created this way, and not for the one the
+    embedded checkout makes on its own from an `affiliateCode` option.
+    A code Whop refuses is dropped, not fatal: the sale matters more than the
+    commission, and a stale code must not block anyone from paying.
+    """
+    kwargs = {"plan_id": plan_id, "metadata": {"user_id": user_id}}
+    try:
+        async with _whop() as whop:
+            if affiliate_code:
+                try:
+                    return await whop.checkout_configurations.create(
+                        affiliate_code=affiliate_code, **kwargs
+                    )
+                except Exception as e:
+                    if not _is_bad_affiliate(e):
+                        raise
+                    logger.warning(
+                        "Whop refused affiliate code %r for %s; checking out without it: %s",
+                        affiliate_code, user_id, _whop_reason(e),
+                    )
+            return await whop.checkout_configurations.create(**kwargs)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise _whop_http_error(e, "start the checkout") from e
+
+
+@router.post("/api/billing/checkout-config")
+async def checkout_config(body: CheckoutConfigRequest, current_user: str = Depends(get_current_user)):
+    """The checkout the app opens for a plan. For a referred buyer, a Whop
+    checkout configuration carrying their account id and the affiliate. For
+    everyone else `id` is null and the app opens the plan itself, so a sale
+    with no affiliate takes the same path it always has."""
+    if body.plan_id not in {t["plan_id"] for t in _targetable_plans()}:
+        raise HTTPException(status_code=400, detail="That plan isn't sold here.")
+
+    async with get_mongo_client() as mc:
+        user = await _db(mc)["users"].find_one(
+            {"user_id": current_user}, {"referred_by": 1, "_id": 0}
+        )
+    code = ((user or {}).get("referred_by") or {}).get("code")
+    if not code:
+        return {"id": None, "affiliate": False}
+
+    config = await create_checkout_config(body.plan_id, current_user, code)
+    return {"id": config.id, "affiliate": bool(getattr(config, "affiliate_code", None))}
+
+
 # ── GET /api/billing/status ───────────────────────────────────────────────────
 
 @router.get("/api/billing/status")

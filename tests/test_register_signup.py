@@ -103,3 +103,24 @@ async def test_duplicate_email_is_still_rejected(auth_api, mock_db):
         await register()
     assert exc.value.status_code == 400
     assert exc.value.detail == "Email already registered"
+
+
+# ── affiliate referral ────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_the_affiliate_code_is_kept_on_the_user(auth_api, mock_db):
+    await register(referral_code="terseallergy")
+
+    doc = await mock_db["users"].find_one({"user_id": USER})
+    assert doc["referred_by"]["code"] == "terseallergy"
+    assert doc["referred_by"]["at"] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [None, "", "  ", "a b", "<script>", "x" * 65])
+async def test_a_missing_or_malformed_code_is_not_kept(auth_api, mock_db, code):
+    await register(referral_code=code)
+
+    doc = await mock_db["users"].find_one({"user_id": USER})
+    assert "referred_by" not in doc

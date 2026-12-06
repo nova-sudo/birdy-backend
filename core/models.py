@@ -13,6 +13,8 @@ class RegisterRequest(BaseModel):
     password: str
     name: Optional[str] = None
     default_currency: Optional[str] = None
+    # The affiliate code the visitor arrived with (?ref=<code>), if any.
+    referral_code: Optional[str] = None
 
 
 class LoginRequest(BaseModel):
