@@ -1,4 +1,5 @@
 import logging
+import re
 import bcrypt
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -19,6 +20,14 @@ from datetime import datetime
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_REFERRAL_CODE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _clean_referral_code(code):
+    """The affiliate code, or None when it is missing or not a plain code."""
+    code = (code or "").strip()
+    return code if _REFERRAL_CODE.match(code) else None
 
 
 @router.get("/api/auth/check")
@@ -87,6 +96,9 @@ async def register_user(request: RegisterRequest, response: Response):
                 "default_currency": request.default_currency,
                 "integrations": {}
             }
+            referral = _clean_referral_code(request.referral_code)
+            if referral:
+                user_doc["referred_by"] = {"code": referral, "at": datetime.now()}
             await users_collection.insert_one(user_doc)
             logger.info(f"Registered user: {request.email}")
 
