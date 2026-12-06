@@ -84,24 +84,10 @@ async def oauth_callback(code: str, response: Response, current_user: str = Depe
             response.headers["Location"] = redirect_url
             response.status_code = 302
             return {"redirect_url": redirect_url}
-        result_for_cookie = result.copy()
-        try:
-            cookie_value = json.dumps(result_for_cookie)
-            response.set_cookie(
-                key="gohighlevel_tokens",
-                value=cookie_value,
-                httponly=True,
-                secure=True,
-                samesite="none",
-                max_age=result.get("expires_in", 3600)
-            )
-        except Exception as e:
-            logger.error(f"Failed to set GoHighLevel cookie: {str(e)}")
-            redirect_url = f"https://birdy-beta.vercel.app/settings?tab=integrations&status=error&error={urllib.parse.quote(str(e))}"
-            response.headers["Location"] = redirect_url
-            response.status_code = 302
-            return {"redirect_url": redirect_url}
-        redirect_url = f"https://birdy-beta.vercel.app/settings?tab=integrations&status=success&tokens={urllib.parse.quote(cookie_value)}"
+        # The tokens stay in MongoDB (saved above). The frontend only needs to
+        # know which integration connected, so the redirect names it and
+        # carries no token: a URL lands in browser history and access logs.
+        redirect_url = "https://birdy-beta.vercel.app/settings?tab=integrations&status=success&integration=gohighlevel"
         response.headers["Location"] = redirect_url
         response.status_code = 302
         return {"redirect_url": redirect_url}

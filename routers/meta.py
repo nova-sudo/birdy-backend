@@ -5,7 +5,6 @@ Meta (Facebook) API endpoints extracted from main.py.
 """
 
 import asyncio
-import json
 import logging
 import os
 import re
@@ -158,30 +157,10 @@ async def oauth_callback_facebook(
             # reconnected. Worst case: a refresh runs, succeeds, and
             # _finalize_job clears the flag itself.
             logger.warning(f"Failed to clear meta_token_error on reconnect: {e}")
-        result_for_cookie = result.copy()
-        try:
-            cookie_value = json.dumps(result_for_cookie)
-            response.set_cookie(
-                key="facebook_tokens",
-                value=cookie_value,
-                httponly=True,
-                secure=True,
-                samesite="none",
-                max_age=result.get("expires_in", 60 * 24 * 60 * 60),
-            )
-        except Exception as e:
-            logger.error(f"Failed to set Meta cookie: {str(e)}")
-            redirect_url = (
-                f"https://birdy-beta.vercel.app/settings?tab=integrations&status=error"
-                f"&error={urllib.parse.quote(str(e))}"
-            )
-            response.headers["Location"] = redirect_url
-            response.status_code = 302
-            return {"redirect_url": redirect_url}
-        redirect_url = (
-            f"https://birdy-beta.vercel.app/settings?tab=integrations&status=success"
-            f"&tokens={urllib.parse.quote(cookie_value)}"
-        )
+        # The token stays in MongoDB (saved above). The frontend only needs to
+        # know which integration connected, so the redirect names it and
+        # carries no token: a URL lands in browser history and access logs.
+        redirect_url = "https://birdy-beta.vercel.app/settings?tab=integrations&status=success&integration=facebook"
         response.headers["Location"] = redirect_url
         response.status_code = 302
         return {"redirect_url": redirect_url}
