@@ -33,6 +33,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends
 
+from billing_middleware import ACTIVE_STATUSES
 from dependencies import get_mongo_client, get_current_user
 from core.database import get_db
 
@@ -72,7 +73,8 @@ CREDITS_ENFORCE = os.getenv("CREDITS_ENFORCE", "false").strip().lower() in ("1",
 
 # Included monthly credits per plan.
 PLAN_ALLOWANCE = {"starter": 2000, "growth": 6000, "scale": 10000}
-ACTIVE_STATUSES = {"active", "trialing", "past_due", "canceling"}
+# ACTIVE_STATUSES (imported above) is shared with billing.py and the access gates,
+# so "subscribed" means the same thing everywhere.
 
 # Top-up packs. Each pack's Whop plan id comes from its env var, falling back to
 # the wired-in default below so the buy buttons work out of the box; set the env
