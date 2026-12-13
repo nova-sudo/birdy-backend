@@ -358,6 +358,7 @@ ACCOUNT_DATA_COLLECTIONS = [
     "meta_refresh_jobs",
     "agent_ad_days",
     "onboarding_intakes",
+    "agency_context",
 ]
 
 
