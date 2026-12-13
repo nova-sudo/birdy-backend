@@ -182,7 +182,8 @@ async def put_intake_lines(db, user_id: str, lines: dict[str, tuple[str, str]]) 
     removed, and a card that is full skips the new line rather than failing the intake."""
     coll = db[COLLECTION]
     have = {d["intake_key"]: d async for d in coll.find(
-        {"user_id": user_id, "intake_key": {"$exists": True}, "client_group_id": None}, {"_id": 0})}
+        {"user_id": user_id, "intake_key": {"$exists": True}, "client_group_id": None, "card": {"$ne": NOTES}},
+        {"_id": 0})}
     written = 0
     for key, (card, text) in lines.items():
         card = check_card(card, None)
@@ -205,6 +206,24 @@ async def put_intake_lines(db, user_id: str, lines: dict[str, tuple[str, str]]) 
         await coll.delete_many({"user_id": user_id, "id": {"$in": gone}})
     return written
 
+
+
+async def put_intake_note(db, user_id: str, key: str, text: str) -> None:
+    """An agency note written by the sign-up intake, kept under `intake_key` so finishing again
+    updates it in place; an empty text removes it. Over-long text is cut to the note limit."""
+    text = (text or "").strip()
+    coll = db[COLLECTION]
+    old = await coll.find_one({"user_id": user_id, "card": NOTES, "intake_key": key}, {"id": 1})
+    if not text:
+        if old:
+            await coll.delete_one({"id": old["id"], "user_id": user_id})
+        return
+    text = text if len(text) <= NOTE_MAX else text[:NOTE_MAX - 1] + "…"
+    if old:
+        await coll.update_one({"id": old["id"], "user_id": user_id}, {"$set": {"text": text, "updated_at": _now()}})
+        return
+    note = await add_note(db, user_id, text, author="Sign-up intake")
+    await coll.update_one({"id": note["id"], "user_id": user_id}, {"$set": {"intake_key": key}})
 
 async def update_item(db, user_id: str, item_id: str, text) -> dict:
     if str(item_id).startswith(DERIVED_PREFIX):

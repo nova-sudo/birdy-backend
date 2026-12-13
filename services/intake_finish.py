@@ -31,9 +31,10 @@ from services import intake as svc
 from services import intake_schema as schema
 from services.email_service import send_email
 
+from routers.onboarding import SUPPORTED_CURRENCIES  # the one list the account accepts
+
 logger = logging.getLogger(__name__)
 
-SUPPORTED_CURRENCIES = {"GBP", "USD", "EUR", "AUD", "CAD", "NZD"}
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 TRACKER_RE = re.compile(r"track|client|roster|account", re.I)
 
@@ -183,22 +184,6 @@ async def _fill_account(db, user_id: str, basics: dict) -> None:
         await db["users"].update_one({"user_id": user_id}, {"$set": sets})
 
 
-async def _put_note(db, user_id: str, key: str, text: str) -> None:
-    text = (text or "").strip()
-    coll = db[ctx.COLLECTION]
-    old = await coll.find_one({"user_id": user_id, "card": ctx.NOTES, "intake_key": key})
-    if not text:
-        if old:
-            await coll.delete_one({"_id": old["_id"]})
-        return
-    text = text if len(text) <= ctx.NOTE_MAX else text[:ctx.NOTE_MAX - 1] + "…"
-    if old:
-        await coll.update_one({"_id": old["_id"]}, {"$set": {"text": text, "updated_at": ctx._now()}})
-        return
-    note = await ctx.add_note(db, user_id, text, author="Sign-up intake")
-    await coll.update_one({"id": note["id"], "user_id": user_id}, {"$set": {"intake_key": key}})
-
-
 def agent_patch(doc: dict) -> dict:
     """The Media Buying Agent settings the intake answers map onto. Modes never go above "ask"."""
     items = doc.get("items") or {}
@@ -246,22 +231,26 @@ async def _fill_agent(db, user_id: str, doc: dict) -> None:
         logger.info("intake agent settings skipped: %s", e.body)
 
 
-async def apply(db, user_id: str, doc: dict) -> dict:
-    """Fill what maps. Returns which parts went in, for the team's view."""
+async def apply(db, user_id: str, doc: dict, first: bool = True) -> dict:
+    """Fill what maps. Returns which parts went in, for the team's view. The agent is filled on the
+    first finish only: after that the team may have tuned it, and an edited answer must not undo that."""
     done = {}
-    for name, step in (
+    steps = (
         ("account", lambda: _fill_account(db, user_id, doc.get("basics") or {})),
         ("context", lambda: ctx.put_intake_lines(db, user_id, context_lines(doc))),
-        ("summary_note", lambda: _put_note(db, user_id, "summary", "What the sign-up intake picked up:\n- "
+        ("summary_note", lambda: ctx.put_intake_note(db, user_id, "summary", "What the sign-up intake picked up:\n- "
                                            + "\n- ".join(doc.get("summary") or []) if doc.get("summary") else "")),
-        ("talk_note", lambda: _put_note(db, user_id, "notes", doc.get("notes") or "")),
+        ("talk_note", lambda: ctx.put_intake_note(db, user_id, "notes", doc.get("notes") or "")),
         ("agent", lambda: _fill_agent(db, user_id, doc)),
-    ):
+    )
+    for name, step in steps:
+        if name == "agent" and not first:
+            continue
         try:
             await step()
             done[name] = True
         except Exception as e:  # noqa: BLE001 - filling is best effort; the team has the intake
-            logger.warning("intake apply %s failed for %s: %s", name, user_id, e)
+            logger.warning("intake apply %s failed (intake %s): %s", name, doc.get("_id"), e)
             done[name] = False
     return done
 
@@ -313,14 +302,15 @@ async def finish(db, user_id: str, body) -> dict:
     if found:
         raise svc.IntakeError(400, "incomplete", found[0])
     first = doc.get("status") == svc.DRAFT
-    now = svc._now()
+    now = svc.now()
     sets = {"status": svc.SUBMITTED, "step": "done", "consent": True, "consent_at": now, "updated_at": now}
     if first:
         sets["submitted_at"] = now
     await db[svc.COLLECTION].update_one({"user_id": user_id, "status": {"$ne": svc.SETUP_DONE}}, {"$set": sets})
     doc = await svc.find(db, user_id)
-    applied = await apply(db, user_id, doc)
-    await db[svc.COLLECTION].update_one({"user_id": user_id}, {"$set": {"applied": {**applied, "at": svc._now()}}})
+    applied = await apply(db, user_id, doc, first)
+    await db[svc.COLLECTION].update_one({"user_id": user_id}, {"$set": {
+        **{f"applied.{k}": v for k, v in applied.items()}, "applied.at": svc.now()}})
     await _slack(doc, first)
     if first:
         await _email(doc)

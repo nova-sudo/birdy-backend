@@ -37,7 +37,10 @@ def _err(e: svc.IntakeError) -> JSONResponse:
 async def get_intake(current_user: str = Depends(get_current_user)):
     async with get_mongo_client() as mongo_client:
         db = mongo_client[DB_NAME]
-        return svc.to_api(await svc.get_or_create(db, current_user))
+        try:
+            return svc.to_api(await svc.get_or_create(db, current_user))
+        except svc.IntakeError as e:
+            return _err(e)
 
 
 @router.get("/schema")
@@ -99,11 +102,6 @@ async def remove_source(source_id: str, current_user: str = Depends(get_current_
             return _err(e)
 
 
-async def _analyse_job(user_id: str):
-    async with get_mongo_client() as mongo_client:
-        await intake_analysis.run(mongo_client[DB_NAME], user_id)
-
-
 @router.post("/analyse")
 async def analyse(background_tasks: BackgroundTasks, current_user: str = Depends(get_current_user)):
     async with get_mongo_client() as mongo_client:
@@ -112,7 +110,7 @@ async def analyse(background_tasks: BackgroundTasks, current_user: str = Depends
         except svc.IntakeError as e:
             return _err(e)
     if started:
-        background_tasks.add_task(_analyse_job, current_user)
+        background_tasks.add_task(intake_analysis.run_job, current_user)
     return {"status": "running"}
 
 

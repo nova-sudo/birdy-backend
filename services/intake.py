@@ -35,7 +35,9 @@ MODES = ("upload", "talk", "none")
 DICT_PARTS = ("basics", "integrations", "clients", "funnel", "reporting", "agent", "items")
 TEXT_PARTS = {"notes": 20_000}
 PART_MAX_BYTES = 200_000          # one saved part, serialised
-SECRET_FIELD = re.compile(r"(key|secret|password|token)$", re.I)
+SECRET_FIELD = re.compile(r"(key|secret|password|token|last4)$", re.I)
+BASICS_TEXT_MAX = 300
+CLIENT_ROWS_MAX = 200
 SAFE_FIELDS = {"hp_api_key_set"}
 
 
@@ -49,11 +51,11 @@ class IntakeError(Exception):
         return {"detail": self.detail, "code": self.code}
 
 
-def _now() -> datetime:
+def now() -> datetime:
     return datetime.utcnow()
 
 
-def _iso(v):
+def iso(v):
     return v.isoformat() + "Z" if isinstance(v, datetime) else v
 
 
@@ -62,7 +64,7 @@ def source_to_api(src: dict) -> dict:
     out = {k: v for k, v in src.items() if k not in ("text", "blob_url")}
     out["text_chars"] = len(src.get("text") or "")
     if "created_at" in out:
-        out["created_at"] = _iso(out["created_at"])
+        out["created_at"] = iso(out["created_at"])
     return out
 
 
@@ -74,12 +76,12 @@ def to_api(doc: dict | None) -> dict | None:
     out["sources"] = [source_to_api(s) for s in doc.get("sources") or []]
     for k in ("created_at", "updated_at", "submitted_at", "setup_done_at", "consent_at"):
         if k in out:
-            out[k] = _iso(out[k])
+            out[k] = iso(out[k])
     return out
 
 
 def new_intake(user_id: str) -> dict:
-    now = _now()
+    at = now()
     return {
         "user_id": user_id,
         "status": DRAFT,
@@ -96,8 +98,8 @@ def new_intake(user_id: str) -> dict:
         "items": {},
         "summary": [],
         "checklist": {},
-        "created_at": now,
-        "updated_at": now,
+        "created_at": at,
+        "updated_at": at,
     }
 
 
@@ -110,6 +112,12 @@ async def get_or_create(db, user_id: str) -> dict:
     doc = await find(db, user_id)
     if doc:
         return doc
+    # Only a new account gets one: never an admin, or an account that finished or began the old setup
+    # (the same "untouched" rule /start applies in the browser, held here so it can't be skipped).
+    user = await db["users"].find_one({"user_id": user_id}, {"role": 1, "onboarding": 1}) or {}
+    ob = user.get("onboarding") or {}
+    if user.get("role") == "admin" or ob.get("completed") or ob.get("step") or ob.get("data"):
+        raise IntakeError(409, "not_new", "This account is already set up, so there's no intake to fill in")
     fresh = new_intake(user_id)
     # Upsert so two first loads at once still leave one document.
     await db[COLLECTION].update_one({"user_id": user_id}, {"$setOnInsert": fresh}, upsert=True)
@@ -125,6 +133,53 @@ def _check_size(part: str, value) -> None:
         raise IntakeError(400, "too_large", f"{part} is too large to save")
 
 
+def _refuse_secrets(value, depth: int = 0) -> None:
+    """Secrets never sit on the intake, at any depth: a HotProspector key goes straight to the
+    encrypted connection (/api/hotprospector/connect)."""
+    if depth > 6:
+        raise IntakeError(400, "bad_value", "That value is nested too deeply")
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and SECRET_FIELD.search(k) and k not in SAFE_FIELDS:
+                raise IntakeError(400, "secret_field", "Keys and passwords can't be saved here")
+            _refuse_secrets(v, depth + 1)
+    elif isinstance(value, list):
+        for v in value:
+            _refuse_secrets(v, depth + 1)
+
+
+def _clean_sub(part: str, sub: str, v):
+    """The value one autosave may store under part.sub, in the shape the rest of the intake reads."""
+    from services import intake_schema as schema
+    if part == "items":
+        if sub not in schema.BY_KEY:
+            raise IntakeError(400, "bad_value", f"{sub} isn't a setting")
+        # The agency only ever saves its own answer; the model's answers come from the analysis job.
+        value = schema.clean_value(sub, (v or {}).get("value") if isinstance(v, dict) else None)
+        return {"status": "found" if value else "missing", "value": value, "source": [],
+                "confidence": 1, "answered_by": "client"}
+    if part == "basics":
+        if v is not None and not isinstance(v, str):
+            raise IntakeError(400, "bad_value", f"basics.{sub} must be text")
+        return (v or "")[:BASICS_TEXT_MAX]
+    if part == "clients":
+        if sub == "map_on_kickoff":
+            if not isinstance(v, bool):
+                raise IntakeError(400, "bad_value", "clients.map_on_kickoff must be true or false")
+        elif sub == "rows":
+            if not isinstance(v, list) or len(v) > CLIENT_ROWS_MAX or not all(isinstance(r, dict) for r in v):
+                raise IntakeError(400, "bad_value", "clients.rows must be a list of client rows")
+            for r in v:
+                if any(r.get(k) is not None and not isinstance(r.get(k), str)
+                       for k in ("id", "name", "ghl_sub_account", "meta_ad_account", "status", "call_tool", "currency")):
+                    raise IntakeError(400, "bad_value", "A client row has a field of the wrong type")
+                if r.get("targets") is not None and not isinstance(r.get("targets"), dict):
+                    raise IntakeError(400, "bad_value", "A client row's targets must be an object")
+        else:
+            raise IntakeError(400, "bad_value", f"clients.{sub} can't be saved here")
+    return v
+
+
 def build_update(patch) -> dict:
     """The $set for one autosave, or IntakeError for anything that isn't a known part of the right type."""
     if not isinstance(patch, dict) or not patch:
@@ -138,11 +193,8 @@ def build_update(patch) -> dict:
             for sub, v in value.items():
                 if not isinstance(sub, str) or not sub or "." in sub or sub.startswith("$"):
                     raise IntakeError(400, "bad_value", f"{key} has a bad field name")
-                # Secrets never sit on the intake: a HotProspector key goes straight to the encrypted
-                # connection (/api/hotprospector/connect).
-                if SECRET_FIELD.search(sub) and sub not in SAFE_FIELDS:
-                    raise IntakeError(400, "secret_field", "Keys and passwords can't be saved here")
-                sets[f"{key}.{sub}"] = v
+                _refuse_secrets({sub: v})
+                sets[f"{key}.{sub}"] = _clean_sub(key, sub, v)
         elif key in TEXT_PARTS:
             if not isinstance(value, str):
                 raise IntakeError(400, "bad_value", f"{key} must be text")
@@ -172,7 +224,7 @@ async def save(db, user_id: str, patch) -> dict:
     sets = build_update(patch)
     doc = await get_or_create(db, user_id)
     assert_editable(doc)
-    sets["updated_at"] = _now()
+    sets["updated_at"] = now()
     await db[COLLECTION].update_one({"user_id": user_id}, {"$set": sets})
     return await find(db, user_id)
 
@@ -216,7 +268,7 @@ def build_source(user_id: str, body) -> dict:
     section = body.get("section")
     if section not in SECTIONS:
         raise IntakeError(400, "bad_value", "section must be docs or creative")
-    src = {"id": uuid.uuid4().hex[:12], "section": section, "created_at": _now(),
+    src = {"id": uuid.uuid4().hex[:12], "section": section, "created_at": now(),
            "label": _short(body.get("label"), "Label", 120)}
     kind = body.get("kind")
     if kind == "link":
@@ -251,7 +303,7 @@ async def add_source(db, user_id: str, body) -> dict:
     src = build_source(user_id, body)
     res = await db[COLLECTION].update_one(
         {"user_id": user_id, f"sources.{MAX_SOURCES - 1}": {"$exists": False}},
-        {"$push": {"sources": src}, "$set": {"updated_at": _now()}},
+        {"$push": {"sources": src}, "$set": {"updated_at": now()}},
     )
     if not res.matched_count:
         if src.get("blob_url"):
@@ -267,7 +319,7 @@ async def remove_source(db, user_id: str, source_id: str) -> dict:
     if not src:
         raise IntakeError(404, "not_found", "That file or link is already gone")
     await db[COLLECTION].update_one({"user_id": user_id},
-                                    {"$pull": {"sources": {"id": source_id}}, "$set": {"updated_at": _now()}})
+                                    {"$pull": {"sources": {"id": source_id}}, "$set": {"updated_at": now()}})
     if src.get("blob_url"):
         await intake_files.delete_blobs([src["blob_url"]])
     return await find(db, user_id)

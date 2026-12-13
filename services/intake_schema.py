@@ -144,13 +144,12 @@ SETTINGS: list[dict] = [
 ]
 
 BY_KEY = {s["key"]: s for s in SETTINGS}
-KEYS = [s["key"] for s in SETTINGS]
 
 TEXT_MAX = 500
 ROWS_MAX = 50
 
 
-def _clean_text(v, limit=TEXT_MAX):
+def clean_text(v, limit=TEXT_MAX):
     if isinstance(v, (int, float)) and not isinstance(v, bool):
         v = str(v)
     if not isinstance(v, str):
@@ -178,7 +177,7 @@ def clean_field(field: dict, v):
     """The value in the type the field takes, or None to drop it."""
     t = field["type"]
     if t in ("text", "url", "email"):
-        return _clean_text(v)
+        return clean_text(v)
     if t == "number":
         return _clean_number(v)
     if t == "toggle":
@@ -202,7 +201,7 @@ def clean_field(field: dict, v):
                 continue
             row = {}
             for c in cols:
-                val = _clean_text(r.get(c["key"]), 200)
+                val = clean_text(r.get(c["key"]), 200)
                 if val and c.get("options") and val not in c["options"]:
                     val = None
                 if val:
@@ -225,16 +224,10 @@ def clean_value(key: str, value) -> dict:
             if v is not None:
                 out[field["key"]] = v
     if any(f.get("other") for f in setting["fields"]):
-        other = _clean_text(value.get("other"), 200)
+        other = clean_text(value.get("other"), 200)
         if other:
             out["other"] = other
     return out
-
-
-def is_conditional_off(items: dict) -> bool:
-    """True when the calling answer means the call-centre items don't apply."""
-    tool = ((items or {}).get("calling_tool") or {}).get("value", {}).get("tool")
-    return tool in NO_CALLING
 
 
 def prompt_spec() -> str:

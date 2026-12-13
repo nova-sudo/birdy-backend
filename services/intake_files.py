@@ -5,24 +5,22 @@ Files an agency shares on /start, stored in a PRIVATE Vercel Blob store (its own
 INTAKE_BLOB_READ_WRITE_TOKEN), so an uploaded SOP or client tracker is never reachable by URL alone.
 
 The auth cookie lives on the backend domain, so the Next upload route can't see the user: the backend
-signs a short grant (same scheme and secret as services/creatives/upload_grant.py, marked "p": "intake"
-so a creatives grant can't be used here or the other way round) and the Next route checks it before
-issuing a Blob client token. Each upload goes under an owner prefix only the backend can work out, which
-is how a source URL is later proved to be the caller's.
+signs a short grant (services/creatives/upload_grant.sign_grant, marked "p": "intake", which the
+creatives route refuses, and the intake route needs) and the Next route checks it before issuing a Blob
+client token. The grant names the owner folder ("pp") the upload must go in; only the backend can work
+it out, which is how a source URL is later proved to be the caller's.
 """
 
 from __future__ import annotations
 
-import base64
-import json
 import logging
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from urllib.parse import urlparse
 
 import httpx
 
-from services.creatives.upload_grant import _sign  # same HMAC scheme as the creatives grant
+from services.creatives import upload_grant
 
 logger = logging.getLogger(__name__)
 
@@ -37,25 +35,11 @@ DOC_MIMES = {
 }
 MEDIA_MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif", "video/mp4", "video/quicktime"}
 LIMITS = {"docs": (DOC_MIMES, 20 * MB), "creative": (MEDIA_MIMES, 50 * MB)}
-GRANT_TTL = timedelta(minutes=10)
 PRIVATE_HOST_SUFFIX = ".private.blob.vercel-storage.com"
-BLOB_DELETE_URL = "https://blob.vercel-storage.com/delete"
-BLOB_API_VERSION = "13"
 
 
 class FileError(ValueError):
     pass
-
-
-def _b64(raw: bytes) -> str:
-    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
-
-
-def _secret() -> str:
-    secret = os.environ.get("CREATIVE_UPLOAD_SECRET")
-    if not secret:
-        raise RuntimeError("CREATIVE_UPLOAD_SECRET is not configured")
-    return secret
 
 
 def _token() -> str | None:
@@ -67,7 +51,7 @@ def configured() -> bool:
 
 
 def owner_prefix(user_id: str) -> str:
-    return f"intake/u-{_sign(_secret(), f'intake-owner:{user_id}')[:32]}/"
+    return f"intake/u-{upload_grant.sign(f'intake-owner:{user_id}')[:32]}/"
 
 
 def issue_grant(user_id: str, section: str, mime: str, size, now: datetime) -> dict:
@@ -83,10 +67,9 @@ def issue_grant(user_id: str, section: str, mime: str, size, now: datetime) -> d
         raise FileError(f"Files here are limited to {limit // MB} MB")
     if not _token():
         raise RuntimeError("INTAKE_BLOB_READ_WRITE_TOKEN is not configured")
-    exp = int(now.astimezone(timezone.utc).timestamp() + GRANT_TTL.total_seconds())
-    payload = _b64(json.dumps({"u": user_id, "m": mime, "s": size, "exp": exp, "p": "intake"},
-                              separators=(",", ":")).encode())
-    return {"grant": f"{payload}.{_sign(_secret(), payload)}", "path_prefix": owner_prefix(user_id)}
+    prefix = owner_prefix(user_id)
+    grant = upload_grant.sign_grant({"m": mime, "s": size, "p": "intake", "pp": prefix}, now)
+    return {"grant": grant, "path_prefix": prefix}
 
 
 def _store_id() -> str | None:
@@ -120,11 +103,7 @@ async def delete_blobs(urls: list[str]) -> None:
     if not urls or not token:
         return
     try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.post(BLOB_DELETE_URL, json={"urls": urls}, headers={
-                "Authorization": f"Bearer {token}", "x-api-version": BLOB_API_VERSION,
-                "content-type": "application/json"})
-            r.raise_for_status()
+        await upload_grant.delete_blob_urls(urls, token)
     except Exception as e:  # noqa: BLE001 - a stray file must never block the agency
         logger.warning("intake blob delete failed: %s", e)
 

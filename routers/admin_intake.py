@@ -4,7 +4,7 @@ routers/admin_intake.py
 The Birdy team's view of sign-up intakes (admin console > Onboarding). Every route is require_admin,
 which also refuses impersonation sessions.
 
-  GET   /api/admin/intakes                         list (status?, search?)
+  GET   /api/admin/intakes                         list (status?)
   GET   /api/admin/intakes/{id}                    one intake, with the owner's email
   GET   /api/admin/intakes/{id}/sources/{sid}/file the stored file, streamed from the private store
   GET   /api/admin/intakes/{id}/sources/{sid}/text the text read out of it
@@ -57,13 +57,10 @@ def _admin_api(doc: dict) -> dict:
 
 
 @router.get("")
-async def list_intakes(status: str | None = None, search: str | None = None, admin_email: str = Depends(require_admin)):
-    q: dict = {}
-    if status in svc.STATUSES:
-        q["status"] = status
-    if search and search.strip():
-        rx = {"$regex": re.escape(search.strip()[:80]), "$options": "i"}
-        q["$or"] = [{"basics.agency_name": rx}, {"basics.contact_name": rx}, {"basics.contact_email": rx}]
+async def list_intakes(status: str | None = None, admin_email: str = Depends(require_admin)):
+    """Newest first. No search parameter: the console filters these rows itself, so an email typed
+    into search never reaches a URL or an access log."""
+    q: dict = {"status": status} if status in svc.STATUSES else {}
     async with get_mongo_client() as mongo_client:
         db = mongo_client[DB_NAME]
         docs = await db[svc.COLLECTION].find(q, {"sources.text": 0}).sort("updated_at", -1).to_list(LIST_MAX)
@@ -77,7 +74,7 @@ async def list_intakes(status: str | None = None, search: str | None = None, adm
             "status": d.get("status"), "step": d.get("step"),
             "sources": len(d.get("sources") or []),
             "found": sum(1 for v in items.values() if (v or {}).get("status") in ("found", "partial")),
-            "submitted_at": svc._iso(d.get("submitted_at")), "updated_at": svc._iso(d.get("updated_at")),
+            "submitted_at": svc.iso(d.get("submitted_at")), "updated_at": svc.iso(d.get("updated_at")),
         })
     return {"intakes": rows}
 
@@ -131,11 +128,6 @@ async def source_text(intake_id: str, source_id: str, admin_email: str = Depends
     return PlainTextResponse(src.get("text") or "", headers={"Cache-Control": "no-store"})
 
 
-async def _analyse_job(user_id: str):
-    async with get_mongo_client() as mongo_client:
-        await intake_analysis.run(mongo_client[DB_NAME], user_id)
-
-
 @router.post("/{intake_id}/analyse")
 async def reanalyse(intake_id: str, background_tasks: BackgroundTasks, admin_email: str = Depends(require_admin)):
     async with get_mongo_client() as mongo_client:
@@ -147,11 +139,11 @@ async def reanalyse(intake_id: str, background_tasks: BackgroundTasks, admin_ema
             return _err(409, "locked", "Setup is done; this intake is read-only")
         user_id = doc["user_id"]
         try:
-            started = await intake_analysis.start(db, user_id)
+            started = await intake_analysis.start(db, user_id, by_team=True)
         except svc.IntakeError as e:
             return _err(e.status, e.code, e.detail)
     if started:
-        background_tasks.add_task(_analyse_job, user_id)
+        background_tasks.add_task(intake_analysis.run_job, user_id)
     return {"status": "running"}
 
 
@@ -171,7 +163,7 @@ async def checklist(intake_id: str, request: Request, admin_email: str = Depends
         if doc.get("status") == svc.SETUP_DONE:
             return _err(409, "locked", "Setup is done; this intake is read-only")
         await db[svc.COLLECTION].update_one(
-            {"_id": doc["_id"]}, {"$set": {**{f"checklist.{k}": v for k, v in body.items()}, "updated_at": svc._now()}})
+            {"_id": doc["_id"]}, {"$set": {**{f"checklist.{k}": v for k, v in body.items()}, "updated_at": svc.now()}})
         return _admin_api(await _by_id(db, intake_id))
 
 
