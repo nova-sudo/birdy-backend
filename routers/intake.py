@@ -7,9 +7,14 @@ there is no id in the path, so one agency can never read or write another's.
   GET    /api/intake          the intake, created as a draft on first read
   PATCH  /api/intake          autosave parts: {basics?, notes?, mode?, step?, integrations?, clients?,
                               funnel?, reporting?, agent?, items?}
+  POST   /api/intake/upload-grant      {section, mime, bytes} -> {grant, path_prefix} for a private Blob upload
+  POST   /api/intake/sources           add a file (already uploaded, with its text) or a link
+  DELETE /api/intake/sources/{id}      remove one, and its stored file
 
 Refusals are {detail, code} JSON with their status, like routers/context.py.
 """
+
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -17,6 +22,7 @@ from fastapi.responses import JSONResponse
 from core.database import DB_NAME
 from dependencies import get_current_user, get_mongo_client
 from services import intake as svc
+from services import intake_files
 
 router = APIRouter(prefix="/api/intake", tags=["intake"])
 
@@ -42,5 +48,43 @@ async def patch_intake(request: Request, current_user: str = Depends(get_current
         db = mongo_client[DB_NAME]
         try:
             return svc.to_api(await svc.save(db, current_user, body))
+        except svc.IntakeError as e:
+            return _err(e)
+
+
+async def _json_body(request: Request):
+    try:
+        return await request.json()
+    except Exception:
+        return None
+
+
+@router.post("/upload-grant")
+async def upload_grant(request: Request, current_user: str = Depends(get_current_user)):
+    body = await _json_body(request) or {}
+    try:
+        return intake_files.issue_grant(current_user, body.get("section"), body.get("mime"), body.get("bytes"),
+                                        datetime.now(timezone.utc))
+    except intake_files.FileError as e:
+        return _err(svc.IntakeError(400, "bad_file", str(e)))
+    except RuntimeError:
+        return _err(svc.IntakeError(503, "storage_off", "File storage isn't available right now"))
+
+
+@router.post("/sources")
+async def add_source(request: Request, current_user: str = Depends(get_current_user)):
+    body = await _json_body(request)
+    async with get_mongo_client() as mongo_client:
+        try:
+            return svc.to_api(await svc.add_source(mongo_client[DB_NAME], current_user, body))
+        except svc.IntakeError as e:
+            return _err(e)
+
+
+@router.delete("/sources/{source_id}")
+async def remove_source(source_id: str, current_user: str = Depends(get_current_user)):
+    async with get_mongo_client() as mongo_client:
+        try:
+            return svc.to_api(await svc.remove_source(mongo_client[DB_NAME], current_user, source_id))
         except svc.IntakeError as e:
             return _err(e)
