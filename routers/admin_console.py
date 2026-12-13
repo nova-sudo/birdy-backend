@@ -32,6 +32,7 @@ from dependencies import (
     generate_tokens,
     require_admin,
 )
+from services import intake_files
 from services.query_classifier import CATEGORY_LABELS
 from credits import (
     get_credits_settings,
@@ -356,6 +357,8 @@ ACCOUNT_DATA_COLLECTIONS = [
     "mcp_tokens",
     "meta_refresh_jobs",
     "agent_ad_days",
+    "onboarding_intakes",
+    "agency_context",
 ]
 
 
@@ -465,6 +468,11 @@ async def delete_user_account(user_id: str, admin_email: str = Depends(require_a
                     f"[admin] {admin_email} cancelled Whop memberships {cancelled} "
                     f"for {target} ahead of deletion"
                 )
+
+            # The sign-up intake's files live in the private Blob store, outside Mongo.
+            intake = await db["onboarding_intakes"].find_one({"user_id": target}, {"sources.blob_url": 1})
+            await intake_files.delete_blobs(
+                [s["blob_url"] for s in (intake or {}).get("sources") or [] if s.get("blob_url")])
 
             deleted = {}
             for collection in ACCOUNT_DATA_COLLECTIONS:

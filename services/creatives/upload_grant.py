@@ -51,6 +51,19 @@ def _secret() -> str:
     return secret
 
 
+def sign(text: str) -> str:
+    """HMAC of `text` under the upload secret: for paths only the backend can work out."""
+    return _sign(_secret(), text)
+
+
+def sign_grant(fields: dict, now: datetime) -> str:
+    """A grant carrying `fields` that expires GRANT_TTL from now, signed with the upload secret.
+    Grants for any purpose but creatives carry a `p` field naming it; the creatives route refuses those."""
+    exp = int((_utc(now) + GRANT_TTL).timestamp())
+    payload = _b64(json.dumps({**fields, "exp": exp}, separators=(",", ":")).encode())
+    return f"{payload}.{_sign(_secret(), payload)}"
+
+
 def issue_grant(user_id: str, mime: str, size: int, now: datetime) -> str:
     if mime in IMAGE_MIMES:
         limit = MAX_IMAGE_BYTES
@@ -62,10 +75,7 @@ def issue_grant(user_id: str, mime: str, size: int, now: datetime) -> str:
         raise ValueError("File size must be positive")
     if size > limit:
         raise ValueError(f"File too large: {mime} is limited to {limit // MB} MB")
-    exp = int((_utc(now) + GRANT_TTL).timestamp())
-    payload = _b64(json.dumps({"u": user_id, "m": mime, "s": size, "exp": exp},
-                              separators=(",", ":")).encode())
-    return f"{payload}.{_sign(_secret(), payload)}"
+    return sign_grant({"u": user_id, "m": mime, "s": size}, now)
 
 
 def verify_grant(grant: str, secret: str, now: datetime):
@@ -83,7 +93,12 @@ def verify_grant(grant: str, secret: str, now: datetime):
 
 
 async def _delete_blobs(urls: list[str]) -> None:
-    token = os.environ.get("BLOB_READ_WRITE_TOKEN")
+    await delete_blob_urls(urls)
+
+
+async def delete_blob_urls(urls: list[str], token: str | None = None) -> None:
+    """Delete Blob URLs in batches, with `token` (default: the creatives store's). Raises on failure."""
+    token = token or os.environ.get("BLOB_READ_WRITE_TOKEN")
     if not token:
         raise RuntimeError("BLOB_READ_WRITE_TOKEN is not configured")
     async with httpx.AsyncClient(timeout=30) as client:

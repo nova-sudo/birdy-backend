@@ -42,6 +42,7 @@ from pydantic import BaseModel
 from billing_middleware import check_client_limit, needs_plan
 from core.database import DB_NAME
 from services import client_targets as client_targets_service
+from services import intake as intake_service
 from services import lead_collection as lead_collection_service
 from dependencies import get_current_user, get_mongo_client
 from sandbox.connect import foreign_provider_id
@@ -223,6 +224,9 @@ async def onboarding_status(current_user: str = Depends(get_current_user)):
             # resuming mid-flow, and so the frontend can seed its localStorage
             # copy without a second round-trip.
             "default_currency": user_doc.get("default_currency"),
+            # The /start sign-up intake (services/intake.py): draft | submitted | setup_done, or None for
+            # an account that never had one. /welcome sends draft and submitted accounts to /start.
+            "intake_status": await intake_service.status_of(db, current_user),
         }
 
 
