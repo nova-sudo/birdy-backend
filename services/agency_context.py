@@ -152,8 +152,9 @@ async def _owned_group(db, user_id: str, gid: str) -> dict:
 # ---------------------------------------------------------------------------
 
 def _item_api(doc: dict) -> dict:
+    # A line the sign-up intake wrote (intake_key set) reads as from setup; the owner can still edit it.
     return {"id": doc["id"], "text": doc["text"], "updated_at": _iso(doc.get("updated_at")),
-            "source": SOURCE_OWNER, "editable": True, "card": doc.get("card"),
+            "source": SOURCE_SETUP if doc.get("intake_key") else SOURCE_OWNER, "editable": True, "card": doc.get("card"),
             "client_group_id": doc.get("client_group_id")}
 
 
@@ -173,6 +174,36 @@ async def add_item(db, user_id: str, card, text, client_group_id=None) -> dict:
            "client_group_id": gid, "created_at": now, "updated_at": now}
     await db[COLLECTION].insert_one(dict(doc))
     return _item_api(doc)
+
+
+async def put_intake_lines(db, user_id: str, lines: dict[str, tuple[str, str]]) -> int:
+    """The sign-up intake's lines, one per intake answer: {intake_key: (card, text)}. A key already
+    written is updated in place (so finishing again never duplicates), a key no longer answered is
+    removed, and a card that is full skips the new line rather than failing the intake."""
+    coll = db[COLLECTION]
+    have = {d["intake_key"]: d async for d in coll.find(
+        {"user_id": user_id, "intake_key": {"$exists": True}, "client_group_id": None}, {"_id": 0})}
+    written = 0
+    for key, (card, text) in lines.items():
+        card = check_card(card, None)
+        text = clean_text(text)
+        old = have.get(key)
+        if old:
+            if old.get("text") != text or old.get("card") != card:
+                await coll.update_one({"id": old["id"], "user_id": user_id},
+                                      {"$set": {"text": text, "card": card, "updated_at": _now()}})
+            written += 1
+            continue
+        try:
+            item = await add_item(db, user_id, card, text)
+        except ContextError:
+            continue
+        await coll.update_one({"id": item["id"], "user_id": user_id}, {"$set": {"intake_key": key}})
+        written += 1
+    gone = [d["id"] for k, d in have.items() if k not in lines]
+    if gone:
+        await coll.delete_many({"user_id": user_id, "id": {"$in": gone}})
+    return written
 
 
 async def update_item(db, user_id: str, item_id: str, text) -> dict:

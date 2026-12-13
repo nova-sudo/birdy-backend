@@ -10,6 +10,7 @@ there is no id in the path, so one agency can never read or write another's.
   POST   /api/intake/upload-grant      {section, mime, bytes} -> {grant, path_prefix} for a private Blob upload
   POST   /api/intake/sources           add a file (already uploaded, with its text) or a link
   DELETE /api/intake/sources/{id}      remove one, and its stored file
+  POST   /api/intake/finish            {consent: true}: submit, fill what maps, tell the team
   POST   /api/intake/analyse           start the AI reading (background); GET .../analyse/status to poll
 
 Refusals are {detail, code} JSON with their status, like routers/context.py.
@@ -23,7 +24,7 @@ from fastapi.responses import JSONResponse
 from core.database import DB_NAME
 from dependencies import get_current_user, get_mongo_client
 from services import intake as svc
-from services import intake_analysis, intake_files
+from services import intake_analysis, intake_files, intake_finish, intake_schema
 
 router = APIRouter(prefix="/api/intake", tags=["intake"])
 
@@ -37,6 +38,13 @@ async def get_intake(current_user: str = Depends(get_current_user)):
     async with get_mongo_client() as mongo_client:
         db = mongo_client[DB_NAME]
         return svc.to_api(await svc.get_or_create(db, current_user))
+
+
+@router.get("/schema")
+async def get_schema(current_user: str = Depends(get_current_user)):
+    """The 20 settings the Confirm step asks about (services/intake_schema.py is the one copy)."""
+    return {"groups": intake_schema.GROUPS, "settings": intake_schema.SETTINGS,
+            "no_calling": list(intake_schema.NO_CALLING)}
 
 
 @router.patch("")
@@ -112,3 +120,13 @@ async def analyse(background_tasks: BackgroundTasks, current_user: str = Depends
 async def analyse_status(current_user: str = Depends(get_current_user)):
     async with get_mongo_client() as mongo_client:
         return await intake_analysis.status(mongo_client[DB_NAME], current_user)
+
+
+@router.post("/finish")
+async def finish(request: Request, current_user: str = Depends(get_current_user)):
+    body = await _json_body(request)
+    async with get_mongo_client() as mongo_client:
+        try:
+            return svc.to_api(await intake_finish.finish(mongo_client[DB_NAME], current_user, body))
+        except svc.IntakeError as e:
+            return _err(e)

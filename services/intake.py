@@ -17,6 +17,7 @@ Refusals are IntakeError(status, code, detail), the same {detail, code} shape as
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from datetime import datetime
 from urllib.parse import urlparse
@@ -34,6 +35,8 @@ MODES = ("upload", "talk", "none")
 DICT_PARTS = ("basics", "integrations", "clients", "funnel", "reporting", "agent", "items")
 TEXT_PARTS = {"notes": 20_000}
 PART_MAX_BYTES = 200_000          # one saved part, serialised
+SECRET_FIELD = re.compile(r"(key|secret|password|token)$", re.I)
+SAFE_FIELDS = {"hp_api_key_set"}
 
 
 class IntakeError(Exception):
@@ -135,6 +138,10 @@ def build_update(patch) -> dict:
             for sub, v in value.items():
                 if not isinstance(sub, str) or not sub or "." in sub or sub.startswith("$"):
                     raise IntakeError(400, "bad_value", f"{key} has a bad field name")
+                # Secrets never sit on the intake: a HotProspector key goes straight to the encrypted
+                # connection (/api/hotprospector/connect).
+                if SECRET_FIELD.search(sub) and sub not in SAFE_FIELDS:
+                    raise IntakeError(400, "secret_field", "Keys and passwords can't be saved here")
                 sets[f"{key}.{sub}"] = v
         elif key in TEXT_PARTS:
             if not isinstance(value, str):

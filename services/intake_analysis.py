@@ -145,7 +145,7 @@ def build_prompt(intake: dict, material: str, labels: list[str]) -> str:
         "Reply with ONLY a JSON object:\n"
         '{"summary": [string], "items": {"<setting key>": {"value": {"<field key>": ...}, "confidence": number, '
         '"source": [string]}}, "clients": [{"name": string, "ghl_sub_account": string, "meta_ad_account": string, '
-        '"monthly_budget": number, "details": string}]}\n\n'
+        '"monthly_ad_budget": number}]}\n\n'
         f"Material:\n{material}"
     )
 
@@ -182,13 +182,13 @@ def clean_result(raw, labels: list[str], current_items: dict) -> dict:
             continue
         seen.add(name.lower())
         row = {"id": f"ai-{len(clients) + 1}", "name": name, "from_ai": True}
-        for k in ("ghl_sub_account", "meta_ad_account", "details"):
+        for k in ("ghl_sub_account", "meta_ad_account"):
             v = schema._clean_text(c.get(k), 300)
             if v:
                 row[k] = v
-        budget = schema._clean_number(c.get("monthly_budget"))
+        budget = schema._clean_number(c.get("monthly_ad_budget"))
         if budget is not None and budget >= 0:
-            row["monthly_budget"] = budget
+            row["monthly_ad_budget"] = budget
         clients.append(row)
         if len(clients) >= CLIENT_ROWS_MAX:
             break
