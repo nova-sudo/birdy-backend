@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+MIN_PASSWORD_LENGTH = 8
+
 _REFERRAL_CODE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -78,6 +80,10 @@ async def register_user(request: RegisterRequest, response: Response):
         try:
             db = mongo_client[DB_NAME]
             users_collection = db["users"]
+            # The sign-up form has always said "at least 8 characters"; it is enforced here now, since
+            # /start is the only way in and nothing else stops a one-letter password.
+            if len(request.password or "") < MIN_PASSWORD_LENGTH:
+                raise HTTPException(status_code=400, detail=f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
             existing_user = await users_collection.find_one({"user_id": request.email})
             if existing_user:
                 raise HTTPException(status_code=400, detail="Email already registered")

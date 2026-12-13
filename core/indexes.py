@@ -49,6 +49,7 @@ def _load_creators():
     from integrations.facebook_utils.facebook_leads import create_facebook_leads_indexes
     from routers.client_notes import create_note_indexes
     from services.agency_context import create_context_indexes
+    from services.intake import create_intake_indexes
     from routers.dashboards import create_dashboards_indexes
     from services.ad_leads import create_ad_leads_indexes
     from services.attribution_service import create_attribution_indexes
@@ -96,6 +97,7 @@ def _load_creators():
         create_conversation_log_indexes,
         create_note_indexes,
         create_context_indexes,
+        create_intake_indexes,
         create_ai_usage_indexes,
         create_client_groups_scope_indexes,
         create_dashboards_indexes,

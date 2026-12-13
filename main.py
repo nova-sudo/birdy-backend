@@ -32,6 +32,7 @@ from core.mongo_client import get_shared_mongo_client, close_shared_mongo_client
 
 from routers import auth, ghl, meta, hotprospector, client_groups, leads, settings, alerts, admin, admin_console, chat, metrics, cron, webhooks, call_logs, call_analysis, mcp_tokens, mcp_activity, mcp_oauth, ai_credentials, slack, slack_events, slack_interactions, waitlist, dashboard, onboarding, client_notes, tracking, attribution, report_designer, dashboards, agents, slack_reports, creatives, agent_stock, sub_agents, context, team, team_setup
 from routers import affiliates
+from routers import intake as intake_router
 from billing import router as billing_router
 from credits import router as credits_router
 from routers import sandbox as sandbox_router
@@ -193,6 +194,7 @@ app.include_router(team_setup.router)  # before team: /api/team/setup is not an 
 app.include_router(team.router)
 app.include_router(attribution.router)
 app.include_router(affiliates.router)
+app.include_router(intake_router.router)
 # Public, unauthenticated tracker edge — see routers/tracking.py for why it
 # sits outside the CORS allowlist rather than inside it.
 app.include_router(tracking.router)
