@@ -18,7 +18,6 @@ Clients, connections, Slack and custom KPIs are left for the team (decision 6 in
 
 from __future__ import annotations
 
-import html
 import logging
 import os
 import re
@@ -27,6 +26,7 @@ import httpx
 
 from core.config import FRONTEND_URL
 from services import agency_context as ctx
+from services import email_service as mail
 from services import intake as svc
 from services import intake_schema as schema
 from services.email_service import send_email
@@ -279,18 +279,67 @@ async def _slack(doc: dict, first: bool) -> None:
         logger.warning("intake slack notify failed: %s", type(e).__name__)
 
 
-async def _email(doc: dict) -> None:
+NEXT_STEPS = [("Intake received", "Today"),
+              ("We set up your account", "Clients, ad accounts and your agent, within one working day"),
+              ("Kickoff call", "We walk you through Birdy and switch it on")]
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def shared_rows(doc: dict) -> list[tuple[str, str]]:
+    """The "What you shared" recap: only the rows that have something in them."""
+    sources = doc.get("sources") or []
+    names = [(s.get("name") or "").strip()[:40] for s in sources if s.get("kind") == "file"]
+    rows = []
+    if names:
+        shown = ", ".join(n for n in names[:3] if n)
+        more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+        rows.append(("Files", _plural(len(names), "file") + (f" · {shown}{more}" if shown else "")))
+    links = sum(1 for s in sources if s.get("kind") == "link")
+    if links:
+        rows.append(("Links", _plural(links, "link")))
+    if (doc.get("notes") or "").strip():
+        rows.append(("Notes", "Included"))
+    i = doc.get("integrations") or {}
+    tools = [t for t in ("GoHighLevel" if i.get("ghl_connection") else "",
+                         CALL_TOOL.get(i.get("call_tool"), "") if i.get("call_tool") != "none" else "") if t]
+    if tools:
+        rows.append(("Integrations", " · ".join(tools)))
+    return rows
+
+
+def render_intake_email(doc: dict) -> tuple[str, str, str]:
+    """(subject, html, text) for the agency once they finish. Their answers are escaped by the layout."""
     b = doc.get("basics") or {}
-    to = b.get("contact_email")
+    first = " ".join((b.get("contact_name") or "").split()).split(" ")[0][:40]
+    agency = " ".join((b.get("agency_name") or "").split())[:80]
+    title = f"We've got your intake, {first}" if first else "We've got your intake"
+    lede = (f"Thanks for setting up {agency or 'Birdy'}. Our team is reading everything you shared "
+            "and will be in touch within one working day.")
+    rows = shared_rows(doc)
+    setup_url = f"{FRONTEND_URL}/start"
+    body = (mail.section_label("What you shared") + mail.rows_table(rows) if rows else "") \
+        + mail.section_label("What happens next") + mail.steps_list(NEXT_STEPS, done=1)
+    html_body = mail.layout(
+        preheader=lede, pill="Intake received", pill_colour="green", title=title, lede=lede, body=body,
+        actions=mail.button(setup_url, "See your setup"),
+        footer="You get this because you signed up for Birdy.<br>Questions? Just reply to this email. &middot; Birdy")
+    text = f"{title}\n\n{lede}\n"
+    if rows:
+        text += "\nWhat you shared\n" + "".join(f"- {k}: {v}\n" for k, v in rows)
+    text += "\nWhat happens next\n" + "".join(f"{n}. {t}: {note}\n" for n, (t, note) in enumerate(NEXT_STEPS, 1))
+    text += (f"\nSee your setup: {setup_url}\n"
+             "\nYou get this because you signed up for Birdy. Questions? Just reply to this email.\n")
+    return title, html_body, text
+
+
+async def _email(doc: dict) -> None:
+    to = (doc.get("basics") or {}).get("contact_email")
     if not to or not EMAIL_RE.match(to):
         return
-    name = (b.get("contact_name") or "").split(" ")[0] or "there"
-    text = (f"Thanks, {name}. We've got everything you shared and we'll follow up within one working day.\n\n"
-            f"Birdy isn't live yet. You can see what's left at {FRONTEND_URL}/start\n\n- The Birdy team")
-    body = (f"<p>Thanks, {html.escape(name)}. We've got everything you shared and we'll follow up within one working day.</p>"
-            f"<p>Birdy isn't live yet. You can see what's left on <a href=\"{FRONTEND_URL}/start\">your setup page</a>.</p>"
-            "<p>The Birdy team</p>")
-    await send_email(to, "Intake received", body, text)
+    await send_email(to, *render_intake_email(doc))
 
 
 async def finish(db, user_id: str, body) -> dict:
